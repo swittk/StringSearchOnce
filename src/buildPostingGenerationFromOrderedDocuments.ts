@@ -9,7 +9,12 @@ import { collectPostingTerms } from './postingBuildTerms';
 
 type Run = { path: string; firstOrdinal: number };
 
-/** Buffered private spill records: UTF-16LE key bytes, count, then raw uint32 ordinals. */
+const spillFrameIds = 4096;
+function varintBytes(value: number): number {
+  return value < 0x80 ? 1 : value < 0x4000 ? 2 : value < 0x200000 ? 3 : value < 0x10000000 ? 4 : 5;
+}
+
+/** Private spill records retain independently encoded ordinal frames through every merge. */
 class RunWriter {
   private readonly buffer: Buffer;
   private readonly io: Uint8Array;
@@ -53,14 +58,57 @@ class RunWriter {
     await this.write(this.header);
     await this.write(key);
   }
+  private putVarint(value: number): void {
+    while (value >= 0x80) {
+      this.buffer[this.used++] = (value & 0x7f) | 0x80;
+      value >>>= 7;
+    }
+    this.buffer[this.used++] = value;
+  }
+  /** Only compressed frames need a stored body length; raw length follows from count. */
+  startFrame(count: number, bytes: number, compressed: boolean): void | Promise<void> {
+    const header = count * 2 + Number(compressed);
+    const size = varintBytes(header) + (compressed ? varintBytes(bytes) : 0);
+    if (this.buffer.length - this.used < size) return this.startPendingFrame(count, bytes, compressed);
+    this.putVarint(header);
+    if (compressed) this.putVarint(bytes);
+  }
+  private async startPendingFrame(count: number, bytes: number, compressed: boolean): Promise<void> {
+    await this.flush();
+    await this.startFrame(count, bytes, compressed);
+  }
   async writeIds(ids: readonly number[]): Promise<void> {
-    let at = 0;
-    while (at < ids.length) {
-      if (this.buffer.length - this.used < 4) await this.flush();
-      const count = Math.min(ids.length - at, (this.buffer.length - this.used) >>> 2);
-      for (let i = 0; i < count; i++)
-        this.buffer.writeUInt32LE(ids[at + i]!, this.used + i * 4);
-      at += count; this.used += count * 4;
+    for (let first = 0; first < ids.length; first += spillFrameIds) {
+      const end = Math.min(first + spillFrameIds, ids.length), count = end - first;
+      let bytes = 0, previous = 0;
+      for (let index = first; index < end; index++) {
+        bytes += varintBytes(ids[index]! - previous);
+        previous = ids[index]!;
+      }
+      const compressed = bytes + varintBytes(bytes) < count * 4;
+      const header = this.startFrame(count, bytes, compressed);
+      if (header) await header;
+      if (compressed) {
+        previous = 0;
+        for (let index = first; index < end; index++) {
+          let value = ids[index]! - previous;
+          previous = ids[index]!;
+          do {
+            if (this.used === this.buffer.length) await this.flush();
+            this.buffer[this.used++] = (value & 0x7f) | (value >= 0x80 ? 0x80 : 0);
+            value >>>= 7;
+          } while (value);
+        }
+      } else {
+        let at = first;
+        while (at < end) {
+          if (this.buffer.length - this.used < 4) await this.flush();
+          const take = Math.min(end - at, (this.buffer.length - this.used) >>> 2);
+          for (let index = 0; index < take; index++)
+            this.buffer.writeUInt32LE(ids[at + index]!, this.used + index * 4);
+          at += take; this.used += take * 4;
+        }
+      }
     }
   }
   async finish(): Promise<void> {
@@ -77,6 +125,10 @@ class RunReader {
   private start = 0;
   private end = 0;
   private eof = false;
+  private frameRemaining = 0;
+  private frameBytes = 0;
+  private compressed = false;
+  private previous = 0;
   term: string | undefined;
   count = 0;
   remaining = 0;
@@ -125,23 +177,98 @@ class RunReader {
     }
     return true;
   }
+  private headerValue(): number {
+    if (this.start === this.end) throw new Error('POSTING_RUN_TRUNCATED');
+    const first = this.buffer[this.start++]!;
+    if (first < 0x80) return first;
+    if (this.start === this.end) throw new Error('POSTING_RUN_TRUNCATED');
+    return (first & 0x7f) | this.buffer[this.start++]! << 7;
+  }
+  private nextFrame(): void | Promise<void> {
+    // A frame header has at most two count bytes and two compressed-length bytes.
+    if (this.end - this.start < 4 && !this.eof) return this.readPendingFrame();
+    const header = this.headerValue();
+    this.frameRemaining = header >>> 1;
+    this.compressed = Boolean(header & 1);
+    this.frameBytes = this.compressed ? this.headerValue() : this.frameRemaining * 4;
+    this.previous = 0;
+  }
+  private async readPendingFrame(): Promise<void> {
+    await this.ensure(4);
+    await this.nextFrame();
+  }
   async copyIds(writer: RunWriter): Promise<void> {
-    let bytes = this.remaining * 4;
-    while (bytes) {
-      if (this.end === this.start && !await this.ensure(1)) throw new Error('POSTING_RUN_TRUNCATED');
-      const count = Math.min(bytes, this.end - this.start);
-      await writer.write(this.buffer.subarray(this.start, this.start + count));
-      this.start += count; bytes -= count;
+    while (this.remaining) {
+      // Keep complete resident frames together, including their original headers.
+      // Split frames use the bounded copy path below.
+      let end = this.start, remaining = this.remaining;
+      while (remaining && this.end - end >= 4) {
+        let at = end;
+        const first = this.buffer[at++]!;
+        const header = first < 0x80 ? first : (first & 0x7f) | this.buffer[at++]! << 7;
+        const count = header >>> 1;
+        let bytes = count * 4;
+        if (header & 1) {
+          const length = this.buffer[at++]!;
+          bytes = length < 0x80 ? length : (length & 0x7f) | this.buffer[at++]! << 7;
+        }
+        if (this.end - at < bytes) break;
+        end = at + bytes;
+        remaining -= count;
+      }
+      if (end !== this.start) {
+        await writer.write(this.buffer.subarray(this.start, end));
+        this.start = end; this.remaining = remaining;
+        continue;
+      }
+      const pending = this.nextFrame();
+      if (pending) await pending;
+      const header = writer.startFrame(this.frameRemaining, this.frameBytes, this.compressed);
+      if (header) await header;
+      while (this.frameBytes) {
+        if (this.end === this.start && !await this.ensure(1)) throw new Error('POSTING_RUN_TRUNCATED');
+        const bytes = Math.min(this.frameBytes, this.end - this.start);
+        await writer.write(this.buffer.subarray(this.start, this.start + bytes));
+        this.start += bytes; this.frameBytes -= bytes;
+      }
+      this.remaining -= this.frameRemaining;
+      this.frameRemaining = 0;
     }
-    this.remaining = 0;
   }
   async appendIds(target: number[], count: number): Promise<void> {
     while (count) {
-      if (this.end - this.start < 4 && !await this.ensure(4)) throw new Error('POSTING_RUN_TRUNCATED');
-      const take = Math.min(count, (this.end - this.start) >>> 2);
-      for (let i = 0; i < take; i++)
-        target.push(this.buffer.readUInt32LE(this.start + i * 4));
-      this.start += take * 4; count -= take; this.remaining -= take;
+      if (!this.frameRemaining) {
+        const pending = this.nextFrame();
+        if (pending) await pending;
+      }
+      let take = Math.min(count, this.frameRemaining);
+      if (this.compressed) {
+        let at = this.start, previous = this.previous, bytes = this.frameBytes;
+        for (let index = 0; index < take; index++) {
+          const needed = Math.min(5, bytes);
+          if (this.end - at < needed) {
+            this.start = at;
+            if (!await this.ensure(needed)) throw new Error('POSTING_RUN_TRUNCATED');
+            at = this.start;
+          }
+          let value = 0, shift = 0, byte: number;
+          do {
+            byte = this.buffer[at++]!;
+            value |= (byte & 0x7f) << shift;
+            shift += 7; bytes--;
+          } while (byte & 0x80);
+          previous += value >>> 0;
+          target.push(previous);
+        }
+        this.start = at; this.previous = previous; this.frameBytes = bytes;
+      } else {
+        if (this.end - this.start < 4 && !await this.ensure(4)) throw new Error('POSTING_RUN_TRUNCATED');
+        take = Math.min(take, (this.end - this.start) >>> 2);
+        for (let index = 0; index < take; index++)
+          target.push(this.buffer.readUInt32LE(this.start + index * 4));
+        this.start += take * 4; this.frameBytes -= take * 4;
+      }
+      count -= take; this.remaining -= take; this.frameRemaining -= take;
     }
   }
   close(): Promise<void> { return this.handle.close(); }
