@@ -1,4 +1,4 @@
-import { openSync, closeSync, readSync, writeSync, statSync } from 'node:fs';
+import { openSync, closeSync, readSync, writeSync, statSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const PAGE_BYTES = 8192;
@@ -13,6 +13,7 @@ let nextStore = 0;
 export class PageCache {
   constructor(maxBytes = 4 * 1024 * 1024) {
     this.maxBytes = maxBytes; this.retained = 0; this.entries = new Map();
+    this.slabBytes = Math.min(256 * 1024, Math.floor(maxBytes / 4));
   }
   get(key) {
     const item = this.entries.get(key);
@@ -20,48 +21,87 @@ export class PageCache {
     this.entries.delete(key); this.entries.set(key, item);
     return item.bytes;
   }
+  remove(key) {
+    const item = this.entries.get(key);
+    if (!item) return;
+    this.entries.delete(key); this.retained -= item.charge; item.slab.refs--;
+    if (!item.slab.refs && item.slab !== this.active) this.retained -= item.slab.bytes.byteLength;
+  }
   set(key, bytes) {
-    const previous = this.entries.get(key);
-    if (previous) { this.entries.delete(key); this.retained -= previous.charge; }
-    const charge = bytes.buffer.byteLength + key.length * 2 + 160;
-    if (charge > this.maxBytes) return;
-    while (this.retained + charge > this.maxBytes && this.entries.size) {
-      const oldest = this.entries.keys().next().value;
-      this.retained -= this.entries.get(oldest).charge; this.entries.delete(oldest);
+    this.remove(key);
+    const charge = key.length * 2 + 160;
+    if (bytes.byteLength + charge > this.maxBytes) return bytes;
+    if (!this.active || this.active.at + bytes.byteLength > this.active.bytes.length ||
+        this.active.bytes.byteLength + charge > this.maxBytes) {
+      if (this.active && !this.active.refs) this.retained -= this.active.bytes.byteLength;
+      this.active = undefined;
+      const size = Math.max(bytes.byteLength, Math.min(this.slabBytes, this.maxBytes - charge));
+      while (this.retained + size + charge > this.maxBytes && this.entries.size) this.remove(this.entries.keys().next().value);
+      this.active = { bytes: Buffer.allocUnsafeSlow(size), at: 0, refs: 0 }; this.retained += size;
     }
-    this.entries.set(key, { bytes, charge }); this.retained += charge;
+    while (this.retained + charge > this.maxBytes && this.entries.size) this.remove(this.entries.keys().next().value);
+    const slab = this.active, stored = slab.bytes.subarray(slab.at, slab.at + bytes.byteLength);
+    stored.set(bytes); slab.at += bytes.byteLength; slab.refs++;
+    this.entries.set(key, { bytes: stored, charge, slab }); this.retained += charge;
+    // Append-only slabs: eviction never mutates bytes held by an active query.
+    return stored;
   }
   clear(scope) {
-    if (scope === undefined) { this.entries.clear(); this.retained = 0; return; }
-    for (const [key, item] of this.entries) if (key.startsWith(scope + ':')) {
-      this.retained -= item.charge; this.entries.delete(key);
-    }
+    if (scope === undefined) { this.entries.clear(); this.active = undefined; this.retained = 0; return; }
+    for (const key of this.entries.keys()) if (key.startsWith(scope + ':')) this.remove(key);
+    if (this.active && !this.active.refs) { this.retained -= this.active.bytes.byteLength; this.active = undefined; }
   }
 }
 export const sharedPageCache = new PageCache();
 
 /** The reader accepts any immutable byte-range adapter; this adapter uses files. */
-export function fileByteStore(directory, names) {
+export function fileByteStore(directory, names, { readSlabBytes = 0 } = {}) {
   const files = new Map();
   for (const name of names) {
     const fd = openSync(join(directory, name), 'r');
     files.set(name, { fd, size: statSync(join(directory, name)).size });
   }
+  let slab, slabAt = 0;
+  // Cumulative backing requests plus this store's active slab; returned views can outlive close.
+  const allocationStats = { readCalls: 0, readBytes: 0, backingAllocations: 0, backingBytes: 0,
+    slabAllocations: 0, directAllocations: 0, activeSlabBytes: 0 };
+  const allocate = length => {
+    if (!readSlabBytes || !length || length > readSlabBytes) {
+      const bytes = Buffer.allocUnsafeSlow(length);
+      allocationStats.backingAllocations++; allocationStats.directAllocations++;
+      allocationStats.backingBytes += length;
+      return bytes;
+    }
+    if (!slab || slabAt + length > slab.byteLength) {
+      slab = Buffer.allocUnsafeSlow(readSlabBytes); slabAt = 0;
+      allocationStats.backingAllocations++; allocationStats.slabAllocations++;
+      allocationStats.backingBytes += slab.byteLength; allocationStats.activeSlabBytes = slab.byteLength;
+    }
+    // Append-only extents: replacing the current slab never changes earlier views.
+    const bytes = slab.subarray(slabAt, slabAt + length); slabAt += length;
+    return bytes;
+  };
   return {
     sizes: Object.fromEntries([...files].map(([name, file]) => [name, file.size])),
+    allocationStats,
     async read(name, position, length) {
-      const bytes = Buffer.allocUnsafeSlow(length), { fd } = files.get(name);
+      const bytes = allocate(length), { fd } = files.get(name);
       let received = 0;
       while (received < length) {
         const count = readSync(fd, bytes, received, length - received, position + received);
         if (!count) throw new Error('Unexpected end of immutable index file');
         received += count;
       }
+      allocationStats.readCalls++; allocationStats.readBytes += received;
       return bytes;
     },
-    close() { for (const file of files.values()) closeSync(file.fd); files.clear(); },
+    close() {
+      for (const file of files.values()) closeSync(file.fd); files.clear();
+      slab = undefined; slabAt = 0; allocationStats.activeSlabBytes = 0;
+    },
   };
 }
+
 export class PagedBytes {
   constructor(store, cache = sharedPageCache) {
     this.store = store; this.cache = cache; this.scope = String(++nextStore);
@@ -72,7 +112,7 @@ export class PagedBytes {
     if (bytes) { if (stats) stats.cacheHits++; return bytes; }
     const position = number * PAGE_BYTES;
     bytes = await this.store.read(file, position, Math.min(PAGE_BYTES, this.store.sizes[file] - position));
-    this.cache.set(key, bytes);
+    bytes = this.cache.set(key, bytes) ?? bytes;
     if (stats) { stats.readCalls++; stats.bytes += bytes.length; stats.metadataPages += Number(file !== 'postings.bin'); }
     return bytes;
   }
@@ -106,10 +146,12 @@ export function readAt(fd, position, length) {
 /** One tree node is resident; level summaries stay in sequential temporary files. */
 export class LexiconWriter {
   constructor(directory) {
-    this.directory = directory;
-    this.lexicon = openSync(join(directory, 'lexicon.bin'), 'w');
-    this.terms = openSync(join(directory, 'terms.bin'), 'w');
-    this.summaries = openSync(join(directory, 'level-0.tmp'), 'w');
+    this.directory = directory; this.work = mkdtempSync(join(directory, 'lexicon-levels-'));
+    try {
+      this.lexicon = openSync(join(directory, 'lexicon.bin'), 'w');
+      this.terms = openSync(join(directory, 'terms.bin'), 'w');
+      this.summaries = openSync(join(this.work, 'level-0.tmp'), 'w');
+    } catch (error) { this.close(); throw error; }
     this.node = Buffer.alloc(PAGE_BYTES); this.count = 0; this.pages = 0; this.termBytes = 0; this.termCount = 0; this.summaryCount = 0;
   }
   add(term, descriptor) {
@@ -134,25 +176,38 @@ export class LexiconWriter {
     this.node = Buffer.alloc(PAGE_BYTES); this.count = 0;
   }
   finish() {
-    this.flushLeaf(); closeSync(this.summaries); closeSync(this.terms);
-    let count = this.summaryCount, level = 0, rootPage = count ? this.pages - 1 : null;
-    while (count > 1) {
-      const input = openSync(join(this.directory, 'level-' + level + '.tmp'), 'r');
-      const output = openSync(join(this.directory, 'level-' + (level + 1) + '.tmp'), 'w');
-      const capacity = Math.floor((PAGE_BYTES - HEADER_BYTES) / BRANCH_BYTES); let nextCount = 0;
-      try {
-        for (let start = 0; start < count; start += capacity) {
-          const size = Math.min(capacity, count - start), rows = readAt(input, start * BRANCH_BYTES, size * BRANCH_BYTES);
-          const node = Buffer.alloc(PAGE_BYTES); node.writeUInt32LE(1, 0); node.writeUInt32LE(size, 4); rows.copy(node, HEADER_BYTES); writeAll(this.lexicon, node);
-          const summary = Buffer.from(rows.subarray((size - 1) * BRANCH_BYTES, size * BRANCH_BYTES));
-          summary.writeUInt32LE(this.pages, 12); writeAll(output, summary); rootPage = this.pages++;
-          nextCount++;
-        }
-      } finally { closeSync(input); closeSync(output); }
-      count = nextCount; level++;
+    try {
+      this.flushLeaf(); closeSync(this.summaries); this.summaries = undefined;
+      closeSync(this.terms); this.terms = undefined;
+      let count = this.summaryCount, level = 0, rootPage = count ? this.pages - 1 : null;
+      while (count > 1) {
+        const capacity = Math.floor((PAGE_BYTES - HEADER_BYTES) / BRANCH_BYTES); let nextCount = 0;
+        const input = openSync(join(this.work, 'level-' + level + '.tmp'), 'r');
+        try {
+          const output = openSync(join(this.work, 'level-' + (level + 1) + '.tmp'), 'w');
+          try {
+            for (let start = 0; start < count; start += capacity) {
+              const size = Math.min(capacity, count - start), rows = readAt(input, start * BRANCH_BYTES, size * BRANCH_BYTES);
+              const node = Buffer.alloc(PAGE_BYTES); node.writeUInt32LE(1, 0); node.writeUInt32LE(size, 4); rows.copy(node, HEADER_BYTES); writeAll(this.lexicon, node);
+              const summary = Buffer.from(rows.subarray((size - 1) * BRANCH_BYTES, size * BRANCH_BYTES));
+              summary.writeUInt32LE(this.pages, 12); writeAll(output, summary); rootPage = this.pages++;
+              nextCount++;
+            }
+          } finally { closeSync(output); }
+        } finally { closeSync(input); }
+        unlinkSync(join(this.work, 'level-' + level + '.tmp'));
+        count = nextCount; level++;
+      }
+      closeSync(this.lexicon); this.lexicon = undefined;
+      return { rootPage, levels: level + 1, vocabulary: this.termCount, lexiconPages: this.pages, termBytes: this.termBytes };
+    } finally { this.close(); }
+  }
+  close() {
+    for (const key of ['lexicon', 'terms', 'summaries']) {
+      const fd = this[key]; this[key] = undefined;
+      if (fd !== undefined) closeSync(fd);
     }
-    closeSync(this.lexicon);
-    return { rootPage, levels: level + 1, vocabulary: this.termCount, lexiconPages: this.pages, termBytes: this.termBytes };
+    if (this.work) { rmSync(this.work, { recursive: true, force: true }); this.work = undefined; }
   }
 }
 export class DiskMetadata {

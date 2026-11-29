@@ -15,12 +15,14 @@ export function writePagedIndex(index, readPage, directory, provenance = {}, onP
   finally { documents.close(); }
   const writer = new PagedIndexWriter(directory, { positions: index.positions, analyzer: index.analyzer,
     documents: index.ids.length, totalTokens: index.totalTokens, provenance }, doc => index.lengths[doc], onProgress);
-  for (const [term, descriptor] of index.lexicon) for (const number of descriptor.chunks) {
-    const page = readPage(number), decoded = decodePage(page, index.positions), entries = [];
-    for (const entry of decoded.entries) entries.push({ doc: entry.doc, fields: index.positions ? entry.positions : entry.counts });
-    writer.add(term, entries, { page, rawBytes: decoded.rawBytes });
-  }
-  return writer.finish();
+  try {
+    for (const [term, descriptor] of index.lexicon) for (const number of descriptor.chunks) {
+      const page = readPage(number), decoded = decodePage(page, index.positions), entries = [];
+      for (const entry of decoded.entries) entries.push({ doc: entry.doc, fields: index.positions ? entry.positions : entry.counts });
+      writer.add(term, entries, { page, rawBytes: decoded.rawBytes });
+    }
+    return writer.finish();
+  } finally { writer.close(); }
 }
 export function convertLegacy(directory, output) {
   const start = performance.now(), baseline = process.memoryUsage();

@@ -30,6 +30,6 @@ const report = { corpus, tokenManifest, variant, implementation, actualTokenSha2
     memoryBefore, memoryAfter: process.memoryUsage(), peakRssKiB: process.resourceUsage().maxRSS },
   limitations: ['Pending byte accounting is a conservative estimate, measured peak RSS is reported separately.',
     'One source document and one term/document entry can exceed a pending budget.',
-    'Temporary runs remain on disk; paths and merge fan-in are memory bounded.'] };
+    'Consumed merge runs and owned scratch directories are removed; peak disk remains a separately measured resource.'] };
 built = null; global.gc?.(); global.gc?.(); report.memoryAfterRelease = process.memoryUsage();
 writeFileSync(join(outputDirectory, 'build.json'), JSON.stringify(report) + '\n'); console.log(JSON.stringify(report.build));

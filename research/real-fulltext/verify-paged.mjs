@@ -10,7 +10,7 @@ import { buildPagedSpillIndex } from './paged-spill.mjs';
 import { fileByteStore, PageCache } from './paged-storage.mjs';
 
 const directory = mkdtempSync(join(tmpdir(), 'paged-fts-test-')), rows = [];
-let comparisons = 0;
+let comparisons = 0, lifecycleChecks = 0;
 for (let i = 0; i < 800; i++) rows.push({ id: i % 2 ? 'id-' + (1000 - i) : 'ชื่อ-' + i,
   title: ['alpha beta', 'beta gamma', 'ตรวจ OCT', '日本 語', '한국어', 'مرحبا العالم'][i % 6] + ' unique' + i,
   body: i % 7 ? 'alpha beta gamma alpha delta' : 'rare omega ' + 'delta '.repeat(i % 31) });
@@ -43,9 +43,25 @@ try {
         }
       }
     }
+    const concurrent = { text: 'alpha beta', mode: 'and', limit: 7, weights: [1, 1], sourcePolicy: 'snapshot' };
+    const concurrentExpected = await reference.search(concurrent);
+    for (const found of await Promise.all([reader.search(concurrent), reader.search({ ...concurrent, algorithm: 'exhaustive' })])) {
+      assert.deepEqual(found.results, concurrentExpected.results); lifecycleChecks++;
+    }
+    const duringRead = new AbortController(), duringReason = new Error('cancelled during posting read');
+    const abortReader = new PagedTextReader(manifest, { sizes: store.sizes, async read(file, offset, length) {
+      const bytes = await store.read(file, offset, length);
+      if (file === 'postings.bin') duringRead.abort(duringReason);
+      return bytes;
+    } }, { cache: new PageCache(32768) });
+    await assert.rejects(abortReader.search({ ...concurrent, signal: duringRead.signal }), error => error === duringReason);
+    abortReader.clear(); lifecycleChecks++;
+    const callbackReason = new Error('source callback failed');
+    await assert.rejects(reader.search({ text: 'alpha', fetchSources: async () => { throw callbackReason; } }), error => error === callbackReason);
+    lifecycleChecks++;
     const controller = new AbortController(), reason = new Error('cancelled'); controller.abort(reason);
     await assert.rejects(reader.search({ text: 'alpha', signal: controller.signal, fetchSources }), error => error === reason);
     reader.clear(); assert.equal(cache.retained, 0); store.close();
   }
-  console.log(JSON.stringify({ comparisons, status: 'passed' }));
+  console.log(JSON.stringify({ comparisons, lifecycleChecks, status: 'passed' }));
 } finally { rmSync(directory, { recursive: true, force: true }); }

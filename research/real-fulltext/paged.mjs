@@ -1,10 +1,12 @@
 import { PagedBytes, DiskMetadata, sharedPageCache, PAGE_BYTES, DOCUMENT_BYTES } from './paged-storage.mjs';
 import { compileAnalyzer } from './analyzer.mjs';
 import { scoreFrequency, orderedWithin } from './index.mjs';
-import { decodePackedPage } from './packed.mjs';
+import { decodePackedRaw } from './packed.mjs';
+import { QueryInflater } from './query-inflater.mjs';
 
 class Cursor {
-  constructor(reader, term, stats) {
+  constructor(reader, term, stats, inflater, signal) {
+    this.inflater = inflater; this.signal = signal;
     this.reader = reader; this.term = term; this.stats = stats; this.at = 0; this.row = 0; this.doc = Infinity; this.scratch = {};
   }
   async initialize() {
@@ -14,7 +16,8 @@ class Cursor {
   async load() {
     if (this.block) return;
     const bytes = await this.reader.bytes.range('postings.bin', this.meta.offset, this.meta.bytes, this.stats);
-    this.block = decodePackedPage(bytes, this.reader.manifest.positions, { chunkSize: Math.max(64, this.meta.rawBytes) }, this.scratch); this.row = 0;
+    const raw = await this.inflater.decode(bytes, this.meta.rawBytes, { signal: this.signal });
+    this.block = decodePackedRaw(raw, this.reader.manifest.positions, this.scratch); this.row = 0;
     this.stats.pages++; this.stats.decodes++; this.stats.postings += this.block.docs.length;
     this.stats.postingBytes += this.meta.bytes;
   }
@@ -108,130 +111,135 @@ export class PagedTextReader {
       throw new TypeError('Unsupported paged query mode');
     if (weights[0] < 0 || weights[1] < 0) throw new TypeError('BM25 weights must be nonnegative');
     const check = () => { if (signal?.aborted) throw signal.reason; }; check();
-    const stats = newStats(), tokens = this.analyze(text), groups = [], byTerm = new Map(), cursors = [];
-    const expansion = { tokens, groups, truncated: [] };
-    for (const token of tokens) {
-      let cursor = byTerm.get(token);
-      if (!byTerm.has(token)) {
-        const term = await this.metadata.term(token, stats); check();
-        if (term) { cursor = new Cursor(this, term, stats); await cursor.initialize(); cursors.push(cursor); }
-        byTerm.set(token, cursor);
-      }
-      groups.push(cursor ? [{ term: token, edits: 0, df: cursor.term.df }] : []);
-    }
-    if (!tokens.length || !cursors.length || (mode !== 'or' && groups.some(group => !group.length)))
-      return { results: [], stats, complete: true, expansion };
-    const total = this.manifest.documents, average = this.manifest.totalTokens / total, orderedMode = mode === 'phrase' || mode === 'near';
-    // Exact stored-generation scorer maxima; other weights retain lazy traversal with no pruning.
-    const bounded = weights[0] === 1 && weights[1] === 1;
-    const heap = [], pending = [], ordered = [...cursors];
-    const compareDocs = (a, b) => a.doc - b.doc;
-    let documentPage, documentPageNumber = -1;
-    const sourceMatches = row => {
-      const fields = [this.analyze(row.title ?? ''), this.analyze(row.body ?? '')];
-      let present = 0;
-      for (const group of groups) {
-        let found = false;
-        for (const field of fields) for (const value of field) if (group.length && value === group[0].term) { found = true; break; }
-        if (found) present++;
-      }
-      if (mode === 'or' ? !present : present !== groups.length) return false;
-      if (!orderedMode) return true;
-      for (const field of fields) {
-        const lists = [];
-        for (const group of groups) {
-          const positions = [];
-          for (let i = 0; i < field.length; i++) if (field[i] === group[0].term) positions.push(i);
-          lists.push(positions);
+    // Block descriptors encode raw and compressed lengths as uint32.
+    // Query traversal awaits each posting decode; concurrent searches own separate handles.
+    const inflater = new QueryInflater({ maxRawBytes: 0xffffffff, maxCompressedBytes: 0xffffffff });
+    try {
+      const stats = newStats(), tokens = this.analyze(text), groups = [], byTerm = new Map(), cursors = [];
+      const expansion = { tokens, groups, truncated: [] };
+      for (const token of tokens) {
+        let cursor = byTerm.get(token);
+        if (!byTerm.has(token)) {
+          const term = await this.metadata.term(token, stats); check();
+          if (term) { cursor = new Cursor(this, term, stats, inflater, signal); await cursor.initialize(); cursors.push(cursor); }
+          byTerm.set(token, cursor);
         }
-        if (orderedWithin(lists, mode === 'phrase' ? 0 : slop)) return true;
+        groups.push(cursor ? [{ term: token, edits: 0, df: cursor.term.df }] : []);
       }
-      return false;
-    };
-    const flush = async () => {
-      if (!pending.length) return;
-      pending.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-      const eligible = [], ids = [];
-      for (const item of pending) if (heap.length < limit || better(item, heap[0])) { eligible.push(item); ids.push(item.id); }
-      pending.length = 0;
-      if (!ids.length) return;
-      check(); stats.sourceCalls++; stats.sourceCandidates += ids.length; stats.sourcePeakBatch = Math.max(stats.sourcePeakBatch, ids.length);
-      const rows = await fetchSources(ids); check();
-      const current = new Map(); for (const row of rows) current.set(row.id, row);
-      for (const item of eligible) {
-        if (heap.length === limit && !better(item, heap[0])) continue;
-        const row = current.get(item.id); if (!row) continue;
-        stats.verified++;
-        if (sourceMatches(row)) retain(heap, item, limit);
-      }
-    };
-    const upper = (end, block) => {
-      let sum = 0;
-      // Sum in scorer query order so rounding cannot turn an upper bound downward.
-      for (const cursor of cursors) if (cursor.doc <= end) sum += block ? cursor.meta.maxScore : cursor.term.maxScore;
-      return sum;
-    };
-    for (;;) {
-      check(); stats.steps++;
-      if (stats.steps % 4096 === 0) { await new Promise(resolve => setImmediate(resolve)); check(); }
-      let first = Infinity;
-      for (const cursor of cursors) if (cursor.doc < first) first = cursor.doc;
-      if (first === Infinity) break;
-      const threshold = heap.length === limit ? heap[0].score : -Infinity;
-      if (bounded && threshold !== -Infinity && algorithm !== 'exhaustive') {
-        if (algorithm === 'blockmax') {
-          let end = Infinity;
-          for (const cursor of cursors) if (cursor.doc !== Infinity) end = Math.min(end, cursor.meta.last);
-          if (upper(end, true) < threshold) {
-            for (const cursor of cursors) if (cursor.doc <= end) { const pending = cursor.seek(end + 1); if (pending) await pending; }
+      if (!tokens.length || !cursors.length || (mode !== 'or' && groups.some(group => !group.length)))
+        return { results: [], stats, complete: true, expansion };
+      const total = this.manifest.documents, average = this.manifest.totalTokens / total, orderedMode = mode === 'phrase' || mode === 'near';
+      // Exact stored-generation scorer maxima; other weights retain lazy traversal with no pruning.
+      const bounded = weights[0] === 1 && weights[1] === 1;
+      const heap = [], pending = [], ordered = [...cursors];
+      const compareDocs = (a, b) => a.doc - b.doc;
+      let documentPage, documentPageNumber = -1;
+      const sourceMatches = row => {
+        const fields = [this.analyze(row.title ?? ''), this.analyze(row.body ?? '')];
+        let present = 0;
+        for (const group of groups) {
+          let found = false;
+          for (const field of fields) for (const value of field) if (group.length && value === group[0].term) { found = true; break; }
+          if (found) present++;
+        }
+        if (mode === 'or' ? !present : present !== groups.length) return false;
+        if (!orderedMode) return true;
+        for (const field of fields) {
+          const lists = [];
+          for (const group of groups) {
+            const positions = [];
+            for (let i = 0; i < field.length; i++) if (field[i] === group[0].term) positions.push(i);
+            lists.push(positions);
+          }
+          if (orderedWithin(lists, mode === 'phrase' ? 0 : slop)) return true;
+        }
+        return false;
+      };
+      const flush = async () => {
+        if (!pending.length) return;
+        pending.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        const eligible = [], ids = [];
+        for (const item of pending) if (heap.length < limit || better(item, heap[0])) { eligible.push(item); ids.push(item.id); }
+        pending.length = 0;
+        if (!ids.length) return;
+        check(); stats.sourceCalls++; stats.sourceCandidates += ids.length; stats.sourcePeakBatch = Math.max(stats.sourcePeakBatch, ids.length);
+        const rows = await fetchSources(ids); check();
+        const current = new Map(); for (const row of rows) current.set(row.id, row);
+        for (const item of eligible) {
+          if (heap.length === limit && !better(item, heap[0])) continue;
+          const row = current.get(item.id); if (!row) continue;
+          stats.verified++;
+          if (sourceMatches(row)) retain(heap, item, limit);
+        }
+      };
+      const upper = (end, block) => {
+        let sum = 0;
+        // Sum in scorer query order so rounding cannot turn an upper bound downward.
+        for (const cursor of cursors) if (cursor.doc <= end) sum += block ? cursor.meta.maxScore : cursor.term.maxScore;
+        return sum;
+      };
+      for (;;) {
+        check(); stats.steps++;
+        if (stats.steps % 4096 === 0) { await new Promise(resolve => setImmediate(resolve)); check(); }
+        let first = Infinity;
+        for (const cursor of cursors) if (cursor.doc < first) first = cursor.doc;
+        if (first === Infinity) break;
+        const threshold = heap.length === limit ? heap[0].score : -Infinity;
+        if (bounded && threshold !== -Infinity && algorithm !== 'exhaustive') {
+          if (algorithm === 'blockmax') {
+            let end = Infinity;
+            for (const cursor of cursors) if (cursor.doc !== Infinity) end = Math.min(end, cursor.meta.last);
+            if (upper(end, true) < threshold) {
+              for (const cursor of cursors) if (cursor.doc <= end) { const pending = cursor.seek(end + 1); if (pending) await pending; }
+              continue;
+            }
+          }
+          ordered.sort(compareDocs);
+          let pivot = Infinity;
+          for (const cursor of ordered) if (cursor.doc !== Infinity && upper(cursor.doc, false) >= threshold) { pivot = cursor.doc; break; }
+          if (pivot === Infinity) break;
+          if (pivot > first) {
+            for (const cursor of ordered) if (cursor.doc < pivot) { const pending = cursor.seek(pivot); if (pending) await pending; }
             continue;
           }
         }
-        ordered.sort(compareDocs);
-        let pivot = Infinity;
-        for (const cursor of ordered) if (cursor.doc !== Infinity && upper(cursor.doc, false) >= threshold) { pivot = cursor.doc; break; }
-        if (pivot === Infinity) break;
-        if (pivot > first) {
-          for (const cursor of ordered) if (cursor.doc < pivot) { const pending = cursor.seek(pivot); if (pending) await pending; }
-          continue;
+        const pageNumber = Math.floor(first * DOCUMENT_BYTES / PAGE_BYTES), documentAt = first * DOCUMENT_BYTES % PAGE_BYTES;
+        if (pageNumber !== documentPageNumber) {
+          documentPage = await this.bytes.page('documents.bin', pageNumber, stats); documentPageNumber = pageNumber; check();
         }
-      }
-      const pageNumber = Math.floor(first * DOCUMENT_BYTES / PAGE_BYTES), documentAt = first * DOCUMENT_BYTES % PAGE_BYTES;
-      if (pageNumber !== documentPageNumber) {
-        documentPage = await this.bytes.page('documents.bin', pageNumber, stats); documentPageNumber = pageNumber; check();
-      }
-      const length = documentPage.readUInt32LE(documentAt);
-      let score = 0, matched = 0;
-      for (const cursor of cursors) if (cursor.doc === first) {
-        if (!cursor.block) await cursor.load(); check();
-        const at = cursor.row * 2;
-        const frequency = cursor.block.counts[at] * weights[0] + cursor.block.counts[at + 1] * weights[1];
-        score += scoreFrequency(frequency, length, average, cursor.term.df, total);
-        matched++; stats.scoreEvaluations++;
-      }
-      let active = 0; for (const cursor of cursors) if (cursor.scratch.charge) active += cursor.scratch.charge;
-      stats.activeBlockBytes = Math.max(stats.activeBlockBytes, active);
-      let admitted = mode === 'or' || matched === cursors.length;
-      if (admitted) stats.nominated++;
-      if (admitted && orderedMode && this.manifest.positions) {
-        admitted = false;
-        for (let field = 0; field < 2 && !admitted; field++) {
-          const lists = [];
-          for (const token of tokens) lists.push(byTerm.get(token).positions(field));
-          admitted = orderedWithin(lists, mode === 'phrase' ? 0 : slop);
+        const length = documentPage.readUInt32LE(documentAt);
+        let score = 0, matched = 0;
+        for (const cursor of cursors) if (cursor.doc === first) {
+          if (!cursor.block) await cursor.load(); check();
+          const at = cursor.row * 2;
+          const frequency = cursor.block.counts[at] * weights[0] + cursor.block.counts[at + 1] * weights[1];
+          score += scoreFrequency(frequency, length, average, cursor.term.df, total);
+          matched++; stats.scoreEvaluations++;
         }
-        if (!admitted) stats.positionalRejected++;
+        let active = 0; for (const cursor of cursors) if (cursor.scratch.charge) active += cursor.scratch.charge;
+        stats.activeBlockBytes = Math.max(stats.activeBlockBytes, active);
+        let admitted = mode === 'or' || matched === cursors.length;
+        if (admitted) stats.nominated++;
+        if (admitted && orderedMode && this.manifest.positions) {
+          admitted = false;
+          for (let field = 0; field < 2 && !admitted; field++) {
+            const lists = [];
+            for (const token of tokens) lists.push(byTerm.get(token).positions(field));
+            admitted = orderedWithin(lists, mode === 'phrase' ? 0 : slop);
+          }
+          if (!admitted) stats.positionalRejected++;
+        }
+        if (admitted && (heap.length < limit || score >= heap[0].score)) {
+          const id = (await this.bytes.range('identities.bin', documentPage.readDoubleLE(documentAt + 8), documentPage.readUInt32LE(documentAt + 4), stats)).toString();
+          const item = { id, score };
+          if (sourcePolicy === 'snapshot') retain(heap, item, limit);
+          else { pending.push(item); if (pending.length >= sourceBatch) await flush(); }
+        }
+        for (const cursor of cursors) if (cursor.doc === first) { const pending = cursor.next(); if (pending) await pending; }
       }
-      if (admitted && (heap.length < limit || score >= heap[0].score)) {
-        const id = (await this.bytes.range('identities.bin', documentPage.readDoubleLE(documentAt + 8), documentPage.readUInt32LE(documentAt + 4), stats)).toString();
-        const item = { id, score };
-        if (sourcePolicy === 'snapshot') retain(heap, item, limit);
-        else { pending.push(item); if (pending.length >= sourceBatch) await flush(); }
-      }
-      for (const cursor of cursors) if (cursor.doc === first) { const pending = cursor.next(); if (pending) await pending; }
-    }
-    if (sourcePolicy !== 'snapshot') await flush(); check();
-    heap.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    return { results: heap, stats, complete: true, expansion };
+      if (sourcePolicy !== 'snapshot') await flush(); check();
+      heap.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      return { results: heap, stats, complete: true, expansion };
+    } finally { await inflater.close(); }
   }
 }

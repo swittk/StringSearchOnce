@@ -22,7 +22,7 @@ const sourcePolicy = process.env.TEXT_SOURCE_POLICY ?? 'current';
 const reference = process.env.TEXT_REFERENCE_RESULTS
   ? new Map(JSON.parse(readFileSync(process.env.TEXT_REFERENCE_RESULTS)).samples.map(sample => [sample.id, sample])) : null;
 const implementation = {};
-for (const name of ['paged.mjs', 'paged-storage.mjs', 'packed.mjs', 'index.mjs', 'analyzer.mjs', 'run-paged.mjs'])
+for (const name of ['paged.mjs', 'paged-storage.mjs', 'query-inflater.mjs', 'packed.mjs', 'index.mjs', 'analyzer.mjs', 'run-paged.mjs'])
   implementation[name] = createHash('sha256').update(readFileSync(new URL(name, import.meta.url))).digest('hex');
 const statsSum = {}, times = [], cpuStart = process.cpuUsage(), start = performance.now();
 const output = openSync(join(outputDirectory, 'samples.jsonl'), 'w');
@@ -33,7 +33,8 @@ try { writeFileSync(join(outputDirectory, 'smaps-before.txt'), readFileSync('/pr
 const before = process.memoryUsage(), manifest = JSON.parse(readFileSync(join(indexDirectory, 'manifest.json')));
 const corpus = JSON.parse(readFileSync(join(profileDirectory, 'manifest.json')));
 if (manifest.provenance.corpus.documentFileSha256 !== corpus.documentFileSha256) throw new Error('Index and sources belong to different corpora');
-const cache = new PageCache(Number(process.env.TEXT_CACHE_BYTES ?? 4 * 1024 * 1024)), store = fileByteStore(indexDirectory, pagedFiles);
+const readSlabBytes = Number(process.env.TEXT_READ_SLAB_BYTES ?? 0);
+const cache = new PageCache(Number(process.env.TEXT_CACHE_BYTES ?? 4 * 1024 * 1024)), store = fileByteStore(indexDirectory, pagedFiles, { readSlabBytes });
 const reader = new PagedTextReader(manifest, store, { cache });
 const source = sourcePolicy === 'current' ? sourceFile(join(profileDirectory, 'docs.jsonl'), sourceOffsets) : null;
 const opened = process.memoryUsage(); global.gc?.(); global.gc?.(); const idle = process.memoryUsage();
@@ -67,6 +68,7 @@ try {
   times.sort((a, b) => a - b);
   for (const key of Object.keys(metrics)) metrics[key] /= completed || 1;
   const report = { node: process.version, implementation, algorithm, sourcePolicy, resultLimit, repetitions, perLanguage: counts,
+    readSlabBytes, readAllocations: { ...store.allocationStats },
     samples: completed, allQueries: allQueries.length, referenceCompared: reference ? completed : 0,
     latency: { p50: times[Math.ceil(times.length * 0.5) - 1], p95: times[Math.ceil(times.length * 0.95) - 1],
       max: times.at(-1), state: process.env.TEXT_COLD_READER === '1' ? 'evicted reader per query; OS cache uncontrolled' : 'shared reader sequence; OS cache uncontrolled' },
@@ -76,6 +78,8 @@ try {
     manifest, corpus, limitations: ['Reference result/query fixtures are harness-owned and loaded before baseline.',
       'Source records are fetched from JSONL using a disk-backed ordinal-offset adapter.',
       'Idle and peak memory are separate; OS file cache is not included in JS/external counters.',
+      'Read allocation counters are cumulative backing requests; activeSlabBytes is the current store-owned slab, released on close; returned views can outlive it.',
+      'Read slabs are per store; this single-index experiment does not establish a shared multi-index budget.',
       'This is a paged research reader, not a production FTS or update API.'] };
   writeFileSync(join(outputDirectory, 'results.json'), JSON.stringify(report) + '\n'); console.log(JSON.stringify(report));
 } finally { closeSync(output); source?.close(); store.close(); }

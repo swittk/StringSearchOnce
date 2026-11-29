@@ -8,8 +8,10 @@ export const pagedFiles = ['lexicon.bin', 'terms.bin', 'documents.bin', 'identit
 export class DocumentWriter {
   constructor(directory) {
     mkdirSync(directory, { recursive: true });
-    this.documents = openSync(join(directory, 'documents.bin'), 'w');
-    this.identities = openSync(join(directory, 'identities.bin'), 'w');
+    try {
+      this.documents = openSync(join(directory, 'documents.bin'), 'w');
+      this.identities = openSync(join(directory, 'identities.bin'), 'w');
+    } catch (error) { this.close(); throw error; }
     this.idBytes = 0; this.count = 0; this.totalTokens = 0;
   }
   add(id, length) {
@@ -18,7 +20,12 @@ export class DocumentWriter {
     writeAll(this.documents, row); writeAll(this.identities, bytes); this.idBytes += bytes.length;
     this.count++; this.totalTokens += length;
   }
-  close() { closeSync(this.documents); closeSync(this.identities); }
+  close() {
+    for (const key of ['documents', 'identities']) {
+      const fd = this[key]; this[key] = undefined;
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
 }
 export function lengthFile(directory, cacheBytes = 256 * 1024) {
   const path = join(directory, 'documents.bin'), fd = openSync(path, 'r'), size = statSync(path).size;
@@ -39,9 +46,12 @@ export class PagedIndexWriter {
   constructor(directory, { positions, analyzer, documents, totalTokens, provenance = {} }, readLength, onProgress = () => {}) {
     this.directory = directory; this.profile = { positions, analyzer, documents, totalTokens, provenance };
     this.readLength = readLength; this.onProgress = onProgress;
-    this.postings = openSync(join(directory, 'postings.bin'), 'w+');
-    this.blocks = openSync(join(directory, 'blocks.bin'), 'w+');
-    this.lexicon = new LexiconWriter(directory); this.hash = createHash('sha256');
+    try {
+      this.postings = openSync(join(directory, 'postings.bin'), 'w+');
+      this.blocks = openSync(join(directory, 'blocks.bin'), 'w+');
+      this.lexicon = new LexiconWriter(directory);
+    } catch (error) { this.close(); throw error; }
+    this.hash = createHash('sha256');
     this.postingOffset = 0; this.blockCount = 0; this.terms = 0;
   }
   add(term, entries, encoded) {
@@ -76,13 +86,23 @@ export class PagedIndexWriter {
     if (++this.terms % 100000 === 0) this.onProgress({ terms: this.terms, blocks: this.blockCount, postingBytes: this.postingOffset });
   }
   finish() {
-    this.finishTerm(); this.term = undefined;
-    closeSync(this.postings); closeSync(this.blocks);
-    const tree = this.lexicon.finish();
-    const manifest = { version: 'paged-fts-1', ...this.profile, blocks: this.blockCount, ...tree,
-      boundsProfile: { weights: [1, 1], k1: 1.2, b: 0.75 }, postingsSha256: this.hash.digest('hex'), files: {} };
-    for (const name of pagedFiles) manifest.files[name] = statSync(join(this.directory, name)).size;
-    writeFileSync(join(this.directory, 'manifest.json'), JSON.stringify(manifest) + '\n');
-    return manifest;
+    try {
+      this.finishTerm(); this.term = undefined;
+      closeSync(this.postings); this.postings = undefined;
+      closeSync(this.blocks); this.blocks = undefined;
+      const tree = this.lexicon.finish();
+      const manifest = { version: 'paged-fts-1', ...this.profile, blocks: this.blockCount, ...tree,
+        boundsProfile: { weights: [1, 1], k1: 1.2, b: 0.75 }, postingsSha256: this.hash.digest('hex'), files: {} };
+      for (const name of pagedFiles) manifest.files[name] = statSync(join(this.directory, name)).size;
+      writeFileSync(join(this.directory, 'manifest.json'), JSON.stringify(manifest) + '\n');
+      return manifest;
+    } finally { this.close(); }
+  }
+  close() {
+    for (const key of ['postings', 'blocks']) {
+      const fd = this[key]; this[key] = undefined;
+      if (fd !== undefined) closeSync(fd);
+    }
+    this.lexicon?.close();
   }
 }

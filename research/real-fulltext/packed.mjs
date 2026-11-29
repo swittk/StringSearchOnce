@@ -7,7 +7,10 @@ function number(bytes, state) {
   return value;
 }
 export function decodePackedPage(bytes, positions, inflateOptions, scratch = {}) {
-  const raw = inflateRawSync(bytes, inflateOptions), state = { at: 0 }, count = number(raw, state);
+  return decodePackedRaw(inflateRawSync(bytes, inflateOptions), positions, scratch);
+}
+export function decodePackedRaw(raw, positions, scratch = {}) {
+  const state = { at: 0 }, count = number(raw, state);
   if (!scratch.docs || scratch.docs.length < count) {
     scratch.docs = new Uint32Array(count); scratch.counts = new Uint32Array(count * 2);
     scratch.offsets = new Uint32Array(positions ? count * 2 + 1 : 0);
