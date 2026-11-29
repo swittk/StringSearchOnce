@@ -1,3 +1,4 @@
+import { SharedRead } from './sharedRead';
 import { ByteCache, CacheBudget } from './searchCache';
 import { addAbortListener } from 'node:events';
 import { compactPostingChunk, copyPostingChunkRange, countPostingChunkRange, postingChunkOrdinal, postingChunkOrdinals, seekPostingChunk, type PostingChunkValues } from './postingChunkValues';
@@ -677,7 +678,7 @@ type DirectoryLoad = { promise: Promise<void>; waiters?: Set<DirectoryWaiter> };
 export class PostingReader {
   private directory: DirectoryEntry[] = [];
   private readonly directoryCache?: ByteCache<readonly DirectoryEntry[]>;
-  private readonly pendingDirectory = new Map<number, Promise<readonly DirectoryEntry[]>>();
+  private readonly pendingDirectory = new Map<number, SharedRead<readonly DirectoryEntry[]>>();
   private lexiconCache: ByteCache<readonly PostingTerm[]>;
   private readonly pendingLexicon = new Map<number, Promise<readonly PostingTerm[]>>();
   private opened?: DirectoryLoad;
@@ -876,12 +877,13 @@ export class PostingReader {
     this.counters.directoryEstimatedBytes = retained;
     this.counters.lexiconEstimatedBytes = retained;
   }
-  private async readDirectoryPage(number: number): Promise<readonly DirectoryEntry[]> {
+  private async readDirectoryPage(number: number, signal?: AbortSignal): Promise<readonly DirectoryEntry[]> {
+    signal?.throwIfAborted();
     const cached = this.directoryCache!.get(number);
     if (cached) return cached;
     let pending = this.pendingDirectory.get(number);
     if (!pending) {
-      pending = (async () => {
+      pending = new SharedRead<readonly DirectoryEntry[]>(async () => {
         const bytes = await this.readPage('directory', number);
         this.counters.directoryBytes += bytes.byteLength;
         const raw: unknown = JSON.parse(new TextDecoder().decode(bytes));
@@ -901,10 +903,12 @@ export class PostingReader {
           throw new Error('POSTING_DIRECTORY_COUNT_MISMATCH');
         this.directoryCache!.put(number, entries, retained);
         return entries;
-      })().finally(() => this.pendingDirectory.delete(number));
+      });
       this.pendingDirectory.set(number, pending);
+      void pending.promise.then(() => this.pendingDirectory.delete(number),
+        () => this.pendingDirectory.delete(number));
     }
-    return pending;
+    return pending.wait(signal);
   }
   /** Search physical directory pages; no resident array grows with the vocabulary. */
   private async pagedDirectoryLowerBound(term: string, signal?: AbortSignal): Promise<number | undefined> {
@@ -912,7 +916,7 @@ export class PostingReader {
     let selected: readonly DirectoryEntry[] | undefined;
     while (lo < hi) {
       signal?.throwIfAborted();
-      const mid = lo + Math.floor((hi - lo) / 2), page = await this.readDirectoryPage(mid);
+      const mid = lo + Math.floor((hi - lo) / 2), page = await this.readDirectoryPage(mid, signal);
       signal?.throwIfAborted();
       if (page[page.length - 1]![0] < term) lo = mid + 1;
       else { hi = mid; selected = page; }
@@ -927,19 +931,19 @@ export class PostingReader {
     }
     return entries[lo]?.[1];
   }
-  private async pagedDirectoryEntry(number: number): Promise<DirectoryEntry | undefined> {
+  private async pagedDirectoryEntry(number: number, signal?: AbortSignal): Promise<DirectoryEntry | undefined> {
     if (number < 0 || number >= this.manifest.lexiconPages) return undefined;
     let lo = 0, hi = this.manifest.directoryPages;
     while (lo < hi) {
-      const mid = lo + Math.floor((hi - lo) / 2), page = await this.readDirectoryPage(mid);
+      const mid = lo + Math.floor((hi - lo) / 2), page = await this.readDirectoryPage(mid, signal);
       if (number < page[0]![1]) hi = mid;
       else if (number > page[page.length - 1]![1]) lo = mid + 1;
       else return page[number - page[0]![1]];
     }
     throw new Error('POSTING_DIRECTORY_COUNT_MISMATCH');
   }
-  private async pagedCaseSensitiveKeys(): Promise<boolean> {
-    const last = await this.pagedDirectoryEntry(this.manifest.lexiconPages - 1);
+  private async pagedCaseSensitiveKeys(signal?: AbortSignal): Promise<boolean> {
+    const last = await this.pagedDirectoryEntry(this.manifest.lexiconPages - 1, signal);
     return Boolean(last?.[0].startsWith(caseSensitivePostingPrefix));
   }
   private directoryLowerBound(term: string): number {
@@ -1361,7 +1365,7 @@ export class PostingReader {
     }
     if (words.length > 1 && (!gramTerms.size || options.caseSensitive && matchingWords.every(word => ordinaryPostingCharacter.test(word))))
       throw new Error('POSTING_QUERY_TOO_SHORT');
-    const extra = Boolean(options.caseSensitive && (this.sharedCache ? await this.pagedCaseSensitiveKeys() : this.directory.at(-1)?.[0].startsWith(caseSensitivePostingPrefix)));
+    const extra = Boolean(options.caseSensitive && (this.sharedCache ? await this.pagedCaseSensitiveKeys(signal) : this.directory.at(-1)?.[0].startsWith(caseSensitivePostingPrefix)));
     const tiers = createPostingTiers(this.manifest.kinds, ordinaryPostingCharacter.test(phrase));
     let steps = 0, lastYield = 0;
     const ceiling = new Error('POSTING_CURSOR_LIMIT');

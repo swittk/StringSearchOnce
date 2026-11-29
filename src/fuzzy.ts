@@ -38,6 +38,34 @@ function compareScore(a: FuzzyScore | Boundary, aId: string, b: FuzzyScore | Bou
   return a[0]! - b[0]! || a[1]! - b[1]! || a[2]! - b[2]! || comparePostingIds(aId, bId);
 }
 
+/** Only the best page and one lookahead retain fetched source objects. */
+function keepBest<T>(heap: Ranked<T>[], value: Ranked<T>, capacity: number): void {
+  const compare = (a: Ranked<T>, b: Ranked<T>) => compareScore(a.score, a.id, b.score, b.id);
+  if (heap.length < capacity) {
+    let at = heap.length;
+    heap.push(value);
+    while (at > 0) {
+      const parent = (at - 1) >>> 1;
+      if (compare(heap[parent]!, value) >= 0) break;
+      heap[at] = heap[parent]!;
+      at = parent;
+    }
+    heap[at] = value;
+    return;
+  }
+  if (compare(value, heap[0]!) >= 0) return;
+  let at = 0;
+  for (;;) {
+    let child = at * 2 + 1;
+    if (child >= heap.length) break;
+    if (child + 1 < heap.length && compare(heap[child + 1]!, heap[child]!) > 0) child++;
+    if (compare(value, heap[child]!) >= 0) break;
+    heap[at] = heap[child]!;
+    at = child;
+  }
+  heap[at] = value;
+}
+
 type TrieWaiter = {
   subscription: Disposable;
   resolve: (trie: FuzzyTrie) => void; reject: (error: unknown) => void;
@@ -300,8 +328,8 @@ export class FuzzyReader {
           const score = await scoreFuzzy(names, q, this.kinds, work);
           if (!score) continue;
           if (fuzzyAfter && compareScore(score, id, fuzzyAfter, fuzzyAfter[3]) <= 0) continue;
-          ranked.push({ id, score, hit: { object: row, stage: 'fuzzy', kind: this.manifest.kinds[score[2]]!,
-            distance: score[0], scope: q.scope } });
+          keepBest(ranked, { id, score, hit: { object: row, stage: 'fuzzy', kind: this.manifest.kinds[score[2]]!,
+            distance: score[0], scope: q.scope } }, limit - result.results.length + 1);
         }
         await work.yield();
         if (ids.length > available) throw new FuzzyLimit('sourceCandidates');

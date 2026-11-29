@@ -169,7 +169,9 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
         const base = frame.at * manifest.maskWords;
         if (tokensOnly) {
           const loaded = trie.word(masksAt + base + firstWord, work.signal);
-          if ((typeof loaded === 'number' ? loaded : await loaded) & tokenMask) {
+          const bits = typeof loaded === 'number' ? loaded : await loaded;
+          work.check();
+          if (bits & tokenMask) {
             const text = path.join(''), key = 'w|' + (q.caseSensitive ? foldPostingText(text) : text);
             if (!keys.has(key)) {
               if (work.termKeys >= work.maxTermKeys) throw new FuzzyLimit('termKeys');
@@ -181,6 +183,7 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
           for (let word = firstWord; word <= lastWord; word++) {
             const loaded = trie.word(masksAt + base + word, work.signal);
             let bits = typeof loaded === 'number' ? loaded : await loaded;
+            work.check();
             if (word === firstWord) bits &= firstMask;
             if (word === lastWord) bits &= lastMask;
             while (bits) {
@@ -201,6 +204,7 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
       frame.edge = typeof start === 'number' ? start : await start;
       const end = trie.word(frame.at + 1, work.signal);
       frame.end = typeof end === 'number' ? end : await end;
+      work.check();
       if (work.states % 1024 === 0 || work.editCells - work.lastYieldCells >= 8192) await work.yield();
     }
     if (frame.edge >= frame.end) {
@@ -208,18 +212,23 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
     }
     const edge = frame.edge++, loadedPoint = trie.word(pointsAt + edge, work.signal);
     const point = String.fromCodePoint(typeof loadedPoint === 'number' ? loadedPoint : await loadedPoint);
+    work.check();
     if (tokensOnly && /\s/u.test(point)) continue;
     if (frame.all) {
       const target = trie.word(targetsAt + edge, work.signal);
-      path.push(point); stack.push({ at: typeof target === 'number' ? target : await target,
+      const at = typeof target === 'number' ? target : await target;
+      work.check();
+      path.push(point); stack.push({ at,
         edge: -1, end: 0, all: true, best: 0 }); continue;
     }
     const { row, minimum } = nextRow(q, point, path.length + 1, frame.previous!, frame.older, frame.previousPoint, work);
     if (work.editCells - work.lastYieldCells >= 8192) await work.yield();
     if (q.scope === 'infix' || minimum <= q.radius) {
       const target = trie.word(targetsAt + edge, work.signal);
+      const at = typeof target === 'number' ? target : await target;
+      work.check();
       path.push(point);
-      stack.push({ at: typeof target === 'number' ? target : await target,
+      stack.push({ at,
         edge: -1, end: 0, all: false, previous: row, older: frame.previous,
         previousPoint: point, best: Math.min(frame.best, row[length]!) });
     }

@@ -1,9 +1,10 @@
-import { addAbortListener } from 'node:events';
+import { inflateRawSync } from 'node:zlib';
+import { SharedRead } from './sharedRead';
 import { ByteCache } from './searchCache';
 import { optionalSearchCache } from './optionalSearchCache';
 import { endianness } from 'node:os';
 import {
-  foldPostingText, packPostingPage, unpackPostingPage,
+  foldPostingText, packPostingPage,
   type PostingDocument, type PostingManifest,
 } from './postingFormat';
 
@@ -105,16 +106,10 @@ export function buildFuzzyIndex(input: readonly PostingDocument[], posting: Post
     nodes, maskWords, bytes: bytes.length, pages: pages.length }, pages };
 }
 
-type PageWaiter = {
-  subscription: Disposable;
-  resolve: (page: DataView) => void; reject: (error: unknown) => void;
-};
-type PageLoad = { promise: Promise<DataView>; waiters?: Set<PageWaiter> };
-
 /** The packed format is unchanged; only visited 64 KiB pages become resident. */
 export class FuzzyTrie {
   private readonly cache = new ByteCache<DataView>(optionalSearchCache.limit, optionalSearchCache);
-  private readonly pending = new Map<number, PageLoad>();
+  private readonly pending = new Map<number, SharedRead<DataView>>();
   readonly counters = { storeReads: 0, pagesRead: 0, pageDecodes: 0 };
   constructor(private manifest: FuzzyManifest, private store: FuzzyPageStore) {}
   cacheBytes(): number { return this.cache.bytes; }
@@ -125,50 +120,27 @@ export class FuzzyTrie {
     const byte = index * 4, number = Math.floor(byte / blockBytes), offset = byte % blockBytes;
     const cached = this.cache.get(number);
     if (cached) return cached.getUint32(offset, true);
-    const load = this.loadPage(number);
-    if (!signal || !load.waiters) return load.promise.then(page => page.getUint32(offset, true));
-    const waiters = load.waiters;
-    return new Promise<DataView>((resolve, reject) => {
-      const waiter: PageWaiter = { resolve, reject, subscription: addAbortListener(signal, () => {
-        waiters.delete(waiter);
-        waiter.subscription[Symbol.dispose]();
-        reject(signal.reason);
-      }) };
-      waiters.add(waiter);
-    }).then(page => page.getUint32(offset, true));
+    return this.loadPage(number).wait(signal).then(page => page.getUint32(offset, true));
   }
-  private loadPage(number: number): PageLoad {
+  private loadPage(number: number): SharedRead<DataView> {
     const pending = this.pending.get(number);
     if (pending) return pending;
-    // Publish ownership before invoking an adapter which may synchronously reenter.
-    const load: PageLoad = {
-      promise: Promise.resolve().then(async () => {
-        this.counters.storeReads++;
-        const pages = await this.store.readPages(this.manifest.generation, [number]);
-        this.counters.pagesRead += pages.size;
-        const bytes = unpackPostingPage(pages.get(number)!, blockBytes);
-        this.counters.pageDecodes++;
-        const page = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        this.cache.put(number, page, bytes.buffer.byteLength);
-        return page;
-      }),
-      waiters: new Set(),
-    };
+    const load = new SharedRead(async () => {
+      this.counters.storeReads++;
+      const pages = await this.store.readPages(this.manifest.generation, [number]);
+      this.counters.pagesRead += pages.size;
+      const length = Math.min(blockBytes, this.manifest.bytes - number * blockBytes);
+      const bytes = inflateRawSync(pages.get(number)!, {
+        maxOutputLength: length, chunkSize: Math.max(64, length),
+      });
+      this.counters.pageDecodes++;
+      const page = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      this.cache.put(number, page, bytes.buffer.byteLength);
+      return page;
+    });
     this.pending.set(number, load);
-    void load.promise.then(page => this.settle(number, load, page),
-      error => this.settle(number, load, undefined, error));
+    void load.promise.then(() => this.pending.delete(number), () => this.pending.delete(number));
     return load;
-  }
-  private settle(number: number, load: PageLoad, page?: DataView, error?: unknown): void {
-    this.pending.delete(number);
-    const waiters = load.waiters!;
-    load.waiters = undefined;
-    for (const waiter of waiters) {
-      waiter.subscription[Symbol.dispose]();
-      if (page) waiter.resolve(page);
-      else waiter.reject(error);
-    }
-    waiters.clear();
   }
 }
 
