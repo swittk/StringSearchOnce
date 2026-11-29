@@ -138,7 +138,10 @@ CodeRabbit subsequently verified the [source-order repair](https://github.com/sw
 and [abort-precedence repair](https://github.com/swittk/StringSearchOnce/pull/8#discussion_r4732716716)
 at `94b4ae2`. All 26 inline threads are resolved. These acknowledgments inspect
 the repairs and regression tests; executed-test evidence comes from the local
-runs and CI. The independent final-source audit is pending.
+runs and CI. A separate final-source audit reviewed all 12 changed files at
+`94b4ae2`, including the public API, build/load format, matcher and routing,
+current-source eligibility, cursor binding, optional reader helpers and final
+repairs; it found no additional material defect.
 This is a record of complete reviews followed by repair verification, not a
 claim that the final commit received a new finding-free full CodeRabbit pass.
 
