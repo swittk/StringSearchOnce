@@ -188,6 +188,15 @@ export type PostingSearchResult<T> = {
   sourceRows: number;
   cursorSteps: number;
 };
+export type PostingTermOptions = {
+  minimumGroups?: number;
+  onProgress?: (cursorSteps: number) => void;
+  batchSize?: number;
+  maxCursorSteps?: number;
+  signal?: AbortSignal;
+};
+export type PostingTermStats = { cursorSteps: number; complete: boolean };
+
 /** Cache budgets count retained buffers plus conservative string-array estimates, not total V8 RSS. */
 export type PostingReaderOptions = {
   pageCacheBytes?: number;
@@ -1195,6 +1204,84 @@ export class PostingReader {
     this.pageCache.put(key, page, bytes.byteLength + page.offsets.byteLength + 704);
     return page;
   }
+  /**
+   * Exact-key unions within groups, minimum overlap across groups (default: all).
+   * Native candidate IDs require caller-owned current-source admission.
+   * The generator's final value reports work-budget exhaustion.
+   */
+  async *termIdBatches(
+    keys: readonly (readonly string[])[], options: PostingTermOptions = {}
+  ): AsyncGenerator<readonly string[], PostingTermStats> {
+    const { batchSize = 64, maxCursorSteps = 1000000, minimumGroups = keys.length, signal } = options;
+    const stats = { cursorSteps: 0, complete: true };
+    if (!keys.length) return stats;
+    const ceiling = new Error('POSTING_CURSOR_LIMIT');
+    const tick = () => {
+      signal?.throwIfAborted();
+      if (stats.cursorSteps >= maxCursorSteps) throw ceiling;
+      stats.cursorSteps++;
+    };
+    signal?.throwIfAborted();
+    await this.open();
+    const groups: PostingTerm[][] = [];
+    for (const group of keys) {
+      const entries: PostingTerm[] = [];
+      for (let at = 0; at < group.length; at += 256) {
+        signal?.throwIfAborted();
+        for (const found of await this.exactMany(group.slice(at, at + 256))) entries.push(...found);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      groups.push(entries);
+    }
+    let batch: number[] = [];
+    try {
+      if (minimumGroups === groups.length) {
+        const cursor = groups.length === 1 ? this.cursor(groups[0]!, tick) : this.intersection(groups, tick);
+        let ordinal = await cursor.seek(0);
+        while (ordinal !== Infinity) {
+          batch.push(ordinal);
+          if (batch.length === batchSize) {
+            signal?.throwIfAborted();
+            options.onProgress?.(stats.cursorSteps);
+            yield await this.objectIds(batch); batch = [];
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+          ordinal = await cursor.seek(ordinal + 1);
+        }
+      } else {
+        const cursors = groups.map((group) => this.cursor(group, tick));
+        for (const cursor of cursors) await cursor.seek(0);
+        let advances = 0;
+        for (;;) {
+          let ordinal = Infinity, overlap = 0;
+          for (const cursor of cursors) {
+            const value = cursor.peek();
+            if (value < ordinal) { ordinal = value; overlap = 1; }
+            else if (value === ordinal) overlap++;
+          }
+          if (ordinal === Infinity) break;
+          if (overlap >= minimumGroups) {
+            batch.push(ordinal);
+            if (batch.length === batchSize) {
+              signal?.throwIfAborted();
+              options.onProgress?.(stats.cursorSteps);
+              yield await this.objectIds(batch); batch = [];
+            }
+          }
+          for (const cursor of cursors) if (cursor.peek() === ordinal) await cursor.seek(ordinal + 1);
+          if (++advances % 256 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+      }
+    } catch (error) {
+      if (error !== ceiling) throw error;
+      stats.complete = false;
+    }
+    signal?.throwIfAborted();
+    options.onProgress?.(stats.cursorSteps);
+    if (batch.length) yield await this.objectIds(batch);
+    return stats;
+  }
+
   /** Enumerate immutable, ascending IDs in batches using only ID pages. */
   async *idBatches(): AsyncGenerator<readonly string[]> {
     const readSize = 8;

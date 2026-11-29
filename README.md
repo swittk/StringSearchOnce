@@ -251,3 +251,128 @@ callback path, not network or real database latency. No comparative claims
 about other engines are made.
 
 MIT licensed.
+
+## Optional fuzzy search
+
+The separate `stringsearchonce/fuzzy` entrypoint adds typo tolerance without
+loading fuzzy code or a fuzzy index for ordinary consumers. Build its sidecar
+from the same immutable rows and ordered kinds as the native generation. Publish
+both manifests and page sets together.
+
+```ts
+import { buildPostingGeneration } from 'stringsearchonce';
+import { buildFuzzyIndex, FuzzyReader } from 'stringsearchonce/fuzzy';
+
+const rows = [{ id: 'item-01', names: [{ kind: 'title', text: 'Coffee kettle' }] }];
+const native = buildPostingGeneration(rows, { generation: 'catalog-v1', kinds: ['title'] });
+const fuzzy = buildFuzzyIndex(rows, native.manifest);
+const reader = new FuzzyReader(
+  native.manifest,
+  { async readPages(_generation, kind, pages) {
+    return new Map(pages.map(page => [page, native.pages.get(kind)![page]!]));
+  } },
+  fuzzy.manifest,
+  { async readPages(_generation, pages) {
+    return new Map(pages.map(page => [page, fuzzy.pages[page]!]));
+  } },
+);
+const source = new Map(rows.map(row => [row.id, row]));
+const result = await reader.search({
+  text: 'cofee', scope: 'whole', radius: 1, metric: 'osa',
+  fetchSources: async ids => ids.flatMap(id => source.has(id) ? [source.get(id)!] : []),
+  getId: row => row.id,
+  getNames: row => row.names,
+});
+```
+
+The application owns storage and source authorization. `fetchSources` may omit
+denied or deleted records; `filterCandidates` may exclude additional rows.
+Current names are verified before ranking and applying the result limit.
+
+### Matching and order
+
+Edits count Unicode code points. `metric: 'levenshtein'` allows insertion,
+deletion and substitution; `'osa'` additionally allows an adjacent
+transposition. OSA is not unrestricted Damerau–Levenshtein: `ca` to `abc`
+costs three. The default metric is OSA and the default radius is one; radii zero,
+one and two are supported. `radius: 'adaptive'` deliberately permits zero
+edits below three normalized code points, one below seven, and two thereafter.
+
+Default normalization matches ordinary search: NFC, lowercase, final-sigma
+normalization, NFC, then trim. Accents and Thai marks remain. With
+`caseSensitive: true`, the edit metric uses case-preserving NFC text. Separate
+terminal profiles share packed trie edges; case-sensitive candidates are not
+nominated by applying the same radius to a lowercase query.
+
+| Scope | Fuzzy acceptance |
+| --- | --- |
+| `whole` (default) | A complete name or whitespace token |
+| `prefix` | A complete match or a prefix of a name/token |
+| `infix` | A complete match or a contiguous window inside one name |
+| `multiword` | Every query word matches a token; the total edit cost fits the radius |
+
+Multiword matching may use different names, any word order, or the same token
+more than once. It is not a positional phrase. Its final token permits prefix
+completion unless `lastWordPrefix: false`. Unlike ordinary search, an enabled
+fuzzy multiword query can answer all-single-character inputs such as `a b`.
+Raw prefix/infix distance permits an empty window when query length does not
+exceed the radius; choose an adaptive radius when broad short queries are
+undesirable.
+
+Existing ordinary tiers come first, even when an ordinary hit is outside the
+selected fuzzy scope. Fuzzy-only hits follow by edit distance, then whole-name,
+token, prefix or infix match, configured kind priority, and ASCII ID. Multiword
+ties use the best participating kind. Fuzzy hits have `stage: 'fuzzy'`,
+`distance` and `scope`.
+
+`activation: 'underfilled'` is the default and skips fuzzy work when a
+nonpaged ordinary result already fills the limit. `'always'` evaluates fuzzy
+candidates in that case too; `'off'` uses only ordinary retrieval.
+An empty query returns no rows and does not load the sidecar.
+
+### Work, memory and cancellation
+
+`FuzzyReader` creates its own native reader/cache on the supplied immutable
+store. It does not evict a separate ordinary reader's caches. Its optional
+`posting` constructor options configure those native caches; `maxIndexBytes`
+defaults to 256 MiB for the separately retained packed sidecar. Sidecar loading
+is lazy, or can be requested with `await reader.open()`. The array builder
+retains its dictionary and output during construction; it is not a bounded
+streaming builder.
+
+Search defaults are 10 results, 64 sources per batch, 10,000 source candidates,
+1,000,000 cursor steps, 1,000,000 trie states, 30,000 term keys and 20,000,000 edit
+cells. Configure `limit`, `batchSize`, `maxSourceCandidates`,
+`maxCursorSteps`, `maxStates`, `maxTermKeys` and `maxEditCells` explicitly
+when needed. Source and cursor budgets span ordinary and fuzzy work.
+
+Results report work counters, `complete` and `reasons`. A reached work ceiling
+returns `complete: false`; its partial matches are not a guaranteed global
+top-k prefix and do not receive a continuation cursor. Verification cannot
+recover candidates excluded by a work ceiling. Broad fuzzy/infix queries can
+still be expensive.
+
+An `AbortSignal` is checked between bounded traversal chunks and source
+operations. Active traversal yields to the event loop, but sharing a thread
+still consumes CPU. In-flight caller callbacks settle before their result is
+used. An aborted cold-load waiter detaches independently; the reader-owned
+immutable cache fill can continue for other waiters.
+
+### Pagination and generation changes
+
+`searchPage` adds the same `scopeKey`, `signingKey` and optional `cursor`
+shape as ordinary paging. Cursors bind the generation, normalized query, case
+mode, metric, radius, scope, final-word policy, activation and caller scope.
+Pages exhaust ordinary hits before fuzzy-only hits. An exactly full final
+ordinary page performs fuzzy lookahead so a subsequent cursor can reach fuzzy
+rows. Denied or stale rows do not prove that another page exists.
+
+Fuzzy ranking uses every admitted current candidate before taking a page; it
+does not stop at a snapshot-distance boundary. Keep the source view stable
+across pages, or include a source revision in `scopeKey` and restart after
+rank-changing edits. Rechecking sources removes stale matches but cannot
+discover newly introduced names absent from the indexed snapshot. Rebuild and
+publish a matching native/fuzzy generation for those changes.
+
+The ordinary `readLive` composite contract has a different rank boundary and
+is not a fuzzy overlay. This module does not introduce a mutable index service.

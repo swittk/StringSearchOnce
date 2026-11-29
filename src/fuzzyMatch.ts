@@ -1,0 +1,181 @@
+import { foldPostingText, postingGrams, postingNameKey, type PostingName } from './postingFormat';
+import { fuzzyText, type FuzzyManifest, type FuzzyTrie } from './fuzzyFormat';
+
+export type FuzzyScope = 'whole' | 'prefix' | 'infix' | 'multiword';
+export type FuzzyMetric = 'osa' | 'levenshtein';
+export type FuzzyReason = 'states' | 'editCells' | 'termKeys' | 'sourceCandidates' | 'cursorSteps' | 'ordinaryTerms';
+export type FuzzyPolicy = {
+  scope?: FuzzyScope; radius?: 0 | 1 | 2 | 'adaptive'; metric?: FuzzyMetric;
+  lastWordPrefix?: boolean; caseSensitive?: boolean;
+};
+export type PreparedFuzzy = {
+  text: string; points: readonly string[]; words: readonly string[];
+  scope: FuzzyScope; radius: number; transpose: boolean; lastWordPrefix: boolean; caseSensitive: boolean;
+};
+export function prepareFuzzy(text: string, policy: FuzzyPolicy): PreparedFuzzy {
+  if (text.length > 512) throw new Error('POSTING_QUERY_TOO_LONG');
+  const normalized = fuzzyText(text, Boolean(policy.caseSensitive)), points = Array.from(normalized);
+  const words = normalized ? normalized.split(/\s+/u) : [];
+  if (words.length > 32) throw new Error('POSTING_QUERY_TOO_LONG');
+  const radius = policy.radius === 'adaptive' ? points.length < 3 ? 0 : points.length < 7 ? 1 : 2 : policy.radius ?? 1;
+  return { text: normalized, points, words, radius, scope: policy.scope ?? 'whole',
+    transpose: policy.metric !== 'levenshtein', lastWordPrefix: policy.lastWordPrefix !== false,
+    caseSensitive: Boolean(policy.caseSensitive) };
+}
+export class FuzzyLimit extends Error {
+  constructor(readonly reason: FuzzyReason) { super('FUZZY_WORK_LIMIT'); }
+}
+export class FuzzyWork {
+  states = 0; editCells = 0; termKeys = 0; lastYieldCells = 0; calls = 0;
+  constructor(readonly maxStates: number, readonly maxEditCells: number, readonly maxTermKeys: number,
+    readonly signal?: AbortSignal) {}
+  check(): void { this.signal?.throwIfAborted(); }
+  cells(count: number): void {
+    if (this.editCells + count > this.maxEditCells) throw new FuzzyLimit('editCells');
+    this.editCells += count;
+  }
+  async yield(): Promise<void> {
+    this.check(); await new Promise<void>((resolve) => setImmediate(resolve)); this.check();
+    this.lastYieldCells = this.editCells; this.calls = 0;
+  }
+}
+function nextRow(q: PreparedFuzzy, point: string, depth: number, previous: Uint32Array,
+  older: Uint32Array | undefined, previousPoint: string | undefined, work: FuzzyWork,
+  row: Uint32Array = new Uint32Array(q.points.length + 1)): { row: Uint32Array; minimum: number } {
+  work.cells(q.points.length + 1);
+  row[0] = q.scope === 'infix' ? 0 : depth;
+  let minimum = row[0]!;
+  for (let j = 1; j <= q.points.length; j++) {
+    let value = Math.min(previous[j]! + 1, row[j - 1]! + 1,
+      previous[j - 1]! + Number(point !== q.points[j - 1]));
+    if (q.transpose && older && j > 1 && point === q.points[j - 2] && previousPoint === q.points[j - 1])
+      value = Math.min(value, older[j - 2]! + 1);
+    row[j] = value; minimum = Math.min(minimum, value);
+  }
+  return { row, minimum };
+}
+async function distance(q: PreparedFuzzy, text: string, scope: 'whole' | 'prefix' | 'infix',
+  work: FuzzyWork): Promise<number> {
+  if (++work.calls >= 64 || work.editCells - work.lastYieldCells >= 8192) await work.yield();
+  const target = Array.from(text), length = q.points.length;
+  if (scope === 'whole' && Math.abs(length - target.length) > q.radius) return q.radius + 1;
+  const query = { ...q, scope };
+  let previous: Uint32Array = Uint32Array.from({ length: length + 1 }, (_, i) => i);
+  let older: Uint32Array | undefined, buffer: Uint32Array = new Uint32Array(length + 1), priorPoint: string | undefined;
+  let best = length;
+  const end = scope === 'prefix' ? Math.min(target.length, length + q.radius) : target.length;
+  for (let i = 0; i < end; i++) {
+    const result = nextRow(query, target[i]!, i + 1, previous, older, priorPoint, work, buffer);
+    buffer = older ?? new Uint32Array(length + 1); older = previous; previous = result.row; priorPoint = target[i];
+    best = Math.min(best, previous[length]!);
+    if (scope === 'whole' && result.minimum > q.radius) return q.radius + 1;
+    if (scope !== 'whole' && best === 0) return 0;
+    if (work.editCells - work.lastYieldCells >= 8192) await work.yield();
+  }
+  return Math.min(q.radius + 1, scope === 'whole' ? previous[length]! : best);
+}
+/** [distance, match scope, configured name priority]. */
+export type FuzzyScore = readonly [number, number, number];
+export async function scoreFuzzy(names: readonly PostingName[], q: PreparedFuzzy,
+  kinds: ReadonlyMap<string, number>, work: FuzzyWork): Promise<FuzzyScore | undefined> {
+  const prepared: { text: string; words: string[]; kind: number }[] = [];
+  let preparedNames = 0;
+  for (const name of names) {
+    if (++preparedNames % 64 === 0) await work.yield();
+    const kind = kinds.get(name.kind);
+    if (kind === undefined) continue;
+    const text = fuzzyText(name.text, q.caseSensitive);
+    if (text) prepared.push({ text, words: text.split(/\s+/u), kind });
+  }
+  if (q.scope === 'multiword') {
+    let total = 0, kind = Infinity;
+    for (let i = 0; i < q.words.length; i++) {
+      const word = q.words[i]!, part = { ...q, text: word, points: Array.from(word) };
+      const scope = q.lastWordPrefix && i === q.words.length - 1 ? 'prefix' : 'whole';
+      let cost = q.radius + 1, selected = Infinity;
+      for (const name of prepared) for (const token of name.words) {
+        const value = await distance(part, token, scope, work);
+        if (value < cost || value === cost && name.kind < selected) { cost = value; selected = name.kind; }
+      }
+      total += cost; kind = Math.min(kind, selected);
+      if (total > q.radius) return;
+    }
+    return [total, 4, kind];
+  }
+  let best: FuzzyScore | undefined;
+  const accept = (cost: number, scope: number, kind: number) => {
+    if (cost <= q.radius && (!best || cost < best[0] ||
+      cost === best[0] && (scope < best[1] || scope === best[1] && kind < best[2]))) best = [cost, scope, kind];
+  };
+  for (const name of prepared) {
+    accept(await distance(q, name.text, 'whole', work), 0, name.kind);
+    for (const token of name.words) accept(await distance(q, token, 'whole', work), 1, name.kind);
+    if (q.scope === 'prefix') {
+      accept(await distance(q, name.text, 'prefix', work), 2, name.kind);
+      for (const token of name.words) accept(await distance(q, token, 'prefix', work), 2, name.kind);
+    }
+    if (q.scope === 'infix') accept(await distance(q, name.text, 'infix', work), 3, name.kind);
+  }
+  return best;
+}
+export function gramPlan(q: PreparedFuzzy): { groups: string[][]; minimum: number } | undefined {
+  if (q.scope !== 'infix' || q.caseSensitive) return;
+  let selected: { groups: string[][]; minimum: number } | undefined;
+  for (const width of [2, 3]) {
+    const grams = postingGrams(q.text, width);
+    const minimum = grams.length - q.radius * (width + Number(q.transpose));
+    if (minimum > 0 && (!selected || grams.length < selected.groups.length))
+      selected = { groups: grams.map((gram) => [gram]), minimum };
+  }
+  return selected;
+}
+type Frame = { at: number; edge: number; all: boolean; previous?: Uint32Array;
+  older?: Uint32Array; previousPoint?: string; best: number };
+
+/** Explicit frames retain deep-name correctness and permit cooperative cancellation. */
+export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: PreparedFuzzy,
+  work: FuzzyWork, tokensOnly = false): Promise<string[]> {
+  const keys = new Set<string>(), path: string[] = [], length = q.points.length;
+  const rootCount = manifest.kinds.length + 1, bank = q.caseSensitive ? rootCount : 0;
+  const initial = Uint32Array.from({ length: length + 1 }, (_, i) => i);
+  const stack: Frame[] = [{ at: 0, edge: -1, all: false, previous: initial, best: length }];
+  while (stack.length) {
+    const frame = stack[stack.length - 1]!;
+    if (frame.edge === -1) {
+      if (work.states >= work.maxStates) throw new FuzzyLimit('states');
+      work.states++; work.check();
+      if (!frame.all && q.scope === 'prefix' && frame.previous![length]! <= q.radius) frame.all = true;
+      if (frame.all || (q.scope === 'infix' ? frame.best : frame.previous![length]!) <= q.radius) {
+        let text: string | undefined;
+        for (let root = 0; root < (tokensOnly ? 1 : rootCount); root++) {
+          const bit = bank + root;
+          if (!(trie.masks[frame.at * manifest.maskWords + (bit >>> 5)]! & (1 << (bit & 31)))) continue;
+          text ??= path.join('');
+          const folded = q.caseSensitive ? foldPostingText(text) : text;
+          const key = root === 0 ? 'w|' + folded : postingNameKey(manifest.kinds[root - 1]!, folded);
+          if (!keys.has(key)) {
+            if (work.termKeys >= work.maxTermKeys) throw new FuzzyLimit('termKeys');
+            work.termKeys++; keys.add(key);
+          }
+        }
+      }
+      frame.edge = trie.offsets[frame.at]!;
+      if (work.states % 1024 === 0 || work.editCells - work.lastYieldCells >= 8192) await work.yield();
+    }
+    if (frame.edge >= trie.offsets[frame.at + 1]!) {
+      stack.pop(); if (stack.length) path.pop(); continue;
+    }
+    const edge = frame.edge++, point = String.fromCodePoint(trie.points[edge]!);
+    if (tokensOnly && /\s/u.test(point)) continue;
+    if (frame.all) {
+      path.push(point); stack.push({ at: trie.targets[edge]!, edge: -1, all: true, best: 0 }); continue;
+    }
+    const { row, minimum } = nextRow(q, point, path.length + 1, frame.previous!, frame.older, frame.previousPoint, work);
+    if (q.scope === 'infix' || minimum <= q.radius) {
+      path.push(point);
+      stack.push({ at: trie.targets[edge]!, edge: -1, all: false, previous: row, older: frame.previous,
+        previousPoint: point, best: Math.min(frame.best, row[length]!) });
+    }
+  }
+  return [...keys];
+}

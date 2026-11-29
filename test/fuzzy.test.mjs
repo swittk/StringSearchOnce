@@ -1,0 +1,261 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { buildPostingGeneration, PostingReader } from '../dist/index.js';
+import { buildFuzzyIndex, FuzzyReader } from '../dist/fuzzy.js';
+
+const kinds = ['title', 'alias'];
+const row = (id, text, kind = 'title') => ({ id, names: [{ kind, text }] });
+function fixture(rows, current = new Map(rows.map(value => [value.id, value])), generation = 'fuzzy-test') {
+  const native = buildPostingGeneration(rows, { generation, kinds });
+  const fuzzy = buildFuzzyIndex(rows, native.manifest);
+  const reads = { native: 0, fuzzy: 0 };
+  const store = { async readPages(_generation, kind, pages) {
+    assert.equal(_generation, generation); reads.native += pages.length;
+    return new Map(pages.map(page => [page, native.pages.get(kind)[page]]));
+  } };
+  const sidecar = { async readPages(_generation, pages) {
+    assert.equal(_generation, generation); reads.fuzzy += pages.length;
+    return new Map(pages.map(page => [page, fuzzy.pages[page]]));
+  } };
+  return { native, fuzzy, reads, store, sidecar, current,
+    reader: new FuzzyReader(native.manifest, store, fuzzy.manifest, sidecar),
+    request: { getId: value => value.id, getNames: value => value.names,
+      fetchSources: async ids => ids.flatMap(id => current.has(id) ? [current.get(id)] : []) },
+  };
+}
+const ids = result => result.results.map(hit => hit.object.id);
+
+test('case-preserving edit nomination survives lowercase expansion and native-key collisions', async () => {
+  const f = fixture([row('a', 'a'), row('i', 'İ'), row('lower', 'i̇'), row('other', 'b')]);
+  const result = await f.reader.search({ ...f.request, text: 'İ', radius: 1, caseSensitive: true, activation: 'always' });
+  assert(result.complete); assert(ids(result).includes('a')); assert(ids(result).includes('i'));
+  assert(!ids(result).includes('lower'), 'raw NFC i-dot has distance two from capital dotted I');
+  const folded = await f.reader.search({ ...f.request, text: 'İ', radius: 0, activation: 'always' });
+  assert.deepEqual(ids(folded), ['i', 'lower']);
+});
+
+test('ordinary-only and filled nonpaged fallback preserve the ordinary source ceiling', async () => {
+  const rows = Array.from({ length: 30 }, (_, i) => row(String(i).padStart(2, '0'), 'coffee'));
+  const f = fixture(rows, new Map(rows.slice(0, 10).map(value => [value.id, value])));
+  for (const activation of ['off', 'underfilled']) {
+    const result = await f.reader.search({ ...f.request, text: 'coffee', activation, limit: 10, maxSourceCandidates: 10 });
+    assert(result.complete); assert.equal(result.results.length, 10);
+    assert.equal(result.sourceCandidates, 10);
+  }
+  assert.equal(f.reads.fuzzy, 0);
+  assert.deepEqual(ids(await f.reader.search({ ...f.request, text: '  ' })), []);
+  assert.equal(f.reads.fuzzy, 0);
+});
+
+test('signed pages cross an exactly full ordinary page into fuzzy rank order', async () => {
+  const f = fixture([row('a', 'cat'), row('b', 'bat'), row('c', 'cot'), row('d', 'cut'), row('e', 'cat')]);
+  for (const activation of ['always', 'underfilled']) {
+    const options = { ...f.request, text: 'cat', activation, limit: 2, scopeKey: 'records:revision1',
+      signingKey: 'example-private-signing-key' };
+    const first = await f.reader.searchPage(options);
+    assert.deepEqual(ids(first), ['a', 'e']); assert(first.nextCursor);
+    const all = [...ids(first)]; let cursor = first.nextCursor;
+    while (cursor) {
+      const page = await f.reader.searchPage({ ...options, cursor });
+      assert(page.complete); all.push(...ids(page)); cursor = page.nextCursor;
+    }
+    assert.deepEqual(all, ['a', 'e', 'b', 'c', 'd']);
+    for (const change of [{ radius: 2 }, { metric: 'levenshtein' }, { caseSensitive: true },
+      { scope: 'prefix' }, { lastWordPrefix: false }, { activation: 'off' }, { scopeKey: 'records:revision2' }])
+      await assert.rejects(f.reader.searchPage({ ...options, ...change, cursor: first.nextCursor }), /CURSOR_INVALID/);
+    await assert.rejects(f.reader.searchPage({ ...options, cursor: first.nextCursor + 'x' }), /CURSOR_INVALID/);
+  }
+});
+
+test('short multiword fallback, total budgets and final-token prefix are explicit', async () => {
+  const f = fixture([row('a', 'a b'), row('b', 'a c'), row('c', 'blue lantern'),
+    { id: 'd', names: [{ kind: 'title', text: 'blue' }, { kind: 'alias', text: 'lantern' }] }]);
+  await assert.rejects(f.reader.search({ ...f.request, text: 'a b', activation: 'off' }), /QUERY_TOO_SHORT/);
+  const short = await f.reader.search({ ...f.request, text: 'a b', scope: 'multiword', radius: 0, lastWordPrefix: false });
+  assert(short.complete); assert.deepEqual(ids(short), ['a']);
+  const prefix = await f.reader.search({ ...f.request, text: 'blue lant', scope: 'multiword', radius: 0 });
+  assert.deepEqual(ids(prefix), ['c', 'd']);
+  const twoEdits = await f.reader.search({ ...f.request, text: 'blxe lantxrn', scope: 'multiword', radius: 1, lastWordPrefix: false });
+  assert.deepEqual(ids(twoEdits), []);
+});
+
+test('current source access, filters and names are checked before the result limit', async () => {
+  const rows = Array.from({ length: 30 }, (_, i) => row(String(i).padStart(2, '0'), 'cat'));
+  const current = new Map(rows.slice(15).map(value => [value.id, value]));
+  current.set('15', row('15', 'changed'));
+  const f = fixture(rows, current);
+  const result = await f.reader.search({ ...f.request, text: 'cot', limit: 3,
+    filterCandidates: async values => values.filter(value => value.id !== '16') });
+  assert(result.complete); assert.deepEqual(ids(result), ['17', '18', '19']);
+  const absent = fixture([row('new', 'unrelated')]);
+  absent.current.set('new', row('new', 'cat'));
+  assert.deepEqual(ids(await absent.reader.search({ ...absent.request, text: 'cot' })), []);
+  const rebuilt = fixture([...absent.current.values()], absent.current, 'new-generation');
+  assert.deepEqual(ids(await rebuilt.reader.search({ ...rebuilt.request, text: 'cot' })), ['new']);
+});
+
+test('work ceilings are visible and do not issue resumable global-rank cursors', async () => {
+  const f = fixture(Array.from({ length: 40 }, (_, i) => row(String(i).padStart(2, '0'), 'cat')));
+  const base = { ...f.request, text: 'cot', activation: 'always', limit: 1,
+    scopeKey: 'scope', signingKey: 'example-private-signing-key' };
+  for (const [limits, reason] of [
+    [{ maxSourceCandidates: 3 }, 'sourceCandidates'], [{ maxStates: 1 }, 'states'],
+    [{ maxEditCells: 1 }, 'editCells'], [{ maxTermKeys: 1 }, 'termKeys'],
+    [{ maxCursorSteps: 1 }, 'cursorSteps'],
+  ]) {
+    const result = await f.reader.searchPage({ ...base, ...limits });
+    assert(!result.complete, JSON.stringify(limits)); assert(result.reasons.includes(reason));
+    assert.equal(result.nextCursor, undefined);
+    assert(result.sourceCandidates <= (limits.maxSourceCandidates ?? 10000));
+    assert(result.cursorSteps <= (limits.maxCursorSteps ?? 1000000));
+  }
+});
+
+test('deep names and mask boundaries retain matching without recursive traversal', async () => {
+  const names = Array.from({ length: 65 }, (_, i) => 'kind' + i);
+  const rows = [{ id: 'deep', names: names.map(kind => ({ kind, text: '🪴'.repeat(5000) + 'tail' })) }];
+  const native = buildPostingGeneration(rows, { generation: 'deep', kinds: names });
+  const fuzzy = buildFuzzyIndex(rows, native.manifest);
+  const reader = new FuzzyReader(native.manifest, { async readPages(g, kind, pages) {
+    return new Map(pages.map(page => [page, native.pages.get(kind)[page]]));
+  } }, fuzzy.manifest, { async readPages(g, pages) { return new Map(pages.map(page => [page, fuzzy.pages[page]])); } });
+  const result = await reader.search({ text: '🪴x', scope: 'prefix', radius: 1, caseSensitive: true,
+    fetchSources: async () => rows, getId: value => value.id, getNames: value => value.names });
+  assert(result.complete); assert.deepEqual(ids(result), ['deep']); assert.equal(result.results[0].kind, 'kind0');
+});
+
+test('aborting a cold-load waiter does not cancel another query sharing that load', async () => {
+  const f = fixture([row('a', 'coffee')]);
+  let release, started;
+  const gate = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { started = resolve; });
+  const reader = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, {
+    async readPages(generation, pages) { started(); await gate; return f.sidecar.readPages(generation, pages); },
+  });
+  const controller = new AbortController();
+  const first = reader.search({ ...f.request, text: 'cofee', signal: controller.signal });
+  await entered;
+  const second = reader.search({ ...f.request, text: 'cofee' });
+  controller.abort();
+  await assert.rejects(first, error => error.name === 'AbortError');
+  release();
+  assert.deepEqual(ids(await second), ['a']);
+});
+
+test('exact native candidate groups intersect or meet a distinct-group threshold', async () => {
+  const f = fixture([row('a', 'red blue'), row('b', 'red green'), row('c', 'blue green'), row('d', 'red blue green')]);
+  const reader = new PostingReader(f.native.manifest, f.store);
+  for (const [minimumGroups, expected] of [[2, ['a','b','c','d']], [3, ['d']]]) {
+    const iterator = reader.termIdBatches([['w|red'], ['w|blue'], ['w|green']], { minimumGroups, batchSize: 2 });
+    const found = [];
+    for (;;) { const next = await iterator.next(); if (next.done) { assert(next.value.complete); break; } found.push(...next.value); }
+    assert.deepEqual(found, expected);
+  }
+});
+
+const normalize = (text, sensitive) => sensitive ? text.normalize('NFC').trim() :
+  text.normalize('NFC').toLowerCase().replaceAll('ς', 'σ').normalize('NFC').trim();
+// Independent full-matrix definition, with literal prefix/window enumeration.
+function editOracle(a, b, transpose) {
+  const x = Array.from(a), y = Array.from(b);
+  const matrix = Array.from({ length: x.length + 1 }, () => Array(y.length + 1).fill(0));
+  for (let i = 0; i <= x.length; i++) matrix[i][0] = i;
+  for (let j = 0; j <= y.length; j++) matrix[0][j] = j;
+  for (let i = 1; i <= x.length; i++) for (let j = 1; j <= y.length; j++) {
+    matrix[i][j] = Math.min(matrix[i - 1][j] + 1, matrix[i][j - 1] + 1,
+      matrix[i - 1][j - 1] + Number(x[i - 1] !== y[j - 1]));
+    if (transpose && i > 1 && j > 1 && x[i - 1] === y[j - 2] && x[i - 2] === y[j - 1])
+      matrix[i][j] = Math.min(matrix[i][j], matrix[i - 2][j - 2] + 1);
+  }
+  return matrix[x.length][y.length];
+}
+function windowOracle(query, text, scope, transpose) {
+  if (scope === 'whole') return editOracle(query, text, transpose);
+  const points = Array.from(text); let cost = Infinity;
+  for (let start = 0; start <= (scope === 'prefix' ? 0 : points.length); start++)
+    for (let end = start; end <= points.length; end++)
+      cost = Math.min(cost, editOracle(query, points.slice(start, end).join(''), transpose));
+  return cost;
+}
+function oracleRank(source, options) {
+  const text = normalize(options.text, options.caseSensitive), words = text.split(/\s+/u);
+  const names = source.names.map(name => ({ text: normalize(name.text, options.caseSensitive),
+    kind: kinds.indexOf(name.kind) }));
+  const ordinaryPossible = words.length <= 1 || words.some(word => !/^[^\p{S}]$/u.test(word));
+  let ordinary = Infinity;
+  if (ordinaryPossible) {
+    for (const name of names) {
+      if (name.text === text) ordinary = Math.min(ordinary, name.kind);
+      else if (name.text.startsWith(text)) ordinary = Math.min(ordinary, kinds.length + name.kind);
+    }
+    if (ordinary === Infinity && !/^[^\p{S}]$/u.test(text)) {
+      if (words.every(word => names.some(name => name.text.split(/\s+/u).some(token => token.startsWith(word)))))
+        ordinary = kinds.length * 2;
+      else if (words.every(word => names.some(name => name.text.includes(word)))) ordinary = kinds.length * 2 + 1;
+    }
+  }
+  if (ordinary !== Infinity) return [0, ordinary, 0, 0, source.id];
+  let best;
+  const accept = (cost, scope, kind) => {
+    const score = [1, cost, scope, kind, source.id];
+    if (cost <= options.radius && (!best || compareOracle(score, best) < 0)) best = score;
+  };
+  const transpose = options.metric === 'osa';
+  if (options.scope === 'multiword') {
+    let total = 0, kind = Infinity;
+    for (let i = 0; i < words.length; i++) {
+      let cost = Infinity, selected = Infinity;
+      for (const name of names) for (const token of name.text.split(/\s+/u)) {
+        const value = windowOracle(words[i], token, i === words.length - 1 ? 'prefix' : 'whole', transpose);
+        if (value < cost || value === cost && name.kind < selected) { cost = value; selected = name.kind; }
+      }
+      total += cost; kind = Math.min(kind, selected);
+    }
+    accept(total, 4, kind);
+  } else {
+    for (const name of names) {
+      accept(editOracle(text, name.text, transpose), 0, name.kind);
+      for (const token of name.text.split(/\s+/u)) accept(editOracle(text, token, transpose), 1, name.kind);
+      if (options.scope === 'prefix') {
+        accept(windowOracle(text, name.text, 'prefix', transpose), 2, name.kind);
+        for (const token of name.text.split(/\s+/u)) accept(windowOracle(text, token, 'prefix', transpose), 2, name.kind);
+      }
+      if (options.scope === 'infix') accept(windowOracle(text, name.text, 'infix', transpose), 3, name.kind);
+    }
+  }
+  return best;
+}
+function compareOracle(a, b) {
+  for (let i = 0; i < 4; i++) if (a[i] !== b[i]) return a[i] - b[i];
+  return a[4] < b[4] ? -1 : Number(a[4] > b[4]);
+}
+test('public candidate sets and order match an independent scan across metrics, scopes and case profiles', async () => {
+  const values = ['a','b'];
+  for (let length = 2; length <= 4; length++)
+    for (const prior of values.filter(value => value.length === length - 1)) for (const point of ['a','b']) values.push(prior + point);
+  values.push('A', 'İ', 'i̇', 'ก่', 'ก', '🪴a', 'a🪴', 'café', 'café', 'ca', 'abc', 'a b', 'ab a');
+  const rows = values.map((text, i) => row('row-' + String(i).padStart(3, '0'), text, i % 3 ? 'title' : 'alias'));
+  rows.push({ id: 'mixed', names: [{ kind: 'alias', text: 'ab' }, { kind: 'title', text: 'a' }] });
+  const f = fixture(rows);
+  assert.equal(editOracle('ca', 'abc', true), 3);
+  for (const text of ['ab','ba','a b','İ','i̇','🪴a','ก่','café']) {
+    for (const caseSensitive of [false,true]) for (const radius of [0,1,2])
+      for (const metric of ['osa','levenshtein']) for (const scope of ['whole','prefix','infix','multiword']) {
+        const options = { text, caseSensitive, radius, metric, scope, activation: 'always', limit: 1000 };
+        const expected = rows.map(value => oracleRank(value, options)).filter(Boolean).sort(compareOracle).map(value => value[4]);
+        const actual = await f.reader.search({ ...f.request, ...options });
+        assert(actual.complete, JSON.stringify(options));
+        assert.deepEqual(ids(actual), expected, JSON.stringify(options));
+      }
+  }
+});
+
+test('active trie traversal yields so same-thread abort can interrupt CPU work', async () => {
+  const rows = Array.from({ length: 700 }, (_, i) => row('r' + i, 'alpha' + i.toString(36).padStart(5, 'a') + ' beta'));
+  const f = fixture(rows); await f.reader.open();
+  const controller = new AbortController(); let heartbeat = false;
+  setImmediate(() => { heartbeat = true; controller.abort(); });
+  await assert.rejects(f.reader.search({ ...f.request, text: 'zzzzzz', scope: 'infix',
+    radius: 2, signal: controller.signal }), error => error.name === 'AbortError');
+  assert(heartbeat);
+});

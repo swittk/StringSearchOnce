@@ -17,6 +17,16 @@
         "types": "./dist/index.d.cts",
         "default": "./dist/index.cjs"
       }
+    },
+    "./fuzzy": {
+      "import": {
+        "types": "./dist/fuzzy.d.ts",
+        "default": "./dist/fuzzy.js"
+      },
+      "require": {
+        "types": "./dist/fuzzy.d.cts",
+        "default": "./dist/fuzzy.cjs"
+      }
     }
   },
   "files": [
