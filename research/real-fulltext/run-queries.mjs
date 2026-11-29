@@ -12,7 +12,8 @@ import { SparseTextReader } from './sparse.mjs';
 import { queryMetrics, summarizeMetrics } from './metrics.mjs';
 const [profileDirectory, indexDirectory, outputDirectory, candidate = 'touched'] = process.argv.slice(2);
 mkdirSync(outputDirectory, { recursive: true });
-const sourcePolicy = process.env.TEXT_SOURCE_POLICY ?? 'current';
+const sourcePolicy = process.env.TEXT_SOURCE_POLICY ?? 'current', resultLimit = Number(process.env.TEXT_RESULT_LIMIT ?? 100);
+function reportedMetrics(value) { if (resultLimit >= 100) return value; const { recall100, ...rest } = value; return { ...rest, recallAtRetrievedLimit: recall100 }; }
 const corpus = JSON.parse(readFileSync(join(profileDirectory, 'manifest.json'))), allQueries = JSON.parse(readFileSync(join(profileDirectory, 'queries.json')));
 const queries = allQueries.slice(0, Number(process.env.TEXT_QUERY_COUNT ?? Infinity));
 const implementation = Object.fromEntries(['run-queries.mjs', 'packed.mjs', 'touched.mjs', 'sparse.mjs', 'wand.mjs', 'index.mjs', 'analyzer.mjs', 'metrics.mjs'].map(name => [name, createHash('sha256').update(readFileSync(new URL(name, import.meta.url))).digest('hex')]));
@@ -42,10 +43,10 @@ const samples = [], start = performance.now(), cpuStarted = process.cpuUsage(); 
 const memoryBeforeQueries = process.memoryUsage();
 function report() {
   const perLanguage = {};
-  for (const language of new Set(samples.map(sample => sample.language))) perLanguage[language] = summarizeMetrics(samples.filter(sample => sample.language === language));
+  for (const language of new Set(samples.map(sample => sample.language))) perLanguage[language] = reportedMetrics(summarizeMetrics(samples.filter(sample => sample.language === language)));
   const times = samples.map(sample => sample.elapsedMs).sort((a, b) => a - b);
-  return { corpus, implementation, sourcePolicy, allProfileQueries: allQueries.length, requestedQueries: queries.length, analyzer: index.analyzer, candidate, positions: index.positions, node: process.version, samples,
-    metrics: summarizeMetrics(samples), perLanguage, incompleteQueries: samples.filter(sample => !sample.complete).length,
+  return { corpus, implementation, sourcePolicy, resultLimit, allProfileQueries: allQueries.length, requestedQueries: queries.length, analyzer: index.analyzer, candidate, positions: index.positions, node: process.version, samples: samples.map(sample => ({ ...sample, metrics: reportedMetrics(sample.metrics) })),
+    metrics: reportedMetrics(summarizeMetrics(samples)), perLanguage, incompleteQueries: samples.filter(sample => !sample.complete).length,
     latency: { state: 'shared-reader-sequence', samples: times.length, p50: times[Math.ceil(times.length * .5) - 1], p95: times[Math.ceil(times.length * .95) - 1] },
     queryRunMs: performance.now() - start, queryCpu: process.cpuUsage(cpuStarted), memoryBeforeQueries,
     memoryAfterQueries: process.memoryUsage(), peakRssKiB: process.resourceUsage().maxRSS, retainedCacheBytes: reader.retained,
@@ -58,11 +59,11 @@ function report() {
 try {
   for (let q = 0; q < queries.length; q++) {
     const query = queries[q]; sourceReads = 0; sourceBytes = 0; const cpu = process.cpuUsage(), begin = performance.now();
-    const found = await reader.search({ text: query.text, mode: 'or', limit: 100, weights: [1, 1], rankHeap: true, sourcePolicy, ...(sourcePolicy === 'current' ? { fetchSources } : {}), sourceBatch: 32 });
+    const found = await reader.search({ text: query.text, mode: 'or', limit: resultLimit, weights: [1, 1], rankHeap: true, sourcePolicy, ...(sourcePolicy === 'current' ? { fetchSources } : {}), sourceBatch: 32 });
     const ids = found.results.map(row => row.id), scores = found.results.map(row => row.score), elapsedMs = performance.now() - begin, usedCpu = process.cpuUsage(cpu);
     if (reference) {
       const expected = reference.get(query.id);
-      if (!expected || JSON.stringify(ids) !== JSON.stringify(expected.ids) || JSON.stringify(scores) !== JSON.stringify(expected.scores) || found.complete !== expected.complete)
+      if (!expected || JSON.stringify(ids) !== JSON.stringify(expected.ids.slice(0, resultLimit)) || JSON.stringify(scores) !== JSON.stringify(expected.scores.slice(0, resultLimit)) || found.complete !== expected.complete)
         throw new Error('Result/score/completeness differs from reference for query ' + query.id);
     }
     samples.push({ id: query.id, language: query.language, elapsedMs, cpu: usedCpu, ids, scores, metrics: queryMetrics(query, ids),
