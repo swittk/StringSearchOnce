@@ -6,6 +6,7 @@ import { buildPostingGeneration, PostingReader } from '../../../dist/index.js';
 import { prepareNames, prepareQuery, scorePrepared } from './model.mjs';
 import { dictionaryFrom, buildDeletes, buildTrie, packDictionary, packDeletes,
   unpackDictionary, unpackDeletes } from './dictionary.mjs';
+import { buildPackedTrie, encodePackedTrie, decodePackedTrie } from './packed-trie.mjs';
 import { measuredReader, makeIo } from './native.mjs';
 import { searchFuzzy } from './search.mjs';
 import { kinds, makeCorpus, queries, generatedQueries } from './fixture.mjs';
@@ -42,6 +43,10 @@ const deletesBuild = measure(() => buildDeletes(dictionary)), deletes = deletesB
 delete deletesBuild.value;
 const trieBuild = measure(() => buildTrie(dictionary)), trie = trieBuild.value;
 delete trieBuild.value;
+const packedTrieBuild = measure(() => buildPackedTrie(dictionary, kinds)), packedTrie = packedTrieBuild.value;
+delete packedTrieBuild.value;
+const packedTrieEncoding = measure(() => encodePackedTrie(packedTrie)), encodedTrie = packedTrieEncoding.value;
+delete packedTrieEncoding.value;
 const dictionaryEncoding = measure(() => packDictionary(dictionary)), packedDictionary = dictionaryEncoding.value;
 delete dictionaryEncoding.value;
 const deletesEncoding = measure(() => packDeletes(deletes)), packedDeletes = deletesEncoding.value;
@@ -54,6 +59,13 @@ for (const method of ['delete7', 'trie']) {
   const used = process.cpuUsage(cpu);
   startup[method] = { ms: performance.now() - start, cpuMs: (used.user + used.system) / 1000,
     entries: restored.length, extra: method === 'delete7' ? extra.buckets.size : extra.length };
+}
+
+{
+  const start = performance.now(), cpu = process.cpuUsage();
+  const restored = decodePackedTrie(encodedTrie, kinds), used = process.cpuUsage(cpu);
+  startup['packed-trie'] = { ms: performance.now() - start, cpuMs: (used.user + used.system) / 1000,
+    nodes: restored.offsets.length - 1, bytes: restored.byteLength };
 }
 
 let directory;
@@ -95,7 +107,7 @@ const resetIo = (io) => { io.calls = 0; io.bytes = 0; io.pages = 0; io.byKind = 
 try {
   for (const method of methods) {
     const warmIo = makeIo(), warmReader = readerFor(warmIo);
-    const warmContext = { reader: warmReader, dictionary, deletes, trie,
+    const warmContext = { reader: warmReader, dictionary, deletes, trie, packedTrie,
       fetchSources: async ids => ids.flatMap(id => source.has(id) ? [source.get(id)] : []) };
     for (const item of suite) await searchFuzzy(warmContext, item.text, { ...item, method, limits });
     for (const state of ['new-reader', 'warm-reader']) {
@@ -150,12 +162,15 @@ try {
   }
   const output = {
     node: process.version, unicode: process.versions.unicode, count, repetitions, storage, suiteName, limits,
-    note: 'new-reader empties library caches only; sidecar maps and filesystem page cache remain resident. Startup reports sidecar decoding separately. Synthetic corpus and labels do not establish human relevance. Scan control uses pre-normalized source names. The source oracle, sources and all sidecars coexist in this benchmark process; individual build deltas, not whole-process RSS, describe per-structure retention.',
+    note: 'new-reader empties library caches only; sidecar maps/typed arrays and filesystem page cache remain resident. Startup reports sidecar decoding separately. Synthetic corpus and labels do not establish human relevance. Scan control uses pre-normalized source names. The source oracle, sources and all sidecars coexist in this benchmark process; individual build deltas, not whole-process RSS, describe per-structure retention.',
     initialMemory, build, indexBytes, manifest: built.manifest, dictionary: { count: dictionary.length, build: dictBuild,
       rawBytes: packedDictionary.rawBytes, compressedBytes: packedDictionary.compressedBytes, encoding: dictionaryEncoding },
     deletes: { keys: deletes.buckets.size, references: deletes.references, build: deletesBuild, prefixLength: deletes.prefixLength,
       rawBytes: packedDeletes.rawBytes, compressedBytes: packedDeletes.compressedBytes, encoding: deletesEncoding },
-    trie: { nodes: trie.length, build: trieBuild }, startup, after: memory(),
+    trie: { nodes: trie.length, build: trieBuild },
+    packedTrie: { nodes: packedTrie.offsets.length - 1, build: packedTrieBuild,
+      rawBytes: encodedTrie.rawBytes, compressedBytes: encodedTrie.compressedBytes, queryBytes: packedTrie.byteLength,
+      encoding: packedTrieEncoding }, startup, after: memory(),
     scan: references.map((reference, i) => ({ query: suite[i].text, scope: suite[i].scope, radius: suite[i].radius,
       elapsedMs: reference.elapsedMs, cpuMs: reference.cpuMs, count: reference.ids.size })),
     summary, records,

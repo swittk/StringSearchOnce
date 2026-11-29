@@ -6,6 +6,7 @@ import { distance, oracleDistance, prepareQuery, prepareNames, scorePrepared, sc
 import { dictionaryFrom, buildDeletes, buildTrie, deleteLookup, packDictionary, unpackDictionary,
   packDeletes, unpackDeletes } from './dictionary.mjs';
 import { measuredReader, statsFor, gramThreshold } from './native.mjs';
+import { buildPackedTrie, encodePackedTrie, decodePackedTrie, packedTrieLookup, packedTermKeys } from './packed-trie.mjs';
 import { searchFuzzy } from './search.mjs';
 import { kinds, makeCorpus, queries, generatedQueries } from './fixture.mjs';
 
@@ -33,6 +34,9 @@ const tinyRows = words.filter(Boolean).map((text, i) => ({ id: 'tiny-' + String(
 const tinyBuilt = buildPostingGeneration(tinyRows, { generation: 'tiny', kinds: ['title'] });
 const tinyDictionary = dictionaryFrom(tinyRows, ['title']);
 const tinyDeletes = buildDeletes(tinyDictionary, 2, 3);
+const tinyPacked = buildPackedTrie(tinyDictionary, ['title']);
+const tinyRestoredPacked = decodePackedTrie(encodePackedTrie(tinyPacked), ['title']);
+assert.deepEqual(tinyRestoredPacked, tinyPacked);
 assert.deepEqual(unpackDictionary(packDictionary(tinyDictionary)), tinyDictionary);
 const restoredDeletes = unpackDeletes(packDeletes(tinyDeletes));
 assert.deepEqual(restoredDeletes, tinyDeletes);
@@ -49,10 +53,10 @@ for (const text of words.filter(Boolean)) for (const radius of [0, 1, 2]) for (c
 
 const tinyContext = {
   reader: measuredReader(tinyBuilt), dictionary: tinyDictionary, deletes: tinyDeletes,
-  trie: buildTrie(tinyDictionary),
+  trie: buildTrie(tinyDictionary), packedTrie: tinyRestoredPacked,
   fetchSources: async ids => ids.map(id => tinyRows.find(row => row.id === id)),
 };
-const completeMethods = ['lexicon', 'trie', 'delete7', 'gram-safe', 'native-hybrid', 'length-hybrid', 'hybrid', 'selective-hybrid'];
+const completeMethods = ['lexicon', 'trie', 'delete7', 'gram-safe', 'native-hybrid', 'length-hybrid', 'hybrid', 'selective-hybrid', 'packed-trie', 'packed-hybrid'];
 let searches = 0, unsafeMissing = 0;
 for (const text of ['ab', 'aba', 'abba', 'baba', 'acbd', '🪴b', 'ก่ั', 'a']) {
   for (const radius of [0, 1, 2]) for (const scope of ['whole', 'prefix', 'infix']) for (const transpose of [false, true]) {
@@ -80,7 +84,7 @@ const rows = makeCorpus(240);
 const built = buildPostingGeneration(rows, { generation: 'curated', kinds });
 const byId = new Map(rows.map(row => [row.id, row]));
 const dictionary = dictionaryFrom(rows, kinds), deletes = buildDeletes(dictionary), trie = buildTrie(dictionary);
-const context = { reader: measuredReader(built), dictionary, deletes, trie, fetchSources: async ids => ids.flatMap(id => byId.has(id) ? [byId.get(id)] : []) };
+const context = { reader: measuredReader(built), dictionary, deletes, trie, packedTrie: buildPackedTrie(dictionary, kinds), fetchSources: async ids => ids.flatMap(id => byId.has(id) ? [byId.get(id)] : []) };
 let oracleMatches = 0, targetMatches = 0, targetOutsideContract = [];
 const suite = [...queries, ...generatedQueries(rows)];
 for (const item of suite) {
@@ -123,11 +127,33 @@ assert.deepEqual(after.results, before.results);
 const broadRows = Array.from({ length: 30 }, (_, i) => ({ id: 'broad-' + String(i).padStart(2, '0'), names: [{ kind: 'title', text: 'blue common ' + (i === 29 ? 'lantern' : 'table') }] }));
 const broadBuilt = buildPostingGeneration(broadRows, { generation: 'broad-intersection', kinds });
 const broadDictionary = dictionaryFrom(broadRows, kinds);
-const broadContext = { reader: measuredReader(broadBuilt), dictionary: broadDictionary, deletes: buildDeletes(broadDictionary), trie: buildTrie(broadDictionary), fetchSources: async ids => broadRows.filter(row => ids.includes(row.id)) };
-for (const method of ['lexicon', 'trie', 'delete7', 'native-hybrid', 'hybrid', 'selective-hybrid']) {
+const broadContext = { reader: measuredReader(broadBuilt), dictionary: broadDictionary, deletes: buildDeletes(broadDictionary), trie: buildTrie(broadDictionary), packedTrie: buildPackedTrie(broadDictionary, kinds), fetchSources: async ids => broadRows.filter(row => ids.includes(row.id)) };
+for (const method of ['lexicon', 'trie', 'delete7', 'native-hybrid', 'hybrid', 'selective-hybrid', 'packed-trie', 'packed-hybrid']) {
   const result = await searchFuzzy(broadContext, 'blue lantrn', { scope: 'multiword', radius: 1, method, limits: { candidates: 3 } });
   assert(result.complete, method + ' must cap the final intersection');
   assert.deepEqual(result.allMatches.map(row => row.id), ['broad-29']);
+}
+// Direct packing must not assume UTF-16 and code-point prefix orders coincide.
+const isolatedTexts = ['\ud800a', '\ud800\udc00', '\ud800\ue000', '🪴b', '\ue000b'];
+const isolatedDictionary = isolatedTexts.map(text => ({ text, points: Array.from(text), keys: ['w|' + text] }));
+const isolatedPacked = buildPackedTrie(isolatedDictionary, []);
+for (const text of isolatedTexts) {
+  const found = packedTrieLookup(isolatedPacked, { points: Array.from(text), radius: 0, scope: 'whole', transpose: true }, statsFor(), {});
+  assert.deepEqual(found.map(match => match.text), [text]);
+}
+const manyKinds = Array.from({ length: 65 }, (_, i) => 'kind' + i);
+const manyKindRows = [{ id: 'many-kinds', names: manyKinds.map(kind => ({ kind, text: 'Shared word' })) }];
+const manyDictionary = dictionaryFrom(manyKindRows, manyKinds);
+const manyPacked = decodePackedTrie(encodePackedTrie(buildPackedTrie(manyDictionary, manyKinds)), manyKinds);
+const sharedMatches = packedTrieLookup(manyPacked, prepareQuery('Shared word', { radius: 0 }), statsFor(), {});
+assert.equal(sharedMatches.length, 1);
+assert.deepEqual(packedTermKeys(manyPacked, sharedMatches[0]).sort(), manyDictionary.find(entry => entry.text === 'shared word').keys.slice().sort());
+assert.equal(manyPacked.maskWords, 3);
+for (const method of ['packed-trie', 'packed-hybrid']) {
+  const capped = await searchFuzzy(context, 'a', { radius: 1, scope: 'prefix', method, limits: { trieStates: 3 } });
+  assert(!capped.complete && capped.stats.caps.has('trieStates'));
+  const termCapped = await searchFuzzy(context, 'a', { radius: 1, scope: 'prefix', method, limits: { matchedTerms: 2 } });
+  assert(!termCapped.complete && termCapped.stats.caps.has('matchedTerms'));
 }
 const budget = await searchFuzzy(context, 'a', { radius: 1, scope: 'prefix', method: 'lexicon', limits: { candidates: 3, sourceCandidates: 2 } });
 assert(!budget.complete && budget.stats.caps.has('candidates') && budget.stats.caps.has('sourceCandidates'));
