@@ -342,6 +342,8 @@ function postingOrdinalLowerBound(values: Uint32Array, target: number): number {
   return lo;
 }
 
+type MembershipBuffer = { values?: Uint32Array };
+
 /** Same ordinal-fence seek, with bounded descriptor pages instead of a materialized hot list. */
 class ListCursor implements Cursor {
   private position = 0;
@@ -495,7 +497,7 @@ class ListCursor implements Cursor {
     return { values, upper: chunk[5] };
   }
   /** Stop counting as soon as this list cannot improve the current local candidate set. */
-  async smallerMembershipWindow(lower: number, upper: number, bestCount: number): Promise<Uint32Array | undefined> {
+  async smallerMembershipWindow(lower: number, upper: number, bestCount: number, scratch: MembershipBuffer): Promise<Uint32Array | undefined> {
     this.tick();
     const first = await this.seek(lower);
     if (first > upper) return new Uint32Array(0);
@@ -519,7 +521,11 @@ class ListCursor implements Cursor {
           const loaded = this.loadCurrentChunk(header);
           values = loaded instanceof Promise ? await loaded : loaded;
         }
-        buffer ??= new Uint32Array(bestCount - 1);
+        if (!buffer) {
+          if (!scratch.values || scratch.values.length < bestCount - 1)
+            scratch.values = new Uint32Array(bestCount - 1);
+          buffer = scratch.values;
+        }
         copyPostingChunkRange(values, header, lower, upper, buffer, count);
         count += length;
       }
@@ -600,6 +606,8 @@ class LocalMembershipIntersectionCursor implements Cursor {
   private upper = -1;
   private nextTarget = 0;
   private driver = 0;
+  // Keep a winning view intact while the other buffer tests the next list.
+  private readonly candidateBuffers: readonly [MembershipBuffer, MembershipBuffer] = [{}, {}];
   constructor(private cursors: ListCursor[], private tick: () => void) {
     for (const cursor of cursors) cursor.retainCurrentChunk();
   }
@@ -707,11 +715,15 @@ class LocalMembershipIntersectionCursor implements Cursor {
       if (lower > this.upper) continue;
       values = values.subarray(postingOrdinalLowerBound(values, lower));
       this.driver = 0;
+      let bufferIndex = 0;
       for (let index = 1; index < this.cursors.length; index++) {
-        const smaller = await this.cursors[index]!.smallerMembershipWindow(lower, this.upper, values.length);
+        const smaller = await this.cursors[index]!.smallerMembershipWindow(
+          lower, this.upper, values.length, this.candidateBuffers[bufferIndex]!
+        );
         if (smaller) {
           values = smaller;
           this.driver = index;
+          bufferIndex = 1 - bufferIndex;
           if (!values.length) break;
         }
       }
