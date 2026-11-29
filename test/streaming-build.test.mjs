@@ -71,6 +71,15 @@ test('one hot list streams across run, chunk and descriptor-page boundaries', as
   assert(f.manifest.descriptorPages > 10);
 });
 
+test('long term bodies and late singleton terms preserve exact bytes through spill merges', async t => {
+  const rows = Array.from({length: 20000}, (_, n) =>
+    doc(n, 'Hot Term', n >= 16380 ? 'unique source ' + n : ''));
+  await fixture(t, rows, {
+    runBytes: 2097152, mergeFanIn: 2, chunkIds: 257,
+    pageBytes: 8192, metadataPageBytes: 8192, idsPerPage: 1024,
+  });
+});
+
 test('streamed pages preserve Unicode matches and continuation source freshness', async t => {
   const f = await fixture(t, mixed, {runBytes: 8192, mergeFanIn: 2});
   const original = reader(f.expected), streamed = reader(f);

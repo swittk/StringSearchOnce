@@ -46,3 +46,40 @@ test('disjoint overlapping chunks keep pending seek continuations bounded', asyn
   assert(peaks[1] <= peaks[0] + 16,
     `Pending continuations grew with the window count: ${peaks[0]} to ${peaks[1]}`);
 });
+
+test('changing local membership drivers preserve winning buffers across chunks and pages', async () => {
+  const words = ['red', 'green', 'blue'];
+  const periods = [[2, 3, 5], [5, 2, 3], [3, 5, 2]];
+  const rows = Array.from({ length: 6000 }, (_, ordinal) => ({
+    id: String(ordinal).padStart(8, '0'),
+    names: words.filter((_, index) => ordinal % periods[Math.floor(ordinal / 1000) % 3][index] === 0)
+      .map(text => ({ kind: 'title', text })),
+  }));
+  const sources = new Map(rows.map(row => [row.id, row]));
+  const expected = rows.filter((row, ordinal) => row.names.length === 3 && ordinal % 7 !== 0).map(row => row.id);
+  const built = buildPostingGeneration(rows, {
+    generation: 'changing-membership-drivers', kinds: ['title'], chunkIds: 32,
+  });
+  const reader = new PostingReader(built.manifest, {
+    async readPages(_generation, kind, pages) {
+      return new Map(pages.map(page => [page, built.pages.get(kind)[page]]));
+    },
+  }, { pageCacheBytes: 0, chunkCacheBytes: 0 });
+  const options = {
+    text: 'red green blue',
+    fetchSources: async ids => ids.filter(id => Number(id) % 7 !== 0).map(id => sources.get(id)),
+    getId: row => row.id, getNames: row => row.names,
+    signingKey: 'membership-driver-buffer-test-key', scopeKey: 'readable-not-seven',
+  };
+  const complete = await reader.search({ ...options, limit: 500 });
+  assert.deepEqual(complete.results.map(hit => hit.object.id), expected);
+  assert(complete.results.every(hit => hit.stage === 'word-prefix' && hit.kind === 'all'));
+  let cursor;
+  const paged = [];
+  do {
+    const page = await reader.searchPage({ ...options, limit: 37, cursor });
+    paged.push(...page.results.map(hit => hit.object.id));
+    cursor = page.nextCursor;
+  } while (cursor);
+  assert.deepEqual(paged, expected);
+});
