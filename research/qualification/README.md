@@ -3,7 +3,7 @@
 The optional feature is proposed in [draft PR #8](https://github.com/swittk/StringSearchOnce/pull/8).
 It is separate from the earlier [candidate comparisons](../advanced/fuzzy/README.md).
 The package version remains 0.1.4; no merge or release is implied by this report.
-The current reviewed candidate is `3df57903a96a09bdf9d0d91d44aa0f663ed69752`.
+The current candidate is `81be94aceb662dcc477a55cd673c9c0c29923cae`.
 Use the feature branch's README for the public API and exact limits.
 
 ## What was promoted for review
@@ -23,7 +23,7 @@ a positional phrase query.
 
 Native ordinary building, ranking and lookup loops were not replaced.
 Ordinary imports do not import fuzzy. New cursor/coverage helpers are used by
-optional paths. Fuzzy has independent posting caches. The built ordinary ESM module grows from 96,627 to 105,688 bytes
+optional paths. Fuzzy has independent posting caches. At checkpoint `81be94a`, the built ordinary ESM module grows from 96,627 to 106,001 bytes
 because the optional reader methods are present on its class. This is not a
 zero-code-size change; cold module-import cost was not separately isolated.
 
@@ -79,9 +79,9 @@ is an application choice, not machinery added to the generic package.
 
 ## Correctness and full review
 
-At the current candidate, 99 package checks pass locally on Node 20.11.1.
-[CI run 46267647590](https://github.com/swittk/StringSearchOnce/actions/runs/46267647590)
-passes Node 18.18.0, 20.5.0 and 22.
+At the current candidate, all 103 package checks pass locally on Node 20.11.1 and in
+[CI run 46270189127](https://github.com/swittk/StringSearchOnce/actions/runs/46270189127)
+on Node 18.18.0, 20.5.0 and 22.
 
 Independent checks cover 190 search-oracle cases, callback/abort ownership,
 generation switching, immutable pages, stale-source admission, pagination and
@@ -134,6 +134,29 @@ records the full 19-query control and alternative routes. A conservative
 gram route avoids loading the sidecar for eligible cold queries, but can greatly
 amplify source/cursor work once warm. Routing that changes with cache state can
 also change valid changed-source results; neither policy was silently promoted.
+
+## Final matcher follow-up
+
+A focused comparison rebuilt `3df5790` and `81be94a` against the same 100,000-row
+paired index, preloaded both readers, and alternated 11 repetitions for each of
+six cases: 132 timed samples. IDs, reasons, completeness and work counters
+matched in every pair. Long-title stress cases used 100,000 ASCII or
+supplementary code points in current-source names.
+
+| Current-source case | Before median ms | Final candidate median ms |
+| --- | ---: | ---: |
+| Long ASCII, whole | 4.28 | 2.09 |
+| Long ASCII, prefix | 6.16 | 1.79 |
+| Long supplementary text, whole | 10.14 | 7.07 |
+| Long supplementary text, prefix | 22.15 | 6.26 |
+| Common whole, 1,000-source ceiling | 14.51 | 14.21 |
+| Common multiword, 1,000-source ceiling | 58.55 | 58.54 |
+
+The last two cases were incomplete in both versions. This resolves the targeted
+regression question for bounded/streaming target preparation; it does not
+replace the broader 19-query control above. Normalization and tokenization
+still require linear source-text work. The executable harness and full results
+are in the [routing findings](https://github.com/swittk/StringSearchOnce/blob/research/fuzzy-routing-20261129/research/fuzzy-routing/FINDINGS.md).
 
 ## Reproduce
 
