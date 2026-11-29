@@ -155,6 +155,29 @@ for (const method of ['packed-trie', 'packed-hybrid']) {
   const termCapped = await searchFuzzy(context, 'a', { radius: 1, scope: 'prefix', method, limits: { matchedTerms: 2 } });
   assert(!termCapped.complete && termCapped.stats.caps.has('matchedTerms'));
 }
+// The ordinary builder accepts deep names. Prefix collection and infix
+// traversal must respect budgets instead of depending on the JS call stack.
+const deepRows = [
+  { id: 'deep-ascii', names: [{ kind: 'title', text: 'x'.repeat(8000) + 'zz' }] },
+  { id: 'deep-supplementary', names: [{ kind: 'title', text: '🪴'.repeat(5000) + 'tail' }] },
+];
+const deepBuilt = buildPostingGeneration(deepRows, { generation: 'deep', kinds: ['title'] });
+const deepDictionary = dictionaryFrom(deepRows, ['title']);
+const deepContext = { reader: measuredReader(deepBuilt),
+  packedTrie: buildPackedTrie(deepDictionary, ['title']),
+  fetchSources: async ids => deepRows.filter(row => ids.includes(row.id)) };
+for (const [text, scope, expected] of [
+  ['xx', 'prefix', ['deep-ascii']], ['🪴🪴', 'prefix', ['deep-supplementary']],
+  ['zz', 'infix', ['deep-ascii']], ['tail', 'infix', ['deep-supplementary']],
+]) {
+  const result = await searchFuzzy(deepContext, text, { radius: 0, scope, method: 'packed-trie' });
+  assert(result.complete);
+  assert.deepEqual(result.allMatches.map(row => row.id), expected);
+}
+const deepBudget = await searchFuzzy(deepContext, 'xx', { radius: 0, scope: 'prefix',
+  method: 'packed-trie', limits: { trieStates: 100 } });
+assert(!deepBudget.complete && deepBudget.stats.caps.has('trieStates'));
+assert.equal(deepBudget.stats.trieStates, 100);
 const budget = await searchFuzzy(context, 'a', { radius: 1, scope: 'prefix', method: 'lexicon', limits: { candidates: 3, sourceCandidates: 2 } });
 assert(!budget.complete && budget.stats.caps.has('candidates') && budget.stats.caps.has('sourceCandidates'));
 assert.equal(budget.stats.sourceCandidates, 2);

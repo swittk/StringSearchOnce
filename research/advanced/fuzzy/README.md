@@ -130,8 +130,9 @@ The prototypes collect and rank accepted candidates. Streaming fuzzy top-k,
 signed fuzzy pagination, live fuzzy overlays, cancellation across auxiliary
 work and bounded sidecar readers remain unimplemented. A production sidecar
 would also need a versioned format tied to the same generation and kind order
-as its posting index. Recursive traversal and 16-bit edit rows target short
-names and queries; this is not a long-document fuzzy engine.
+as its posting index. The packed trie uses explicit traversal stacks and has
+deep-name regressions. Other controls remain recursive, and the edit rows are
+16-bit; this is not a general long-document fuzzy engine.
 
 ## Verification and measurement limits
 
@@ -175,6 +176,11 @@ it. Always-run also charges queries with enough ordinary hits. Disabled mode
 calls the unchanged ordinary reader and makes no fuzzy source reads.
 
 ## Qualified findings
+
+The timings below refer to packed checkpoint d34006b and initial candidate
+checkpoint 21fdf12. A subsequent correctness refinement replaces packed
+recursion with explicit stacks; the historical timings are not re-labeled as
+measurements of that fix.
 
 The checked comparison used Node 20 on one Linux host, generated 10k/100k
 catalogs, a 91-query extended suite, and two repetitions of each query at 100k.
