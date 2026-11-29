@@ -87,3 +87,11 @@ No production promotion or latency claim follows from the small oracle run.
 
 The [100,000-row findings](FINDINGS.md) report the measured production control and
 routing tradeoffs, including complete-result comparisons and capped cases.
+
+## Focused revision comparison
+
+`compare-revisions.mjs` accepts two already-built checkout paths, then optional
+row count, repetition count and long-name code-point count. It shares one paired
+index, opens both readers, alternates query order, and requires identical results
+and work counters for selective long-name whole/prefix and capped common cases.
+This is a bounded matcher-loop check, separate from the routing sweep.
