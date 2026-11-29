@@ -23,7 +23,9 @@ a positional phrase query.
 
 Native ordinary building, ranking and lookup loops were not replaced.
 Ordinary imports do not import fuzzy. New cursor/coverage helpers are used by
-optional paths. Fuzzy has independent posting caches.
+optional paths. Fuzzy has independent posting caches. The built ordinary ESM module grows from 96,627 to 105,688 bytes
+because the optional reader methods are present on its class. This is not a
+zero-code-size change; cold module-import cost was not separately isolated.
 
 The paired comparison used released baseline
 `28099177afc789b322c203d33673b2668390c31f` and initial feature
@@ -88,26 +90,14 @@ retrieval across 100 queries, both case profiles, Unicode expansion keys and
 reordered source callbacks. Twenty paging cases cover alias promotion/new exact
 current names.
 
-The first full CodeRabbit review raised seven findings. All were reproduced,
-fixed and covered by regressions.
+Two full CodeRabbit reviews have examined the entire feature PR. The review loop
+is still active; final fixes and reviewer dispositions are tracked in the PR.
+This checkpoint is not a claim of a clean final-head review.
 
-| Finding | Resolution |
-| --- | --- |
-| Cancellation promise too broad | Document ordinary metadata-enumeration limits |
-| Aborted waiter could leave shared load rejection unobserved | Attach settlement handlers before rejecting waiter |
-| Long kind made cursor exceed its own read limit | Reuse native numeric tier/ordinal pagination |
-| Exact-fit source ceiling incorrectly incomplete | Reuse native exhaustion lookahead |
-| Newly exact current name hid valid fuzzy anchor | Check snapshot coverage at current ordinary tier |
-| Pruned trie edges skipped cooperative yields | Check edit-cell threshold after every computed row |
-| Abort during ID read could still yield batch | Recheck signal after ID resolution |
-
-The builder-memory observation was also addressed: little-endian typed arrays
-now view the final serialized buffer directly. Before/after manifests and pages
-matched on empty input, Unicode and kind counts across mask boundaries.
-Structural copy removal is not a measured process-peak reduction.
-
-A second full review was requested on the current head and remains pending at
-this checkpoint. A bot acknowledgment is not a completed clean review.
+The builder now writes little-endian typed-array views directly into the final
+serialized buffer. Before/after manifests and pages matched on empty input,
+Unicode and kind counts across mask boundaries. Structural copy removal is
+not presented as a measured process-peak reduction.
 
 ## Source and scale limits
 
@@ -117,12 +107,33 @@ nominate a row whose current name became exact. Coverage therefore follows its
 current best ordinary tier. The zero-edit shortcut was removed: radius zero
 can require the sidecar under this contract.
 
-An earlier 100,000-row three-name diverse fixture produced 54,295,128 compressed
-and 150,938,060 decoded trie bytes, alongside 10,231,423 ordinary bytes.
-Broad queries can hit source ceilings and remain incomplete. Final-head timings
-and routing alternatives are recorded on the
-[routing research branch](https://github.com/swittk/StringSearchOnce/tree/research/fuzzy-routing-20261129)
-when complete. Earlier zero-edit no-load timings are obsolete.
+The measured 3df5790 control uses 100,000 generated rows and 300,000 names:
+54,295,128 compressed and 150,938,060 decoded trie bytes, alongside 10,231,423
+ordinary bytes. Native building took 7.824 seconds and the sidecar 7.922 seconds.
+
+| Query class | One fresh query ms | Warm median ms |
+| --- | ---: | ---: |
+| Selective whole, radius 1 | 555 | 4.72 |
+| Selective whole, radius 2 | 589 | 12.83 |
+| Selective prefix | 543 | 4.23 |
+| Infix through existing grams | 34.6 | 9.64 |
+| Rare multiword | 581 | 8.69 |
+| Radius zero | 606 | 0.92 |
+
+These cases request 20 results with always-active fuzzy matching.
+Fresh-query measurements include lazy trie loading where the route needs it;
+sources and compressed pages are resident, and there are three warm repetitions.
+One fresh observation per case does not establish a latency percentile.
+Common whole and multiword cases hit 10,000-source ceilings and remain
+incomplete, with warm medians of 161 and 418 ms. A short infix case reaches its
+explicit 10,000-state test ceiling. These figures are tied to the measured head,
+not later fixes. Earlier zero-edit no-load timings are obsolete.
+
+The [routing research branch](https://github.com/swittk/StringSearchOnce/tree/research/fuzzy-routing-20261129)
+records the full 19-query control and alternative routes. A conservative
+gram route avoids loading the sidecar for eligible cold queries, but can greatly
+amplify source/cursor work once warm. Routing that changes with cache state can
+also change valid changed-source results; neither policy was silently promoted.
 
 ## Reproduce
 
