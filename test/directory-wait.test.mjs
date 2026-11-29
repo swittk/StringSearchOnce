@@ -125,8 +125,7 @@ test('fuzzy-only multiword search cancels its native directory wait without canc
   const reader = new FuzzyReader(built.manifest, { async readPages(_generation, kind, pages) {
     if (kind === 'directory') {
       calls++; directoryPages.push(...pages);
-      if (calls === 1) controller.abort(reason);
-      if (calls === 2) { entered(); await gate; }
+      if (calls === 1) { controller.abort(reason); entered(); await gate; }
     }
     return pagesFor(kind, pages);
   } }, sidecar.manifest, sidecarStore);
@@ -149,7 +148,8 @@ test('fuzzy-only multiword search cancels its native directory wait without canc
   assert.equal(cancelledWhileLoading, true);
   assert.equal(sourcesWhileLoading, 0);
   assert(result.complete); assert.deepEqual(result.results.map(hit => hit.object.id), ['target']);
-  assert.deepEqual(directoryPages, Array.from({ length: built.manifest.directoryPages }, (_, i) => i));
+  assert.equal(directoryPages[0], 0);
+  assert.equal(directoryPages.filter(page => page === 0).length, 1);
   const failure = new Error('POSTING_CURSOR_LIMIT');
   const failedReader = new FuzzyReader(built.manifest, { async readPages() { throw failure; } },
     sidecar.manifest, sidecarStore);

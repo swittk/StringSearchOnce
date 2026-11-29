@@ -1,3 +1,6 @@
+import { addAbortListener } from 'node:events';
+import { ByteCache } from './searchCache';
+import { optionalSearchCache } from './optionalSearchCache';
 import { endianness } from 'node:os';
 import {
   foldPostingText, packPostingPage, unpackPostingPage,
@@ -23,9 +26,6 @@ export type BuiltFuzzyIndex = { manifest: FuzzyManifest; pages: readonly Uint8Ar
 export interface FuzzyPageStore {
   readPages(generation: string, pages: readonly number[]): Promise<ReadonlyMap<number, Uint8Array>>;
 }
-export type FuzzyTrie = {
-  offsets: Uint32Array; points: Uint32Array; targets: Uint32Array; masks: Uint32Array;
-};
 type Entry = { points: readonly string[]; roots: Set<number> };
 
 export function fuzzyText(text: string, caseSensitive: boolean): string {
@@ -105,31 +105,76 @@ export function buildFuzzyIndex(input: readonly PostingDocument[], posting: Post
     nodes, maskWords, bytes: bytes.length, pages: pages.length }, pages };
 }
 
-/** Only the optional reader loads these pages; compressed buffers are not retained. */
-export async function loadFuzzyTrie(manifest: FuzzyManifest, store: FuzzyPageStore): Promise<FuzzyTrie> {
-  const bytes = new Uint8Array(manifest.bytes);
-  for (let start = 0; start < manifest.pages; start += 8) {
-    const numbers: number[] = [];
-    for (let i = start; i < Math.min(manifest.pages, start + 8); i++) numbers.push(i);
-    const pages = await store.readPages(manifest.generation, numbers);
-    for (const number of numbers) bytes.set(unpackPostingPage(pages.get(number)!, blockBytes), number * blockBytes);
-    await new Promise<void>((resolve) => setImmediate(resolve));
+type PageWaiter = {
+  subscription: Disposable;
+  resolve: (page: DataView) => void; reject: (error: unknown) => void;
+};
+type PageLoad = { promise: Promise<DataView>; waiters?: Set<PageWaiter> };
+
+/** The packed format is unchanged; only visited 64 KiB pages become resident. */
+export class FuzzyTrie {
+  private readonly cache = new ByteCache<DataView>(optionalSearchCache.limit, optionalSearchCache);
+  private readonly pending = new Map<number, PageLoad>();
+  readonly counters = { storeReads: 0, pagesRead: 0, pageDecodes: 0 };
+  constructor(private manifest: FuzzyManifest, private store: FuzzyPageStore) {}
+  cacheBytes(): number { return this.cache.bytes; }
+  clearCache(): void { this.cache.clear(); }
+  /** All words are little-endian uint32 values, including on big-endian hosts. */
+  word(index: number, signal?: AbortSignal): number | Promise<number> {
+    signal?.throwIfAborted();
+    const byte = index * 4, number = Math.floor(byte / blockBytes), offset = byte % blockBytes;
+    const cached = this.cache.get(number);
+    if (cached) return cached.getUint32(offset, true);
+    const load = this.loadPage(number);
+    if (!signal || !load.waiters) return load.promise.then(page => page.getUint32(offset, true));
+    const waiters = load.waiters;
+    return new Promise<DataView>((resolve, reject) => {
+      const waiter: PageWaiter = { resolve, reject, subscription: addAbortListener(signal, () => {
+        waiters.delete(waiter);
+        waiter.subscription[Symbol.dispose]();
+        reject(signal.reason);
+      }) };
+      waiters.add(waiter);
+    }).then(page => page.getUint32(offset, true));
   }
-  const view = new DataView(bytes.buffer); let at = 0;
-  const littleEndian = endianness() === 'LE';
-  const read = async (length: number) => {
-    if (littleEndian) {
-      const result = new Uint32Array(bytes.buffer, at, length); at += length * 4; return result;
+  private loadPage(number: number): PageLoad {
+    const pending = this.pending.get(number);
+    if (pending) return pending;
+    // Publish ownership before invoking an adapter which may synchronously reenter.
+    const load: PageLoad = {
+      promise: Promise.resolve().then(async () => {
+        this.counters.storeReads++;
+        const pages = await this.store.readPages(this.manifest.generation, [number]);
+        this.counters.pagesRead += pages.size;
+        const bytes = unpackPostingPage(pages.get(number)!, blockBytes);
+        this.counters.pageDecodes++;
+        const page = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        this.cache.put(number, page, bytes.buffer.byteLength);
+        return page;
+      }),
+      waiters: new Set(),
+    };
+    this.pending.set(number, load);
+    void load.promise.then(page => this.settle(number, load, page),
+      error => this.settle(number, load, undefined, error));
+    return load;
+  }
+  private settle(number: number, load: PageLoad, page?: DataView, error?: unknown): void {
+    this.pending.delete(number);
+    const waiters = load.waiters!;
+    load.waiters = undefined;
+    for (const waiter of waiters) {
+      waiter.subscription[Symbol.dispose]();
+      if (page) waiter.resolve(page);
+      else waiter.reject(error);
     }
-    const result = new Uint32Array(length);
-    for (let start = 0; start < length; start += 16384) {
-      for (let i = start; i < Math.min(length, start + 16384); i++) {
-        result[i] = view.getUint32(at, true); at += 4;
-      }
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    }
-    return result;
-  };
-  return { offsets: await read(manifest.nodes + 1), points: await read(manifest.nodes - 1),
-    targets: await read(manifest.nodes - 1), masks: await read(manifest.nodes * manifest.maskWords) };
+    waiters.clear();
+  }
+}
+
+/** Warm only the root page; remaining trie pages are fetched on demand. */
+export async function loadFuzzyTrie(manifest: FuzzyManifest, store: FuzzyPageStore): Promise<FuzzyTrie> {
+  const trie = new FuzzyTrie(manifest, store);
+  await trie.word(0);
+  return trie;
 }

@@ -1,3 +1,4 @@
+import { optionalSearchCache } from './optionalSearchCache';
 import { addAbortListener } from 'node:events';
 import { PostingReader, createPostingKindRanks, findBestPostingRank,
   type PostingReaderOptions, type PostingSearchOptions, type PostingPageResult, type PostingStage } from './PostingReader';
@@ -41,7 +42,7 @@ type TrieWaiter = {
   subscription: Disposable;
   resolve: (trie: FuzzyTrie) => void; reject: (error: unknown) => void;
 };
-type TrieLoad = { promise: Promise<FuzzyTrie>; waiters?: Set<TrieWaiter> };
+type TrieLoad = { promise: Promise<FuzzyTrie>; value?: FuzzyTrie; waiters?: Set<TrieWaiter> };
 
 // The immutable cache fill belongs to the reader. Cancelled requests detach
 // without retaining their signals or cancelling another request's shared load.
@@ -73,13 +74,13 @@ export class FuzzyReader {
       manifest.kinds.length !== postingManifest.kinds.length ||
       manifest.kinds.some((kind, i) => kind !== postingManifest.kinds[i]))
       throw new Error('FUZZY_GENERATION_MISMATCH');
-    if (manifest.bytes > (options.maxIndexBytes ?? 256 * 1024 * 1024)) throw new Error('FUZZY_INDEX_LIMIT');
+    if (options.maxIndexBytes !== undefined && manifest.bytes > options.maxIndexBytes) throw new Error('FUZZY_INDEX_LIMIT');
     this.posting = new PostingReader(postingManifest, {
       readPages: async (generation, kind, pages) => {
         try { return await postingStore.readPages(generation, kind, pages); }
         catch (error) { throw new CallbackFailure(error); }
       },
-    }, options.posting);
+    }, options.posting, optionalSearchCache);
     this.store = {
       readPages: async (generation, pages) => {
         try { return await store.readPages(generation, pages); }
@@ -88,7 +89,17 @@ export class FuzzyReader {
     };
     this.kinds = createPostingKindRanks(manifest.kinds);
   }
-  /** Warm the optional resident index; ordinary-only searches do not call it. */
+  /** Shared byte accounting includes all optional readers in this process. */
+  cacheUsage() {
+    return { trie: this.loaded?.value?.cacheBytes() ?? 0, posting: this.posting.cacheUsage(),
+      sharedBytes: optionalSearchCache.bytes, sharedLimit: optionalSearchCache.limit };
+  }
+  /** Evict this reader's cache entries after active work has settled. */
+  clearCache(): void {
+    this.loaded?.value?.clearCache();
+    this.posting.clearCache();
+  }
+  /** Warm the optional root page; ordinary-only searches do not call it. */
   async open(): Promise<void> {
     try { await this.trie().promise; } catch (error) { throw error instanceof CallbackFailure ? error.error : error; }
   }
@@ -102,6 +113,7 @@ export class FuzzyReader {
     };
     this.loaded = load;
     void load.promise.then((trie) => {
+      load.value = trie;
       const waiters = load.waiters!;
       load.waiters = undefined;
       for (const waiter of waiters) {

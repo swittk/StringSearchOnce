@@ -139,7 +139,7 @@ export function gramPlan(q: PreparedFuzzy): { groups: string[][]; minimum: numbe
   }
   return selected;
 }
-type Frame = { at: number; edge: number; all: boolean; previous?: Uint32Array;
+type Frame = { at: number; edge: number; end: number; all: boolean; previous?: Uint32Array;
   older?: Uint32Array; previousPoint?: string; best: number };
 
 /** Explicit frames retain deep-name correctness and permit cooperative cancellation. */
@@ -147,11 +147,13 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
   work: FuzzyWork, tokensOnly = false): Promise<string[]> {
   const keys = new Set<string>(), path: string[] = [], length = q.points.length;
   const rootCount = manifest.kinds.length + 1, bank = q.caseSensitive ? rootCount : 0;
+  const pointsAt = manifest.nodes + 1, targetsAt = pointsAt + manifest.nodes - 1;
+  const masksAt = targetsAt + manifest.nodes - 1;
   const firstWord = Math.floor(bank / 32), lastWord = Math.floor((bank + rootCount - 1) / 32);
   const firstMask = -1 << (bank & 31), lastMask = -1 >>> (31 - ((bank + rootCount - 1) & 31));
   const tokenMask = 1 << (bank & 31);
   const initial = Uint32Array.from({ length: length + 1 }, (_, i) => i);
-  const stack: Frame[] = [{ at: 0, edge: -1, all: false, previous: initial, best: length }];
+  const stack: Frame[] = [{ at: 0, edge: -1, end: 0, all: false, previous: initial, best: length }];
   while (stack.length) {
     const frame = stack[stack.length - 1]!;
     if (frame.edge === -1) {
@@ -166,7 +168,8 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
       if (frame.all || (q.scope === 'infix' ? frame.best : frame.previous![length]!) <= q.radius) {
         const base = frame.at * manifest.maskWords;
         if (tokensOnly) {
-          if (trie.masks[base + firstWord]! & tokenMask) {
+          const loaded = trie.word(masksAt + base + firstWord, work.signal);
+          if ((typeof loaded === 'number' ? loaded : await loaded) & tokenMask) {
             const text = path.join(''), key = 'w|' + (q.caseSensitive ? foldPostingText(text) : text);
             if (!keys.has(key)) {
               if (work.termKeys >= work.maxTermKeys) throw new FuzzyLimit('termKeys');
@@ -176,7 +179,8 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
         } else {
           let text: string | undefined, folded: string | undefined;
           for (let word = firstWord; word <= lastWord; word++) {
-            let bits = trie.masks[base + word]!;
+            const loaded = trie.word(masksAt + base + word, work.signal);
+            let bits = typeof loaded === 'number' ? loaded : await loaded;
             if (word === firstWord) bits &= firstMask;
             if (word === lastWord) bits &= lastMask;
             while (bits) {
@@ -193,22 +197,30 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
           }
         }
       }
-      frame.edge = trie.offsets[frame.at]!;
+      const start = trie.word(frame.at, work.signal);
+      frame.edge = typeof start === 'number' ? start : await start;
+      const end = trie.word(frame.at + 1, work.signal);
+      frame.end = typeof end === 'number' ? end : await end;
       if (work.states % 1024 === 0 || work.editCells - work.lastYieldCells >= 8192) await work.yield();
     }
-    if (frame.edge >= trie.offsets[frame.at + 1]!) {
+    if (frame.edge >= frame.end) {
       stack.pop(); if (stack.length) path.pop(); continue;
     }
-    const edge = frame.edge++, point = String.fromCodePoint(trie.points[edge]!);
+    const edge = frame.edge++, loadedPoint = trie.word(pointsAt + edge, work.signal);
+    const point = String.fromCodePoint(typeof loadedPoint === 'number' ? loadedPoint : await loadedPoint);
     if (tokensOnly && /\s/u.test(point)) continue;
     if (frame.all) {
-      path.push(point); stack.push({ at: trie.targets[edge]!, edge: -1, all: true, best: 0 }); continue;
+      const target = trie.word(targetsAt + edge, work.signal);
+      path.push(point); stack.push({ at: typeof target === 'number' ? target : await target,
+        edge: -1, end: 0, all: true, best: 0 }); continue;
     }
     const { row, minimum } = nextRow(q, point, path.length + 1, frame.previous!, frame.older, frame.previousPoint, work);
     if (work.editCells - work.lastYieldCells >= 8192) await work.yield();
     if (q.scope === 'infix' || minimum <= q.radius) {
+      const target = trie.word(targetsAt + edge, work.signal);
       path.push(point);
-      stack.push({ at: trie.targets[edge]!, edge: -1, all: false, previous: row, older: frame.previous,
+      stack.push({ at: typeof target === 'number' ? target : await target,
+        edge: -1, end: 0, all: false, previous: row, older: frame.previous,
         previousPoint: point, best: Math.min(frame.best, row[length]!) });
     }
   }

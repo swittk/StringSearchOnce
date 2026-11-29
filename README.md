@@ -350,13 +350,23 @@ ordinary-only retrieval.
 
 ### Work, memory and cancellation
 
-`FuzzyReader` creates its own native reader/cache on the supplied immutable
-store. It does not evict a separate ordinary reader's caches. Its optional
-`posting` constructor options configure those native caches; `maxIndexBytes`
-defaults to 256 MiB for the separately retained packed sidecar. Sidecar loading
-is lazy, or can be requested with `await reader.open()`. The array builder
-retains its dictionary and output during construction; it is not a bounded
-streaming builder.
+`FuzzyReader` reads packed trie pages and native directory pages on demand.
+Its trie, directory, lexicon, posting and ID caches share one 8 MiB accounting
+budget across optional readers in the process, including ESM and CommonJS
+imports. Accounting includes payloads and conservative entry/string overhead.
+It does not evict a separate ordinary reader's caches. Optional `posting`
+constructor options can further restrict individual native caches.
+`maxIndexBytes`, when supplied, limits the logical on-disk sidecar size;
+there is no default whole-index allocation or size limit.
+`await reader.open()` warms only the root page. `reader.cacheUsage()` reports
+this reader's caches and the shared accounting total. After active requests
+settle, `reader.clearCache()` releases this reader's retained cache entries.
+
+The cache budget is not a total process-memory limit: runtime, caller records,
+active query state and temporary decoding allocations are separate. Work
+ceilings bound query enumeration, and simultaneous queries have separate active
+state. The array builder retains its dictionary and output during construction;
+it is not a bounded streaming builder.
 
 Search defaults are 10 results, 64 sources per batch, 10,000 source candidates,
 1,000,000 cursor steps, 1,000,000 trie states, 30,000 term keys and 20,000,000 edit

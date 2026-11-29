@@ -1,3 +1,4 @@
+import { ByteCache, CacheBudget } from './searchCache';
 import { addAbortListener } from 'node:events';
 import { compactPostingChunk, copyPostingChunkRange, countPostingChunkRange, postingChunkOrdinal, postingChunkOrdinals, seekPostingChunk, type PostingChunkValues } from './postingChunkValues';
 import { decodePostingObjectIds, postingObjectIdAt, type PostingObjectIdPage } from './postingObjectIds';
@@ -247,93 +248,11 @@ function mergePostingPrefixes<T>(
   return results;
 }
 
-/** Each value belongs to one typed cache and one shared recency budget. */
-interface CacheLink {
-  key: string | number;
-  bytes: number;
-  owner: { evict(key: string | number, bytes: number): void };
-  older: CacheLink | undefined;
-  newer: CacheLink | undefined;
-}
-interface CacheEntry<T> extends CacheLink {
-  value: T;
-}
-
-/** One byte limit and recency order, optionally shared by several cache kinds. */
-class CacheBudget {
-  private oldest: CacheLink | undefined;
-  private newest: CacheLink | undefined;
-  bytes = 0;
-  constructor(public limit: number) {}
-  private unlink(entry: CacheLink): void {
-    if (entry.older) entry.older.newer = entry.newer;
-    else this.oldest = entry.newer;
-    if (entry.newer) entry.newer.older = entry.older;
-    else this.newest = entry.older;
-  }
-  private append(entry: CacheLink): void {
-    entry.older = this.newest;
-    entry.newer = undefined;
-    if (this.newest) this.newest.newer = entry;
-    else this.oldest = entry;
-    this.newest = entry;
-  }
-  resize(limit: number): void {
-    this.limit = limit;
-    while (this.bytes > limit) this.remove(this.oldest!);
-  }
-  touch(entry: CacheLink): void {
-    if (entry !== this.newest) {
-      this.unlink(entry);
-      this.append(entry);
-    }
-  }
-  remove(entry: CacheLink): void {
-    this.unlink(entry);
-    this.bytes -= entry.bytes;
-    entry.owner.evict(entry.key, entry.bytes);
-  }
-  add(entry: CacheLink): void {
-    while (this.bytes + entry.bytes > this.limit) this.remove(this.oldest!);
-    this.append(entry);
-    this.bytes += entry.bytes;
-  }
-}
-
 type PostingCachedPage = Uint8Array | PostingObjectIdPage;
 function postingCachedPageBytes(page: PostingCachedPage): Uint8Array {
   if (page instanceof Uint8Array) return page;
   const { bytes } = page;
   return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-}
-
-/** Byte-bounded generation data; cache hits update links without reinserting Map keys. */
-class ByteCache<T> {
-  private entries = new Map<string | number, CacheEntry<T>>();
-  bytes = 0;
-  constructor(readonly limit: number, private budget = new CacheBudget(limit)) {}
-  has(key: string | number): boolean {
-    return this.entries.has(key);
-  }
-  get(key: string | number): T | undefined {
-    const found = this.entries.get(key);
-    if (!found) return undefined;
-    this.budget.touch(found);
-    return found.value;
-  }
-  evict(key: string | number, bytes: number): void {
-    this.entries.delete(key);
-    this.bytes -= bytes;
-  }
-  put(key: string | number, value: T, bytes: number): void {
-    if (bytes > this.limit || bytes > this.budget.limit) return;
-    const previous = this.entries.get(key);
-    if (previous) this.budget.remove(previous);
-    const entry: CacheEntry<T> = { key, value, bytes, owner: this, older: undefined, newer: undefined };
-    this.entries.set(key, entry);
-    this.bytes += bytes;
-    this.budget.add(entry);
-  }
 }
 
 /** A cursor yields ordinals in increasing order; Infinity means there are no more. */
@@ -757,6 +676,8 @@ type DirectoryLoad = { promise: Promise<void>; waiters?: Set<DirectoryWaiter> };
  */
 export class PostingReader {
   private directory: DirectoryEntry[] = [];
+  private readonly directoryCache?: ByteCache<readonly DirectoryEntry[]>;
+  private readonly pendingDirectory = new Map<number, Promise<readonly DirectoryEntry[]>>();
   private lexiconCache: ByteCache<readonly PostingTerm[]>;
   private readonly pendingLexicon = new Map<number, Promise<readonly PostingTerm[]>>();
   private opened?: DirectoryLoad;
@@ -782,7 +703,8 @@ export class PostingReader {
   constructor(
     readonly manifest: PostingManifest,
     private store: PostingPageStore,
-    private options: PostingReaderOptions = {}
+    private options: PostingReaderOptions = {},
+    private sharedCache?: CacheBudget
   ) {
     const m = manifest;
     const lexiconLimit = options.maxLexiconBytes ?? 32 * 1048576;
@@ -822,6 +744,15 @@ export class PostingReader {
     ];
     if (budgets.some((value) => !Number.isSafeInteger(value) || value < 0))
       throw new Error('POSTING_CACHE_LIMIT_INVALID');
+    if (sharedCache) {
+      this.cacheLimit = sharedCache.limit;
+      this.pageCache = new ByteCache(options.pageCacheBytes ?? sharedCache.limit, sharedCache);
+      this.chunkCache = new ByteCache(options.chunkCacheBytes ?? sharedCache.limit, sharedCache);
+      this.idCache = new ByteCache(options.idCacheBytes ?? sharedCache.limit, sharedCache);
+      this.lexiconCache = new ByteCache(Math.min(lexiconLimit, sharedCache.limit), sharedCache);
+      this.directoryCache = new ByteCache(Math.min(lexiconLimit, sharedCache.limit), sharedCache);
+      return;
+    }
     this.cacheLimit = budgets[0]! + budgets[1]! + budgets[2]! + lexiconLimit;
     const shared = options.pageCacheBytes === undefined &&
       options.chunkCacheBytes === undefined && options.idCacheBytes === undefined &&
@@ -839,12 +770,17 @@ export class PostingReader {
       pages: this.pageCache.bytes,
       chunks: this.chunkCache.bytes,
       ids: this.idCache.bytes,
-      directory: this.counters.directoryEstimatedBytes,
+      directory: this.directoryCache?.bytes ?? this.counters.directoryEstimatedBytes,
       lexicon: this.lexiconCache.bytes,
       limit: this.cacheLimit,
     };
   }
-  /** Load only the sparse block directory; terms and chunk descriptors remain paged. */
+  /** Release this reader's retained decoded data after active work has settled. */
+  clearCache(): void {
+    this.pageCache.clear(); this.chunkCache.clear(); this.idCache.clear(); this.lexiconCache.clear();
+    this.directoryCache?.clear();
+  }
+  /** Load the directory; optional shared-cache readers keep even its fences paged. */
   async open(): Promise<void> {
     await this.directoryLoad().promise;
   }
@@ -896,6 +832,10 @@ export class PostingReader {
     });
   }
   private async loadDirectory(): Promise<void> {
+    if (this.sharedCache) {
+      if (this.manifest.directoryPages) await this.readDirectoryPage(0);
+      return;
+    }
     const entries: DirectoryEntry[] = [];
     const maximum = this.options.maxLexiconBytes ?? 32 * 1048576;
     let retained = 0, decodedBytes = 0, previous = '';
@@ -936,6 +876,72 @@ export class PostingReader {
     this.counters.directoryEstimatedBytes = retained;
     this.counters.lexiconEstimatedBytes = retained;
   }
+  private async readDirectoryPage(number: number): Promise<readonly DirectoryEntry[]> {
+    const cached = this.directoryCache!.get(number);
+    if (cached) return cached;
+    let pending = this.pendingDirectory.get(number);
+    if (!pending) {
+      pending = (async () => {
+        const bytes = await this.readPage('directory', number);
+        this.counters.directoryBytes += bytes.byteLength;
+        const raw: unknown = JSON.parse(new TextDecoder().decode(bytes));
+        if (!Array.isArray(raw) || !raw.length) throw new Error('POSTING_DIRECTORY_INVALID');
+        let previous = '', ordinal = -1, retained = 64;
+        for (const entry of raw) {
+          if (!isDirectoryEntry(entry) || entry[0] <= previous ||
+              !Number.isSafeInteger(entry[1]) || entry[1] < 0 ||
+              entry[1] >= this.manifest.lexiconPages || ordinal >= 0 && entry[1] !== ordinal + 1)
+            throw new Error('POSTING_DIRECTORY_INVALID');
+          previous = entry[0]; ordinal = entry[1];
+          retained += 160 + 2 * entry[0].length;
+        }
+        const entries = raw as DirectoryEntry[];
+        if (number === 0 && entries[0]![1] !== 0 ||
+            number === this.manifest.directoryPages - 1 && ordinal !== this.manifest.lexiconPages - 1)
+          throw new Error('POSTING_DIRECTORY_COUNT_MISMATCH');
+        this.directoryCache!.put(number, entries, retained);
+        return entries;
+      })().finally(() => this.pendingDirectory.delete(number));
+      this.pendingDirectory.set(number, pending);
+    }
+    return pending;
+  }
+  /** Search physical directory pages; no resident array grows with the vocabulary. */
+  private async pagedDirectoryLowerBound(term: string, signal?: AbortSignal): Promise<number | undefined> {
+    let lo = 0, hi = this.manifest.directoryPages;
+    let selected: readonly DirectoryEntry[] | undefined;
+    while (lo < hi) {
+      signal?.throwIfAborted();
+      const mid = lo + Math.floor((hi - lo) / 2), page = await this.readDirectoryPage(mid);
+      signal?.throwIfAborted();
+      if (page[page.length - 1]![0] < term) lo = mid + 1;
+      else { hi = mid; selected = page; }
+    }
+    if (lo === this.manifest.directoryPages) return undefined;
+    const entries = selected!;
+    lo = 0; hi = entries.length;
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      if (entries[mid]![0] < term) lo = mid + 1;
+      else hi = mid;
+    }
+    return entries[lo]?.[1];
+  }
+  private async pagedDirectoryEntry(number: number): Promise<DirectoryEntry | undefined> {
+    if (number < 0 || number >= this.manifest.lexiconPages) return undefined;
+    let lo = 0, hi = this.manifest.directoryPages;
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2), page = await this.readDirectoryPage(mid);
+      if (number < page[0]![1]) hi = mid;
+      else if (number > page[page.length - 1]![1]) lo = mid + 1;
+      else return page[number - page[0]![1]];
+    }
+    throw new Error('POSTING_DIRECTORY_COUNT_MISMATCH');
+  }
+  private async pagedCaseSensitiveKeys(): Promise<boolean> {
+    const last = await this.pagedDirectoryEntry(this.manifest.lexiconPages - 1);
+    return Boolean(last?.[0].startsWith(caseSensitivePostingPrefix));
+  }
   private directoryLowerBound(term: string): number {
     let lo = 0, hi = this.directory.length;
     while (lo < hi) {
@@ -974,11 +980,14 @@ export class PostingReader {
           const value = entry;
           terms.push(value);
           previous = value[0];
-          retained += (value.length === 2 ? 64 : 96) + 2 * value[0].length;
+          retained += (this.sharedCache ? 256 : value.length === 2 ? 64 : 96) + 2 * value[0].length;
         }
-        const fence = this.directory[number];
+        const fence = this.sharedCache ? await this.pagedDirectoryEntry(number) : this.directory[number];
+        const previousFence = number > 0
+          ? this.sharedCache ? await this.pagedDirectoryEntry(number - 1) : this.directory[number - 1]
+          : undefined;
         if (!fence || terms.at(-1)?.[0] !== fence[0] ||
-            (number > 0 && terms[0]![0] <= this.directory[number - 1]![0]))
+            (previousFence && terms[0]![0] <= previousFence[0]))
           throw new Error('POSTING_DIRECTORY_FENCE_MISMATCH');
         this.lexiconCache.put(String(number), terms, retained);
         return terms;
@@ -1079,7 +1088,7 @@ export class PostingReader {
     for (let index = 0; index < terms.length; index++) {
       for (let variant = 0; variant < variants; variant++) {
         const key = variant ? caseSensitivePostingPrefix + terms[index]! : terms[index]!;
-        const number = this.exactPage(key);
+        const number = this.sharedCache ? await this.pagedDirectoryLowerBound(key, signal) : this.exactPage(key);
         if (number === undefined) continue;
         let group = requests.get(number);
         if (!group) { group = []; requests.set(number, group); }
@@ -1118,7 +1127,7 @@ export class PostingReader {
   private async exact(term: string, includeCaseSensitiveKeys = false, signal?: AbortSignal): Promise<PostingTerm[]> {
     const entries: PostingTerm[] = [];
     for (const key of includeCaseSensitiveKeys ? [term, caseSensitivePostingPrefix + term] : [term]) {
-      const number = this.exactPage(key);
+      const number = this.sharedCache ? await this.pagedDirectoryLowerBound(key, signal) : this.exactPage(key);
       if (number === undefined) continue;
       signal?.throwIfAborted();
       const page = await this.readLexiconPage(number);
@@ -1155,10 +1164,11 @@ export class PostingReader {
   }
   private async appendMatchingTerms(entries: PostingTerm[], term: string, limit: number,
     signal?: AbortSignal): Promise<void> {
-    for (let index = this.directoryLowerBound(term); index < this.directory.length; index++) {
-      const fence = this.directory[index]!;
+    const first = this.sharedCache ? await this.pagedDirectoryLowerBound(term, signal) : this.directoryLowerBound(term);
+    if (first === undefined) return;
+    for (let index = first; index < this.manifest.lexiconPages; index++) {
       signal?.throwIfAborted();
-      const page = await this.readLexiconPage(fence[1]);
+      const page = await this.readLexiconPage(index);
       signal?.throwIfAborted();
       for (let at = this.termLowerBound(page, term); at < page.length; at++) {
         const entry = page[at]!;
@@ -1351,7 +1361,7 @@ export class PostingReader {
     }
     if (words.length > 1 && (!gramTerms.size || options.caseSensitive && matchingWords.every(word => ordinaryPostingCharacter.test(word))))
       throw new Error('POSTING_QUERY_TOO_SHORT');
-    const extra = Boolean(options.caseSensitive && this.directory.at(-1)?.[0].startsWith(caseSensitivePostingPrefix));
+    const extra = Boolean(options.caseSensitive && (this.sharedCache ? await this.pagedCaseSensitiveKeys() : this.directory.at(-1)?.[0].startsWith(caseSensitivePostingPrefix)));
     const tiers = createPostingTiers(this.manifest.kinds, ordinaryPostingCharacter.test(phrase));
     let steps = 0, lastYield = 0;
     const ceiling = new Error('POSTING_CURSOR_LIMIT');
@@ -1725,7 +1735,7 @@ export class PostingReader {
     if (words.length > 32) throw new Error('POSTING_QUERY_TOO_LONG');
     await this.open();
     const includeCaseSensitiveKeys =
-      options.caseSensitive && this.directory.at(-1)?.[0].startsWith(caseSensitivePostingPrefix);
+      options.caseSensitive && (this.sharedCache ? await this.pagedCaseSensitiveKeys() : this.directory.at(-1)?.[0].startsWith(caseSensitivePostingPrefix));
     const matchingWords = options.caseSensitive ? matchingPhrase.split(/\s+/u) : words;
     let cursorLimitError: Error | undefined;
     const tick = () => {
