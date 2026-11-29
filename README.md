@@ -356,9 +356,11 @@ recover candidates excluded by a work ceiling. If ordinary search ends at a
 source or matched-term limit before returning its cursor total, `cursorSteps`
 omits that failed ordinary stage. Broad fuzzy/infix queries can still be expensive.
 
-An `AbortSignal` is checked between bounded traversal chunks and source
-operations. Active traversal yields to the event loop, but sharing a thread
-still consumes CPU. In-flight caller callbacks settle before their result is
+An `AbortSignal` is checked between bounded fuzzy traversal chunks and source
+operations. Fuzzy traversal yields to the event loop, but sharing a thread
+still consumes CPU. Ordinary prefix-page enumeration does not check the signal;
+that phase detects cancellation at a later wrapped source operation or after
+ordinary search returns. In-flight caller callbacks settle before their result is
 used. An aborted cold-load waiter detaches independently; the reader-owned
 immutable cache fill can continue for other waiters.
 

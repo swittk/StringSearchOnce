@@ -40,12 +40,14 @@ function compareScore(a: FuzzyScore | Boundary, aId: string, b: FuzzyScore | Bou
 // must not cancel another request's shared load.
 function abortable<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return pending;
-  signal.throwIfAborted();
   return new Promise<T>((resolve, reject) => {
     const abort = () => reject(signal.reason);
     signal.addEventListener('abort', abort, { once: true });
     pending.then((value) => { signal.removeEventListener('abort', abort); resolve(value); },
       (error: unknown) => { signal.removeEventListener('abort', abort); reject(error); });
+    // The store may have aborted synchronously while starting this shared load.
+    // Observe its settlement before rejecting an already-aborted waiter.
+    if (signal.aborted) { signal.removeEventListener('abort', abort); abort(); }
   });
 }
 

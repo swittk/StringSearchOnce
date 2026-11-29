@@ -1279,7 +1279,8 @@ export class PostingReader {
           if (batch.length === batchSize) {
             signal?.throwIfAborted();
             options.onProgress?.(stats.cursorSteps);
-            yield await this.objectIds(batch); batch = [];
+            const ids = await this.objectIds(batch); signal?.throwIfAborted();
+            yield ids; batch = [];
             await new Promise<void>((resolve) => setImmediate(resolve));
           }
           ordinal = await cursor.seek(ordinal + 1);
@@ -1301,7 +1302,8 @@ export class PostingReader {
             if (batch.length === batchSize) {
               signal?.throwIfAborted();
               options.onProgress?.(stats.cursorSteps);
-              yield await this.objectIds(batch); batch = [];
+              const ids = await this.objectIds(batch); signal?.throwIfAborted();
+              yield ids; batch = [];
             }
           }
           for (const cursor of cursors) if (cursor.peek() === ordinal) await cursor.seek(ordinal + 1);
@@ -1314,7 +1316,10 @@ export class PostingReader {
     }
     signal?.throwIfAborted();
     options.onProgress?.(stats.cursorSteps);
-    if (batch.length) yield await this.objectIds(batch);
+    if (batch.length) {
+      const ids = await this.objectIds(batch); signal?.throwIfAborted(); yield ids;
+    }
+    signal?.throwIfAborted();
     return stats;
   }
 

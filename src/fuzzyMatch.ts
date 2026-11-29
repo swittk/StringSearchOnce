@@ -171,6 +171,7 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
       path.push(point); stack.push({ at: trie.targets[edge]!, edge: -1, all: true, best: 0 }); continue;
     }
     const { row, minimum } = nextRow(q, point, path.length + 1, frame.previous!, frame.older, frame.previousPoint, work);
+    if (work.editCells - work.lastYieldCells >= 8192) await work.yield();
     if (q.scope === 'infix' || minimum <= q.radius) {
       path.push(point);
       stack.push({ at: trie.targets[edge]!, edge: -1, all: false, previous: row, older: frame.previous,

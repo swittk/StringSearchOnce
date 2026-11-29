@@ -336,3 +336,51 @@ test('optional posting traversal cooperates inside empty intersections and wide 
     assert(scheduled); assert(progress > 0 && progress < 512, String(progress)); assert.equal(batches, 0);
   }
 });
+
+
+test('synchronous store abort still observes a failed shared sidecar load', async () => {
+  const f = fixture([row('a', 'coffee')]), controller = new AbortController();
+  const reason = new Error('cancelled cold waiter'), failure = new Error('sidecar unavailable');
+  let attempts = 0;
+  const reader = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, {
+    async readPages(generation, pages) {
+      if (++attempts === 1) { controller.abort(reason); throw failure; }
+      return f.sidecar.readPages(generation, pages);
+    },
+  });
+  await assert.rejects(reader.search({ ...f.request, text: 'cofee', signal: controller.signal }), error => error === reason);
+  await new Promise(resolve => setImmediate(resolve));
+  const retried = await reader.search({ ...f.request, text: 'cofee' });
+  assert(retried.complete); assert.deepEqual(ids(retried), ['a']); assert(attempts > 1);
+});
+
+test('a wide run of pruned trie edges yields before accepting a pending abort', async () => {
+  const names = Array.from({ length: 4096 }, (_, i) => ({ kind: 'alias', text: 'x' + String.fromCodePoint(0x4e00 + i) }));
+  const f = fixture([{ id: 'a', names }]);
+  await f.reader.search({ ...f.request, text: 'cat', activation: 'off' });
+  await f.reader.open();
+  const controller = new AbortController(), reason = new Error('pruned-edge interrupt');
+  setImmediate(() => controller.abort(reason));
+  await assert.rejects(f.reader.search({ ...f.request, text: 'cat', radius: 1, signal: controller.signal }), error => error === reason);
+});
+
+test('optional posting batches check abort after a cold ID read in every yield path', async () => {
+  for (const [groups, minimumGroups, batchSize] of [
+    [[['w|cat']], 1, 1], [[['w|cat'], []], 1, 1], [[['w|cat']], 1, 64],
+  ]) {
+    const f = fixture([row('a', 'cat')]), controller = new AbortController();
+    const reason = new Error('interrupted ID read'); let interrupted = false;
+    const reader = new PostingReader(f.native.manifest, { async readPages(generation, kind, pages) {
+      if (kind === 'ids' && !interrupted) { interrupted = true; controller.abort(reason); }
+      return f.store.readPages(generation, kind, pages);
+    } });
+    let batches = 0;
+    await assert.rejects(async () => {
+      for await (const _batch of reader.termIdBatches(groups, { minimumGroups, batchSize, signal: controller.signal })) batches++;
+    }, error => error === reason);
+    assert(interrupted); assert.equal(batches, 0);
+    const survivor = [];
+    for await (const batch of reader.termIdBatches(groups, { minimumGroups, batchSize })) survivor.push(...batch);
+    assert.deepEqual(survivor, ['a']);
+  }
+});
