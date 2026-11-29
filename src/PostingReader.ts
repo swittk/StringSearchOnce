@@ -191,7 +191,9 @@ export type PostingSearchResult<T> = {
 export type PostingTermOptions = {
   minimumGroups?: number;
   onProgress?: (cursorSteps: number) => void;
+  /** Positive safe-integer output batch size. */
   batchSize?: number;
+  /** Nonnegative safe-integer work ceiling; zero permits no cursor advancement. */
   maxCursorSteps?: number;
   signal?: AbortSignal;
 };
@@ -1232,7 +1234,13 @@ export class PostingReader {
     return { size, cursor: !cursors.length ? emptyCursor() : cursors.length === 1 ? cursors[0]! : new UnionCursor(cursors, tick) };
   }
 
-  /** Source-free snapshot membership at an ordinary query's current numeric rank. */
+  /**
+   * Source-free snapshot membership at an ordinary query's current numeric rank.
+   * The checker owns stateful request-local cursors: await each probe before the
+   * next, and create independent checkers for concurrent consumers. Backward IDs
+   * are supported. Discard the checker after a rejection; a new request creates
+   * a fresh checker rather than retrying its failed state.
+   */
   async rankCoverage(options: Pick<PostingSearchOptions<unknown>, 'text' | 'caseSensitive'> &
     Pick<PostingTermOptions, 'maxCursorSteps' | 'signal' | 'onProgress'>
   ): Promise<(id: string, tier: number) => Promise<boolean>> {

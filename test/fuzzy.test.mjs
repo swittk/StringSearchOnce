@@ -488,3 +488,74 @@ test('snapshot coverage exhaustion throws instead of proving a row absent', asyn
   const covered = await native.rankCoverage({ text: 'cat dog', maxCursorSteps: 1 });
   await assert.rejects(covered('a', 4), /POSTING_CURSOR_LIMIT/);
 });
+
+test('both fuzzy cursor phases bind literal NFC query identity', async () => {
+  const f = fixture([row('a', 'cat'), row('b', 'cat'), row('c', 'bat'), row('d', 'cot')]);
+  const options = { ...f.request, text: 'cat', limit: 1, activation: 'always',
+    scopeKey: 'literal-query', signingKey: 'example-private-signing-key' };
+  const ordinary = await f.reader.searchPage(options);
+  const lastOrdinary = await f.reader.searchPage({ ...options, cursor: ordinary.nextCursor });
+  const fuzzy = await f.reader.searchPage({ ...options, cursor: lastOrdinary.nextCursor });
+  assert.equal(ordinary.results[0].stage, 'exact'); assert.equal(fuzzy.results[0].stage, 'fuzzy');
+  assert(ordinary.nextCursor); assert(fuzzy.nextCursor);
+  for (const cursor of [ordinary.nextCursor, fuzzy.nextCursor]) {
+    for (const text of ['cat ', ' cat', 'CAT'])
+      await assert.rejects(f.reader.searchPage({ ...options, text, cursor }), /CURSOR_INVALID/);
+  }
+  const canonical = fixture([row('a', 'café'), row('b', 'café'), row('c', 'cafe'), row('d', 'cafi')]);
+  const request = { ...options, ...canonical.request, text: 'cafe\u0301' };
+  const first = await canonical.reader.searchPage(request);
+  const second = await canonical.reader.searchPage({ ...request, text: 'café', cursor: first.nextCursor });
+  const third = await canonical.reader.searchPage({ ...request, cursor: second.nextCursor });
+  const fourth = await canonical.reader.searchPage({ ...request, text: 'café', cursor: third.nextCursor });
+  assert.deepEqual([first, second, third, fourth].flatMap(ids), ['a', 'b', 'c', 'd']);
+});
+
+test('eligibility filter IDs retain fetched objects and their current names', async () => {
+  const f = fixture([row('stale', 'cot'), row('valid', 'cut'),
+    { id: 'promoted', names: [{ kind: 'title', text: 'cot' }, { kind: 'alias', text: 'dog' }] }]);
+  f.current.set('stale', row('stale', 'dog'));
+  f.current.set('promoted', { id: 'promoted',
+    names: [{ kind: 'title', text: 'cot' }, { kind: 'alias', text: 'cat' }] });
+  const result = await f.reader.search({ ...f.request, text: 'cat', radius: 1, activation: 'always',
+    filterCandidates: async rows => [...rows].reverse().map(value => row(value.id, 'cut')) });
+  assert(result.complete); assert.deepEqual(ids(result), ['promoted', 'valid']);
+  assert.equal(result.results[0].distance, 0);
+  for (const hit of result.results) assert.equal(hit.object, f.current.get(hit.object.id));
+});
+
+test('long current names retain bounded prefix and whole comparisons by code point', async () => {
+  for (const [anchor, text, long] of [
+    ['xy', 'xx', 'xx' + 'a'.repeat(5000)],
+    ['😀x', '😀😀', '😀😀' + '🪴'.repeat(5000)],
+  ]) {
+    const f = fixture([row('a', anchor)]);
+    f.current.set('a', row('a', long));
+    for (const metric of ['osa', 'levenshtein']) {
+      const options = { ...f.request, text, radius: 1, metric, activation: 'always', maxEditCells: 64 };
+      const prefix = await f.reader.search({ ...options, scope: 'prefix' });
+      assert(prefix.complete); assert.deepEqual(ids(prefix), ['a']);
+      assert.equal(prefix.results[0].distance, 0);
+      const whole = await f.reader.search({ ...options, scope: 'whole' });
+      assert(whole.complete); assert.deepEqual(ids(whole), []);
+    }
+  }
+  const short = fixture([row('a', '😀')]);
+  const result = await short.reader.search({ ...short.request, text: '😀😀', scope: 'whole',
+    radius: 1, activation: 'always' });
+  assert(result.complete); assert.deepEqual(ids(result), ['a']); assert.equal(result.results[0].distance, 1);
+});
+
+test('independent coverage checkers support concurrent requests and fresh state after failure', async () => {
+  const f = fixture([row('a', 'dog cat'), row('b', 'dog cat')]);
+  const native = new PostingReader(f.native.manifest, f.store);
+  const [left, right] = await Promise.all([
+    native.rankCoverage({ text: 'cat dog' }), native.rankCoverage({ text: 'cat dog' }),
+  ]);
+  assert.deepEqual(await Promise.all([left('b', 4), right('a', 4)]), [true, true]);
+  assert.equal(await left('a', 4), true, 'one sequential checker still supports backward targets');
+  const exhausted = await native.rankCoverage({ text: 'cat dog', maxCursorSteps: 0 });
+  await assert.rejects(exhausted('a', 4), /POSTING_CURSOR_LIMIT/);
+  const fresh = await native.rankCoverage({ text: 'cat dog' });
+  assert.equal(await fresh('a', 4), true);
+});

@@ -137,7 +137,7 @@ export class FuzzyReader {
       work.check(); return filtered;
     } : undefined;
     const digest = page ? postingCursorDigest(['fuzzy-1', this.manifest.generation, this.manifest.kinds,
-      q.text, q.scope, q.radius, q.transpose, q.caseSensitive, q.lastWordPrefix, activation, page.scopeKey]) : '';
+      options.text.normalize('NFC'), q.scope, q.radius, q.transpose, q.caseSensitive, q.lastWordPrefix, activation, page.scopeKey]) : '';
     let phase = 0, ordinaryCursor: string | undefined, fuzzyAfter: Boundary | undefined;
     if (page?.cursor) {
       const saved = readPostingCursor(page.cursor, page.signingKey, digest, 2); phase = saved[0];
@@ -229,18 +229,19 @@ export class FuzzyReader {
         const available = maxSources - result.sourceCandidates;
         if (available <= 0) throw new FuzzyLimit('sourceCandidates');
         const request = ids.length > available ? ids.slice(0, available) : ids;
-        let rows = await fetchSources(request);
-        if (filterCandidates) rows = await filterCandidates(rows);
+        const rows = await fetchSources(request);
+        const allowed = filterCandidates ? new Set((await filterCandidates(rows)).map(getId)) : undefined;
         for (const row of rows) {
           work.check();
+          let id = allowed ? getId(row) : undefined;
+          if (allowed && !allowed.has(id!)) continue;
           const names = getNames(row);
           const ordinaryRank = ordinaryPossible ? findBestPostingRank(names, {
             phrase: q.text, words: q.words, caseSensitive: q.caseSensitive,
             prefixOnly: ordinaryCharacter.test(q.text), kindRanks: this.kinds,
           }) : Infinity;
-          let id: string | undefined;
           if (ordinaryRank !== Infinity) {
-            id = getId(row);
+            id ??= getId(row);
             coveredAtRank ??= await this.posting.rankCoverage({ text: options.text,
               caseSensitive: options.caseSensitive, signal: options.signal, maxCursorSteps: maxCursors,
               onProgress: (steps) => progress(nominationSteps, steps) });

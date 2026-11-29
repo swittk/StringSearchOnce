@@ -57,20 +57,30 @@ function nextRow(q: PreparedFuzzy, point: string, depth: number, previous: Uint3
 async function distance(q: PreparedFuzzy, text: string, scope: 'whole' | 'prefix' | 'infix',
   work: FuzzyWork): Promise<number> {
   if (++work.calls >= 64 || work.editCells - work.lastYieldCells >= 8192) await work.yield();
-  const target = Array.from(text), length = q.points.length;
-  if (scope === 'whole' && Math.abs(length - target.length) > q.radius) return q.radius + 1;
+  const length = q.points.length;
+  if (scope !== 'whole' && length === 0) return 0;
+  let target: Iterable<string> = text;
+  if (scope === 'whole') {
+    const bounded: string[] = [];
+    for (const point of text) {
+      if (bounded.length === length + q.radius) return q.radius + 1;
+      bounded.push(point);
+    }
+    if (length - bounded.length > q.radius) return q.radius + 1;
+    target = bounded;
+  }
   const query = { ...q, scope };
   let previous: Uint32Array = Uint32Array.from({ length: length + 1 }, (_, i) => i);
   let older: Uint32Array | undefined, buffer: Uint32Array = new Uint32Array(length + 1), priorPoint: string | undefined;
-  let best = length;
-  const end = scope === 'prefix' ? Math.min(target.length, length + q.radius) : target.length;
-  for (let i = 0; i < end; i++) {
-    const result = nextRow(query, target[i]!, i + 1, previous, older, priorPoint, work, buffer);
-    buffer = older ?? new Uint32Array(length + 1); older = previous; previous = result.row; priorPoint = target[i];
+  let best = length, depth = 0;
+  for (const point of target) {
+    const result = nextRow(query, point, ++depth, previous, older, priorPoint, work, buffer);
+    buffer = older ?? new Uint32Array(length + 1); older = previous; previous = result.row; priorPoint = point;
     best = Math.min(best, previous[length]!);
     if (scope === 'whole' && result.minimum > q.radius) return q.radius + 1;
     if (scope !== 'whole' && best === 0) return 0;
     if (work.editCells - work.lastYieldCells >= 8192) await work.yield();
+    if (scope === 'prefix' && depth === length + q.radius) break;
   }
   return Math.min(q.radius + 1, scope === 'whole' ? previous[length]! : best);
 }

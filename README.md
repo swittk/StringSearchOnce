@@ -164,7 +164,9 @@ The fetch callback must enforce the caller's access rules and current source
 filters and return at most one current record per requested ID. Deleted,
 denied, and stale-name candidates are excluded before the
 limit; the reader continues to later candidates when needed. Optional
-`filterCandidates` can perform additional eligibility checks.
+`filterCandidates` can perform additional eligibility checks. Its returned IDs
+select from the originally fetched objects; the filter does not replace the
+source objects used for matching or returned to the caller.
 When a name-prefix expansion exceeds `maxMatchedTerms`, the reader can nominate
 from complete word-prefix groups instead. If one word group exceeds the limit,
 its whole incomplete expansion is discarded; the remaining complete groups
@@ -232,6 +234,19 @@ releases. This format requires rebuilding derived indexes before switching
 readers; it does not read format-0 pages. Keep the publication switch separate
 from page construction, and do not point older readers at the replacement
 manifest. Signed-cursor compatibility is tracked separately.
+
+## Low-level candidate traversal
+
+`PostingReader.termIdBatches` enumerates IDs from exact posting-key groups. Its
+`batchSize` is a positive safe integer; `maxCursorSteps` is a nonnegative safe
+integer, with zero permitting no cursor advancement.
+
+`PostingReader.rankCoverage` creates a stateful, request-local membership
+checker for an ordinary query and numeric tier. Await each probe before starting
+the next. Backward IDs remain supported. Concurrent consumers create independent
+checkers, even when sharing a reader. Discard a checker after any rejection;
+a new request creates a fresh checker. `FuzzyReader` uses one sequential checker
+per search and does not retain it after the request.
 
 ## Tests and benchmark
 
@@ -368,7 +383,8 @@ immutable cache fill can continue for other waiters.
 ### Pagination and generation changes
 
 `searchPage` adds the same `scopeKey`, `signingKey` and optional `cursor`
-shape as ordinary paging. Cursors bind the generation, normalized query, case
+shape as ordinary paging. Both cursor phases bind the literal query text
+normalized to NFC, retaining its case and whitespace, plus the generation, case
 mode, metric, radius, scope, final-word policy, activation and caller scope.
 Pages exhaust ordinary hits before fuzzy-only hits. An exactly full final
 ordinary page performs fuzzy lookahead so a subsequent cursor can reach fuzzy
