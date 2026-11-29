@@ -3,7 +3,7 @@
 The optional feature is proposed in [draft PR #8](https://github.com/swittk/StringSearchOnce/pull/8).
 It is separate from the earlier [candidate comparisons](../advanced/fuzzy/README.md).
 The package version remains 0.1.4; no merge or release is implied by this report.
-The current candidate is `40fca0b536efc3c346a162e766a5528ec9263472`.
+The current candidate is `94b4ae21398725b5c35a23001c42ba68995b7a46`.
 Use the feature branch's README for the public API and exact limits.
 
 ## What was promoted for review
@@ -30,15 +30,18 @@ installs its load state before storage callbacks and lets optional callers
 detach on cancellation while the reader-owned fill continues. Ordinary calls
 do not enable fuzzy candidate traversal.
 
-At checkpoint `40fca0b`, the built ordinary ESM module grows from 96,627 to
-109,174 bytes. This includes optional reader methods, the shared helper repair
+At the timed checkpoint `40fca0b`, the built ordinary ESM module grows from
+96,627 to 109,174 bytes. The final `94b4ae2` module is 109,206 bytes. This includes optional reader methods, the shared helper repair
 and the directory-load lifecycle changes. Cold module-import cost was not
 separately isolated.
 
-The final paired comparison used released baseline
+The last broad paired timing used released baseline
 `28099177afc789b322c203d33673b2668390c31f` and candidate
 `40fca0b536efc3c346a162e766a5528ec9263472`, Node 20.11.1 / ICU 73.2.
-This repeats the ordinary controls after the shared-reader changes. Two
+This repeats the ordinary controls after the directory-load changes and before
+the final post-read abort check and fuzzy source-order repair. The final two
+repairs are covered by correctness/counter regressions below; the timings are
+not relabeled as measurements of `94b4ae2`. Two
 generated 100,000-row profiles used memory and actual file adapters, five
 AB/BA trials, 150 fresh-reader samples and 750 warm samples per side/adapter/profile.
 Sources were resident Maps; fresh reader does not mean physical-cold storage.
@@ -116,8 +119,8 @@ is an application choice, not machinery added to the generic package.
 
 ## Correctness and full review
 
-At the current candidate, all 124 package checks pass locally on Node 20.11.1 and in
-[CI run 46294766370](https://github.com/swittk/StringSearchOnce/actions/runs/46294766370)
+At the current candidate, all 130 package checks pass locally on Node 20.11.1 and in
+[CI run 46298157228](https://github.com/swittk/StringSearchOnce/actions/runs/46298157228)
 on Node 18.18.0, 20.5.0 and 22.
 
 Independent checks cover 190 search-oracle cases, callback/abort ownership,
@@ -127,13 +130,17 @@ retrieval across 100 queries, both case profiles, Unicode expansion keys and
 reordered source callbacks. Twenty paging cases cover alias promotion/new exact
 current names.
 
-Six full CodeRabbit reviews have examined the entire feature PR. The sixth
-pass identified a wide-kind traversal cost and optional callers waiting for
-shared directory initialization after cancellation. These are repaired in
-`40fca0b` and `4e4ed0a`, respectively. CodeRabbit has verified both repairs and
-all 24 inline threads are resolved. A seventh complete review was accepted on
-the current candidate and remains in progress; this checkpoint is not a claim
-of a clean final-head review.
+Seven full CodeRabbit reviews have examined the entire feature PR. The
+[seventh review](https://github.com/swittk/StringSearchOnce/pull/8#pullrequestreview-6104259104)
+covered all 11 files then changed at `40fca0b`. Its two minor findings are repaired
+in `0e7c51d` (post-read abort precedence) and `94b4ae2` (source order).
+CodeRabbit subsequently verified the [source-order repair](https://github.com/swittk/StringSearchOnce/pull/8#discussion_r4732717163)
+and [abort-precedence repair](https://github.com/swittk/StringSearchOnce/pull/8#discussion_r4732716716)
+at `94b4ae2`. All 26 inline threads are resolved. These acknowledgments inspect
+the repairs and regression tests; executed-test evidence comes from the local
+runs and CI. The independent final-source audit is pending.
+This is a record of complete reviews followed by repair verification, not a
+claim that the final commit received a new finding-free full CodeRabbit pass.
 
 The shared-helper differential adds 285 ordinary result/order/budget cases,
 84 grouped-term cases, 36 coverage cases and eight cancellation/shared-read
@@ -162,6 +169,37 @@ The builder now writes little-endian typed-array views directly into the final
 serialized buffer. Before/after manifests and pages matched on empty input,
 Unicode and kind counts across mask boundaries. Structural copy removal is
 not presented as a measured process-peak reduction.
+
+## Final source-order and abort-precedence repairs
+
+A conforming source callback may return each fetched batch in any order.
+Previously, reversed rows could repeatedly reset a forward coverage cursor.
+In the 4,000-word-prefix-hit regression, the reviewed source reaches the default
+1,000,000-step ceiling before verifying a later fuzzy-only candidate. It reports
+incompleteness; this is a performance/budget defect, not a falsely complete
+answer.
+
+The repaired fuzzy stage still passes the original fetched batch to eligibility
+filtering. It maps eligible original values by ID and verifies them in requested
+posting-ID order, preserving final score sorting. Requested, reversed and
+interleaved batches now complete with identical results and every exposed
+counter, and reach the later candidate. Two additional regressions preserve
+original callback-array identity, authoritative fetched objects, omitted rows,
+stale/current names, alias promotion and valid falsy generic values. No latency
+improvement is inferred from these correctness/counter checks.
+
+The prefix repair adds one signal check immediately after a lexicon-page read,
+before key expansion can raise a matched-term ceiling. Three regressions retain
+the exact abort reason, the active caller's term-limit error, a successful
+selective survivor and reuse of one completed immutable page read. The old
+source fails both cancellation cases. The new cases also pass on Node 18.18.0
+and 20.5.0.
+
+These six regressions bring the integrated package total to 130. Neither repair
+changes native index building or ordinary result ranking. The source-order
+change is confined to fuzzy verification; the shared prefix helper's additional
+post-read signal check remains visible in the measured-checkpoint distinction
+above.
 
 ## Shared directory wait repair
 
