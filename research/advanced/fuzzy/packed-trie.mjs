@@ -62,50 +62,43 @@ export function buildPackedTrie(dictionary, kinds) {
 
 export function packedTrieLookup(index, query, stats, limits) {
   const found = [], path = [], length = query.points.length;
-  const enter = () => {
-    if (stats.trieStates >= (limits.trieStates ?? Infinity)) { stats.caps.add('trieStates'); return false; }
-    stats.trieStates++; return true;
-  };
+  const prefix = query.scope === 'prefix', infix = query.scope === 'infix';
   const terminal = at => {
     for (let word = 0; word < index.maskWords; word++) if (index.masks[at * index.maskWords + word]) return true;
     return false;
   };
-  const collect = at => {
-    if (!enter()) return;
-    if (terminal(at)) found.push({ text: path.join(''), node: at });
-    for (let edge = index.offsets[at]; edge < index.offsets[at + 1]; edge++) {
-      if (stats.caps.has('trieStates')) break;
-      path.push(String.fromCodePoint(index.points[edge]));
-      collect(index.targets[edge]); path.pop();
-    }
-  };
-  const visit = (at, previous, older, previousPoint, best) => {
-    if (!enter()) return;
-    if (query.scope === 'prefix' && previous[length] <= query.radius) {
-      if (terminal(at)) found.push({ text: path.join(''), node: at });
-      for (let edge = index.offsets[at]; edge < index.offsets[at + 1]; edge++) {
-        if (stats.caps.has('trieStates')) break;
-        path.push(String.fromCodePoint(index.points[edge]));
-        collect(index.targets[edge]); path.pop();
-      }
-      return;
-    }
-    if (terminal(at) && (query.scope === 'infix' ? best : previous[length]) <= query.radius)
-      found.push({ text: path.join(''), node: at });
-    for (let edge = index.offsets[at]; edge < index.offsets[at + 1]; edge++) {
-      if (stats.caps.has('trieStates')) break;
-      const point = String.fromCodePoint(index.points[edge]);
-      const { row, minimum } = nextRow(query.points, point, path.length + 1, previous, older, previousPoint,
-        query.transpose, query.scope === 'infix');
-      if (query.scope === 'infix' || minimum <= query.radius) {
-        path.push(point);
-        visit(index.targets[edge], row, previous, point, Math.min(best, row[length]));
-        path.pop();
-      }
-    }
-  };
   const initial = Uint16Array.from({ length: length + 1 }, (_, i) => i);
-  visit(0, initial, undefined, undefined, initial[length]);
+  const stack = [{ at: 0, previous: initial, older: undefined, previousPoint: undefined,
+    best: initial[length], all: false, edge: undefined }];
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    if (frame.edge === undefined) {
+      if (stats.trieStates >= (limits.trieStates ?? Infinity)) { stats.caps.add('trieStates'); break; }
+      stats.trieStates++;
+      if (!frame.all && prefix && frame.previous[length] <= query.radius) frame.all = true;
+      if (terminal(frame.at) && (frame.all || (infix ? frame.best : frame.previous[length]) <= query.radius))
+        found.push({ text: path.join(''), node: frame.at });
+      frame.edge = index.offsets[frame.at];
+    }
+    if (frame.edge >= index.offsets[frame.at + 1]) {
+      stack.pop();
+      if (stack.length) path.pop();
+      continue;
+    }
+    const edge = frame.edge++, point = String.fromCodePoint(index.points[edge]);
+    if (frame.all) {
+      path.push(point);
+      stack.push({ at: index.targets[edge], all: true, edge: undefined });
+      continue;
+    }
+    const { row, minimum } = nextRow(query.points, point, path.length + 1, frame.previous, frame.older,
+      frame.previousPoint, query.transpose, infix);
+    if (infix || minimum <= query.radius) {
+      path.push(point);
+      stack.push({ at: index.targets[edge], previous: row, older: frame.previous, previousPoint: point,
+        best: Math.min(frame.best, row[length]), all: false, edge: undefined });
+    }
+  }
   return found;
 }
 
