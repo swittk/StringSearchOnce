@@ -3,7 +3,7 @@
 The optional feature is proposed in [draft PR #8](https://github.com/swittk/StringSearchOnce/pull/8).
 It is separate from the earlier [candidate comparisons](../advanced/fuzzy/README.md).
 The package version remains 0.1.4; no merge or release is implied by this report.
-The current candidate is `c079523e602eb50dd8c565bc0c373a776cfb8520`.
+The current candidate is `c19ff73b9ff8d0ebda6b3078144ca670d586d595`.
 Use the feature branch's README for the public API and exact limits.
 
 ## What was promoted for review
@@ -27,13 +27,13 @@ shared exact-key helper now resolves terms from each decoded batch without
 requiring cache retention; optional coverage readers also check cancellation
 before each new lexicon or ID-page read. Ordinary calls do not enable fuzzy candidate traversal.
 
-At checkpoint `c079523`, the built ordinary ESM module grows from 96,627 to
-107,461 bytes. This includes optional reader methods and the shared helper
+At checkpoint `c19ff73`, the built ordinary ESM module grows from 96,627 to
+107,812 bytes. This includes optional reader methods and the shared helper
 repair. Cold module-import cost was not separately isolated.
 
 The final paired comparison used released baseline
 `28099177afc789b322c203d33673b2668390c31f` and candidate
-`c079523e602eb50dd8c565bc0c373a776cfb8520`, Node 20.11.1 / ICU 73.2.
+`c19ff73b9ff8d0ebda6b3078144ca670d586d595`, Node 20.11.1 / ICU 73.2.
 This repeats the ordinary controls after the shared-helper changes. Two
 generated 100,000-row profiles used memory and actual file adapters, five
 AB/BA trials, 150 fresh-reader samples and 750 warm samples per side/adapter/profile.
@@ -48,19 +48,19 @@ Warm readers:
 
 | Profile and adapter | Baseline p50 / p95 ms | Candidate p50 / p95 ms |
 | --- | ---: | ---: |
-| Repeated catalog, file | 0.1062 / 0.6611 | 0.1064 / 0.6456 |
-| Repeated catalog, memory | 0.1161 / 0.6477 | 0.1151 / 0.6460 |
-| Diverse names, file | 0.1500 / 38.5140 | 0.1404 / 38.4451 |
-| Diverse names, memory | 0.1737 / 38.5372 | 0.1619 / 38.1796 |
+| Repeated catalog, file | 0.0934 / 0.6000 | 0.0951 / 0.6112 |
+| Repeated catalog, memory | 0.1293 / 0.6789 | 0.1310 / 0.6941 |
+| Diverse names, file | 0.1561 / 38.1094 | 0.1471 / 39.6412 |
+| Diverse names, memory | 0.1651 / 37.2742 | 0.1554 / 37.9396 |
 
 Fresh readers, with OS caches retained:
 
 | Profile and adapter | Baseline p50 / p95 ms | Candidate p50 / p95 ms |
 | --- | ---: | ---: |
-| Repeated catalog, file | 4.1850 / 9.1726 | 4.5172 / 9.5324 |
-| Repeated catalog, memory | 2.6515 / 6.0903 | 2.7105 / 6.3830 |
-| Diverse names, file | 15.5747 / 66.5839 | 15.5260 / 67.9429 |
-| Diverse names, memory | 10.3286 / 56.4294 | 11.1985 / 57.3527 |
+| Repeated catalog, file | 3.7618 / 8.5663 | 3.7904 / 8.1308 |
+| Repeated catalog, memory | 2.6208 / 5.4634 | 2.7842 / 5.5358 |
+| Diverse names, file | 16.5922 / 69.0361 | 16.5409 / 66.5816 |
+| Diverse names, memory | 11.2049 / 57.2728 | 10.4526 / 58.4456 |
 
 Ordinary pages occupied 1,418,834 bytes for the catalog and 10,240,549 for diverse
 names. Timing differences are mixed across profiles and adapters; this run does
@@ -98,8 +98,8 @@ is an application choice, not machinery added to the generic package.
 
 ## Correctness and full review
 
-At the current candidate, all 115 package checks pass locally on Node 20.11.1 and in
-[CI run 46282709647](https://github.com/swittk/StringSearchOnce/actions/runs/46282709647)
+At the current candidate, all 119 package checks pass locally on Node 20.11.1 and in
+[CI run 46287045298](https://github.com/swittk/StringSearchOnce/actions/runs/46287045298)
 on Node 18.18.0, 20.5.0 and 22.
 
 Independent checks cover 190 search-oracle cases, callback/abort ownership,
@@ -109,14 +109,13 @@ retrieval across 100 queries, both case profiles, Unicode expansion keys and
 reordered source callbacks. Twenty paging cases cover alias promotion/new exact
 current names.
 
-Four full CodeRabbit reviews have examined the entire feature PR. The fourth
-pass identified remaining coverage-cancellation paths and an abort listener that
-could be suppressed by another listener. These are repaired in `8747988` and
-`a065d1d`. Its infix traversal suggestion is implemented in `c079523`: accepted
-windows skip later suffix edit rows while candidate, source-scoring and work-limit
-contracts remain intact. CodeRabbit has verified these changes and all 20
-inline threads are resolved. The next complete final-head review remains pending;
-this checkpoint is not a claim of a clean final-head review.
+Five full CodeRabbit reviews have examined the entire feature PR. The latest
+pass identified cancellation between chained descriptor/posting reads and a
+pre-aborted empty-key return. These are repaired in `c19ff73`; `bdef945` also
+reuses each accepted terminal's normalized spelling across roots. CodeRabbit
+has verified the repairs and all 22 inline threads are resolved. The next
+complete final-head review remains pending; this checkpoint is not a claim of
+a clean final-head review.
 
 The shared-helper differential adds 285 ordinary result/order/budget cases,
 84 grouped-term cases, 36 coverage cases and eight cancellation/shared-read
@@ -130,6 +129,15 @@ prefix, word-prefix, case-sensitive exact-key and binary ID lookup cancellation.
 An earlier listener calling `stopImmediatePropagation()` cannot suppress a
 fuzzy waiter's cancellation. Accepted-infix tests cover both distance metrics,
 both case profiles, changed current-source scores and each traversal ceiling.
+
+The final optional-cursor audit traces exact/prefix lookup, ID positioning and
+materialization, cursor composition, descriptor/chunk continuations, progress
+callbacks and generator completion. Eight old/new continuation pairs cover both
+optional consumers alone and sharing active reads. Cancelled requests stop
+before later descriptor or posting accesses; surviving consumers retain their
+results and completed shared pages remain reusable. Active empty-key requests
+still complete without opening the reader, with zero cursor steps. Ordinary
+cursor construction and shared cache implementations remain unchanged.
 
 The builder now writes little-endian typed-array views directly into the final
 serialized buffer. Before/after manifests and pages matched on empty input,
