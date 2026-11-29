@@ -128,8 +128,32 @@ try {
   const changedSourceRegression = { snapshotTotalControlCandidates: nominated.length,
     conservativeModes: changedResults, aggregateGroups: aggressive.groups.length,
     aggregateMinimum: aggressive.minimum };
+  // A superset may discover an edited source which the old trie never nominates.
+  const expandedOld = [{ id: 'expanded', names: [{ kind: 'title', text: 'abcxxxfgh' }] }];
+  const expandedCurrent = [{ ...expandedOld[0], names: [...expandedOld[0].names,
+    { kind: 'alias', text: 'abcdefgh' }] }];
+  const expandedNative = core.buildPostingGeneration(expandedOld, { generation: 'routing-expanded-edit', kinds });
+  const expandedFuzzy = apis.baseline.buildFuzzyIndex(expandedOld, expandedNative.manifest);
+  const expandedOptions = { text: 'abcdefgh', scope: 'whole', radius: 1, activation: 'always' };
+  const expandedSourceRegression = {};
+  for (const mode of modes) {
+    const state = readerState(apis[mode], expandedNative, expandedFuzzy, expandedCurrent);
+    const observed = {};
+    for (const temperature of ['fresh', 'warm', 'opened']) {
+      if (temperature === 'opened') await state.reader.open();
+      const result = await state.reader.search({ ...state.access, ...expandedOptions });
+      assert(result.complete);
+      observed[temperature] = result.results.map(hit => hit.object.id);
+    }
+    expandedSourceRegression[mode] = observed;
+  }
+  assert.deepEqual(expandedSourceRegression.baseline, { fresh: [], warm: [], opened: [] });
+  assert.deepEqual(expandedSourceRegression['always-gram-first'],
+    { fresh: ['expanded'], warm: ['expanded'], opened: ['expanded'] });
+  assert.deepEqual(expandedSourceRegression['cold-gram-first'],
+    { fresh: ['expanded'], warm: ['expanded'], opened: [] });
   console.log(JSON.stringify({ passed: true, source: bundle.provenance,
     runtime: { node: process.version, unicode: process.versions.unicode },
-    oracleSelfCheck, changedSourceRegression, rows: rows.length, queries: queries.length, searches,
+    oracleSelfCheck, changedSourceRegression, expandedSourceRegression, rows: rows.length, queries: queries.length, searches,
     gramPlans, necessaryChecks, freshSidecarAvoided: avoided, freshSidecarLoaded: loaded }, null, 2));
 } finally { await bundle.dispose(); }

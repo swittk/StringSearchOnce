@@ -42,6 +42,20 @@ The aggressive aggregate control nominates no row. The baseline and both
 conservative candidates return the row. The rejected control remains
 available as `snapshotAggregatePlan` for that explicit experiment only.
 
+Even the conservative plan is a nomination superset, not identical admission for
+all edited sources. Another executable control starts with `abcxxxfgh`, adds
+the current alias `abcdefgh`, and searches `abcdefgh` at radius one. The old
+snapshot's `abc` and `fgh` trigrams satisfy the necessary bound, but no old
+whole term is within one edit. Always-gram-first finds the current exact alias;
+the baseline trie does not. Both outcomes still verify the current source.
+
+This also limits the cold policy: it finds that additional row while unloaded
+and loses it after an explicit `open()`, despite an unchanged current-source
+view. Its cache-dependent routing is therefore only transparent for
+snapshot-stable names. It is not ready to replace production routing for the
+existing current-source/pagination contract. Always-gram-first keeps a stable
+nomination plan, with potentially greater source work and expanded admission.
+
 ## Reproduce
 
 Use the repository's development dependencies:
