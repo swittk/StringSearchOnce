@@ -3,7 +3,7 @@
 The optional feature is proposed in [draft PR #8](https://github.com/swittk/StringSearchOnce/pull/8).
 It is separate from the earlier [candidate comparisons](../advanced/fuzzy/README.md).
 The package version remains 0.1.4; no merge or release is implied by this report.
-The current candidate is `cf4d29227cae3d0880f9eb71086f40b6516cfa63`.
+The current candidate is `c079523e602eb50dd8c565bc0c373a776cfb8520`.
 Use the feature branch's README for the public API and exact limits.
 
 ## What was promoted for review
@@ -24,16 +24,16 @@ a positional phrase query.
 Native ordinary building, ranking and result order remain in place. Ordinary
 imports do not import fuzzy, and fuzzy has independent posting caches. The
 shared exact-key helper now resolves terms from each decoded batch without
-requiring cache retention; optional readers also check cancellation before new
-I/O batches. Ordinary calls do not enable fuzzy candidate traversal.
+requiring cache retention; optional coverage readers also check cancellation
+before each new lexicon or ID-page read. Ordinary calls do not enable fuzzy candidate traversal.
 
-At checkpoint `cf4d292`, the built ordinary ESM module grows from 96,627 to
-107,265 bytes. This includes optional reader methods and the shared helper
+At checkpoint `c079523`, the built ordinary ESM module grows from 96,627 to
+107,461 bytes. This includes optional reader methods and the shared helper
 repair. Cold module-import cost was not separately isolated.
 
 The final paired comparison used released baseline
 `28099177afc789b322c203d33673b2668390c31f` and candidate
-`cf4d29227cae3d0880f9eb71086f40b6516cfa63`, Node 20.11.1 / ICU 73.2.
+`c079523e602eb50dd8c565bc0c373a776cfb8520`, Node 20.11.1 / ICU 73.2.
 This repeats the ordinary controls after the shared-helper changes. Two
 generated 100,000-row profiles used memory and actual file adapters, five
 AB/BA trials, 150 fresh-reader samples and 750 warm samples per side/adapter/profile.
@@ -41,24 +41,26 @@ Sources were resident Maps; fresh reader does not mean physical-cold storage.
 
 Ordinary pages were byte-identical. Every paired query preserved result order,
 page/source I/O and cursor counts, including matching work-limit failures.
+The four profile/adapter combinations cover 3,600 paired queries and 7,200
+individual timings.
 
 Warm readers:
 
 | Profile and adapter | Baseline p50 / p95 ms | Candidate p50 / p95 ms |
 | --- | ---: | ---: |
-| Repeated catalog, file | 0.1071 / 0.6135 | 0.1110 / 0.6719 |
-| Repeated catalog, memory | 0.1282 / 0.6856 | 0.1254 / 0.6829 |
-| Diverse names, file | 0.1597 / 39.1062 | 0.1490 / 38.7270 |
-| Diverse names, memory | 0.2114 / 39.3656 | 0.1931 / 40.1048 |
+| Repeated catalog, file | 0.1062 / 0.6611 | 0.1064 / 0.6456 |
+| Repeated catalog, memory | 0.1161 / 0.6477 | 0.1151 / 0.6460 |
+| Diverse names, file | 0.1500 / 38.5140 | 0.1404 / 38.4451 |
+| Diverse names, memory | 0.1737 / 38.5372 | 0.1619 / 38.1796 |
 
 Fresh readers, with OS caches retained:
 
 | Profile and adapter | Baseline p50 / p95 ms | Candidate p50 / p95 ms |
 | --- | ---: | ---: |
-| Repeated catalog, file | 4.8350 / 10.0414 | 4.9101 / 10.8959 |
-| Repeated catalog, memory | 2.8635 / 5.8776 | 2.9180 / 5.3532 |
-| Diverse names, file | 17.9356 / 68.0252 | 18.0271 / 69.1762 |
-| Diverse names, memory | 13.1515 / 61.2698 | 12.4511 / 62.4598 |
+| Repeated catalog, file | 4.1850 / 9.1726 | 4.5172 / 9.5324 |
+| Repeated catalog, memory | 2.6515 / 6.0903 | 2.7105 / 6.3830 |
+| Diverse names, file | 15.5747 / 66.5839 | 15.5260 / 67.9429 |
+| Diverse names, memory | 10.3286 / 56.4294 | 11.1985 / 57.3527 |
 
 Ordinary pages occupied 1,418,834 bytes for the catalog and 10,240,549 for diverse
 names. Timing differences are mixed across profiles and adapters; this run does
@@ -96,8 +98,8 @@ is an application choice, not machinery added to the generic package.
 
 ## Correctness and full review
 
-At the current candidate, all 110 package checks pass locally on Node 20.11.1 and in
-[CI run 46276812232](https://github.com/swittk/StringSearchOnce/actions/runs/46276812232)
+At the current candidate, all 115 package checks pass locally on Node 20.11.1 and in
+[CI run 46282709647](https://github.com/swittk/StringSearchOnce/actions/runs/46282709647)
 on Node 18.18.0, 20.5.0 and 22.
 
 Independent checks cover 190 search-oracle cases, callback/abort ownership,
@@ -107,11 +109,14 @@ retrieval across 100 queries, both case profiles, Unicode expansion keys and
 reordered source callbacks. Twenty paging cases cover alias promotion/new exact
 current names.
 
-Three full CodeRabbit reviews have examined the entire feature PR. The latest
-findings have been fixed in `3eb3736` and `cf4d292`, and targeted reviewer
-verification is complete: all 17 inline threads are resolved and the outside-diff
-exact-key finding is accepted as addressed. The next complete final-head review
-remains pending; this checkpoint is not a claim of a clean final-head review.
+Four full CodeRabbit reviews have examined the entire feature PR. The fourth
+pass identified remaining coverage-cancellation paths and an abort listener that
+could be suppressed by another listener. These are repaired in `8747988` and
+`a065d1d`. Its infix traversal suggestion is implemented in `c079523`: accepted
+windows skip later suffix edit rows while candidate, source-scoring and work-limit
+contracts remain intact. CodeRabbit has verified these changes and all 20
+inline threads are resolved. The next complete final-head review remains pending;
+this checkpoint is not a claim of a clean final-head review.
 
 The shared-helper differential adds 285 ordinary result/order/budget cases,
 84 grouped-term cases, 36 coverage cases and eight cancellation/shared-read
@@ -120,7 +125,11 @@ of 52, with at most four pages per storage call. Cancelling during the first
 batch stops later exclusive lexicon/ID reads; active requests sharing those
 reads and subsequent retries remain usable. Shared-load regressions cover
 surviving waiters, failure after all waiters cancel, and synchronous abort-listener
-reentry without a duplicate fill.
+reentry without a duplicate fill. The final coverage controls include direct
+prefix, word-prefix, case-sensitive exact-key and binary ID lookup cancellation.
+An earlier listener calling `stopImmediatePropagation()` cannot suppress a
+fuzzy waiter's cancellation. Accepted-infix tests cover both distance metrics,
+both case profiles, changed current-source scores and each traversal ceiling.
 
 The builder now writes little-endian typed-array views directly into the final
 serialized buffer. Before/after manifests and pages matched on empty input,
