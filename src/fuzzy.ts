@@ -263,17 +263,23 @@ export class FuzzyReader {
         const request = ids.length > available ? ids.slice(0, available) : ids;
         const rows = await fetchSources(request);
         const allowed = filterCandidates ? new Set((await filterCandidates(rows)).map(getId)) : undefined;
+        const sources = new Map<string, T>();
         for (const row of rows) {
           work.check();
-          let id = allowed ? getId(row) : undefined;
-          if (allowed && !allowed.has(id!)) continue;
+          const id = getId(row);
+          if (!allowed || allowed.has(id)) sources.set(id, row);
+        }
+        // Keep coverage cursors advancing in posting order regardless of source order.
+        for (const id of request) {
+          work.check();
+          if (!sources.has(id)) continue;
+          const row = sources.get(id)!;
           const names = getNames(row);
           const ordinaryRank = ordinaryPossible ? findBestPostingRank(names, {
             phrase: q.text, words: q.words, caseSensitive: q.caseSensitive,
             prefixOnly: ordinaryCharacter.test(q.text), kindRanks: this.kinds,
           }) : Infinity;
           if (ordinaryRank !== Infinity) {
-            id ??= getId(row);
             coveredAtRank ??= await this.posting.rankCoverage({ text: options.text,
               caseSensitive: options.caseSensitive, signal: options.signal, maxCursorSteps: maxCursors,
               onProgress: (steps) => progress(nominationSteps, steps) });
@@ -281,7 +287,6 @@ export class FuzzyReader {
           }
           const score = await scoreFuzzy(names, q, this.kinds, work);
           if (!score) continue;
-          id ??= getId(row);
           if (fuzzyAfter && compareScore(score, id, fuzzyAfter, fuzzyAfter[3]) <= 0) continue;
           ranked.push({ id, score, hit: { object: row, stage: 'fuzzy', kind: this.manifest.kinds[score[2]]!,
             distance: score[0], scope: q.scope } });

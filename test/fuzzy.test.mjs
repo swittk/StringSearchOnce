@@ -774,3 +774,72 @@ test('terminal mask words preserve profile boundaries, sparse kinds and ranked o
     }
   }
 });
+
+
+test('source batch order preserves broad ordinary coverage and the default cursor budget', async () => {
+  const rows = Array.from({ length: 4000 }, (_, i) => {
+    const suffix = String(i).padStart(4, '0');
+    return { id: 'prefix-' + suffix, names: [
+      { kind: 'title', text: 'item cat' + suffix }, { kind: 'alias', text: 'cot' },
+    ] };
+  });
+  rows.push(row('zz-fuzzy', 'cut'));
+  const f = fixture(rows);
+  let expected;
+  for (const order of ['requested', 'reversed', 'interleaved']) {
+    const reader = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, f.sidecar);
+    let reachedFuzzyOnly = false;
+    const result = await reader.search({ ...f.request, text: 'cat', radius: 1, activation: 'always', limit: 1,
+      fetchSources: async requested => {
+        const values = await f.request.fetchSources(requested);
+        if (order === 'reversed') return values.reverse();
+        if (order === 'interleaved') return values.filter((_, i) => i % 2).concat(values.filter((_, i) => !(i % 2)));
+        return values;
+      },
+      getNames: value => {
+        if (value.id === 'zz-fuzzy') reachedFuzzyOnly = true;
+        return value.names;
+      },
+    });
+    assert(result.complete, JSON.stringify({ order, reasons: result.reasons, cursorSteps: result.cursorSteps }));
+    assert(reachedFuzzyOnly, 'coverage work must reach the later fuzzy-only candidate');
+    assert.deepEqual(ids(result), ['prefix-0000']);
+    assert.deepEqual(result.reasons, []);
+    if (expected) assert.deepEqual(result, expected, order);
+    else expected = result;
+  }
+});
+
+test('requested source order preserves original batches, eligibility, omissions and current names', async () => {
+  const f = fixture([row('ordinary', 'cat'), row('missing', 'cot'), row('denied', 'cot'),
+    row('stale', 'cot'), row('valid', 'cut'),
+    { id: 'promoted', names: [{ kind: 'title', text: 'cot' }, { kind: 'alias', text: 'dog' }] }]);
+  f.current.delete('missing');
+  f.current.set('stale', row('stale', 'dog'));
+  f.current.set('promoted', { id: 'promoted', names: [{ kind: 'title', text: 'cot' }, { kind: 'alias', text: 'cat' }] });
+  let fetched;
+  const result = await f.reader.search({ ...f.request, text: 'cat', radius: 1, activation: 'always', batchSize: 2,
+    fetchSources: async requested => {
+      fetched = [...await f.request.fetchSources(requested)].reverse();
+      return fetched;
+    },
+    filterCandidates: async values => {
+      assert.equal(values, fetched, 'eligibility receives the original fetched batch');
+      return values.filter(value => value.id !== 'denied').map(value => row(value.id, 'unrelated')).reverse();
+    },
+  });
+  assert(result.complete); assert.deepEqual(ids(result), ['ordinary', 'promoted', 'valid']);
+  assert.equal(result.results[1].stage, 'fuzzy'); assert.equal(result.results[1].distance, 0);
+  assert.equal(result.results[2].distance, 1);
+  for (const hit of result.results) assert.equal(hit.object, f.current.get(hit.object.id));
+});
+
+test('requested source ordering retains a falsy source value', async () => {
+  const f = fixture([row('0', 'cot'), row('1', 'cot'), row('2', 'cot')]);
+  const result = await f.reader.search({ text: 'cat', radius: 1, activation: 'always',
+    getId: value => String(value), getNames: () => [{ kind: 'title', text: 'cot' }],
+    fetchSources: async requested => requested.map(Number).reverse(),
+    filterCandidates: async values => values.filter(value => value !== 1),
+  });
+  assert(result.complete); assert.deepEqual(result.results.map(hit => hit.object), [0, 2]);
+});
