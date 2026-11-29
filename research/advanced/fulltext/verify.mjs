@@ -4,14 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildIndex, TextReader, fileStore, tokenize, orderedWithin, restoreIndex, openPageFile } from './index.mjs';
 import { PackedTextReader } from './packed.mjs';
+import { buildChunkedIndex } from './chunked.mjs';
 import { prepareOracle, oracle } from './oracle.mjs';
 import { makeCorpus, queries } from './fixture.mjs';
 
 let compared = 0;
 async function compare(rows, requests, analyzer = 'segment') {
   const byId = new Map(rows.map(row => [row.id, row])), scan = prepareOracle(rows, analyzer);
-  for (const [positions, earlyPositions, Reader, rankHeap = false] of [[false, false, TextReader], [true, false, TextReader], [true, true, TextReader], [false, false, PackedTextReader], [true, false, PackedTextReader], [false, false, PackedTextReader, true], [true, false, PackedTextReader, true]]) {
-    const index = buildIndex(rows, { positions, analyzer, chunkRows: 7 }), reader = new Reader(index, undefined, { cacheBytes: 2048 });
+  for (const [positions, earlyPositions, Reader, rankHeap = false, builder = buildIndex] of [[false, false, TextReader], [true, false, TextReader], [true, true, TextReader], [false, false, PackedTextReader], [true, false, PackedTextReader], [false, false, PackedTextReader, true], [true, false, PackedTextReader, true], [false, false, PackedTextReader, true, buildChunkedIndex], [true, false, PackedTextReader, true, buildChunkedIndex]]) {
+    const index = builder(rows, { positions, analyzer, chunkRows: 7 }), reader = new Reader(index, undefined, { cacheBytes: 2048 });
     for (const request of requests) {
       const actual = await reader.search({ ...request, earlyPositions, rankHeap, limit: rows.length + 1, fetchSources: async ids => ids.map(id => byId.get(id)), sourceBatch: 3 });
       const expected = oracle(scan, request);
@@ -70,7 +71,9 @@ await compare(makeCorpus(30, { sections: 10 }), queries);
 const current = new Map(rows.map(row => [row.id, row]));
 current.delete('a'); // Deleted or access-denied records never reach final results.
 current.set('c', { id: 'c', title: 'renamed', body: 'nothing relevant' });
-const eligibleIndex = buildIndex(rows, { positions: true, chunkRows: 1 });
+const eligibleIndex = buildChunkedIndex((function* () { yield* rows; })(), { positions: true, chunkRows: 1 });
+assert.equal(eligibleIndex.stats.maxPendingRows, 1);
+assert.deepEqual(eligibleIndex.lengths, buildIndex(rows).lengths);
 const eligibleReader = new TextReader(eligibleIndex);
 const eligible = await eligibleReader.search({ text: 'red', limit: 2, sourceBatch: 1,
   fetchSources: async ids => ids.flatMap(id => current.has(id) ? [current.get(id)] : []) });

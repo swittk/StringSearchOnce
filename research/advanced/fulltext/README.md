@@ -2,6 +2,8 @@
 
 These executable research candidates sit outside the package entry point and leave the released string-search engine unchanged. They compare full-text structures; they are not a proposed production API.
 
+Measured decisions and limitations are recorded in [FINDINGS.md](FINDINGS.md).
+
 ## Candidates and semantics
 
 - **frequency** stores delta-coded document ordinals and per-field term frequencies in independently compressed pages. Phrase and ordered-proximity queries nominate documents by words and verify the current source text.
@@ -9,7 +11,9 @@ These executable research candidates sit outside the package entry point and lea
 - **positions-first** checks token positions before scoring. This saves score accumulation for selective phrases, but adds work when almost every candidate satisfies the proximity condition.
 - **positions-packed** retains typed document/count/offset/position arrays and uses dense score arrays instead of per-posting objects and maps. It uses the same index bytes and source policy.
 - **positions-packed-heap** heapifies matching candidates and pops only the required eligible prefix. It avoids sorting every match while preserving rank and source filtering.
+- **positions-packed-heap-chunked** flushes each term at a bounded number of posting rows and retains compact copies of compressed pages. It accepts an iterable, while dictionary, metadata and compressed output remain resident.
 - **positions-whitespace** substitutes whitespace tokenization as a deliberately limited multilingual control.
+- **Lucene** compares a pinned positional index with field-local BM25, phrase queries, ordered proximity and capped typo expansion. It is a development comparator, not a runtime dependency.
 - **SQLite FTS5** compares contentless positional indexing of original and already segmented text. The Python standard library supplies SQLite; it is not a runtime dependency of these candidates.
 
 All candidates index a title and body. The generic experiment uses positive BM25 IDF, k1=1.2 and b=0.75, weighted term frequency (title 3, body 1), and unweighted total document length. This is weighted-TF BM25, not full BM25F with independent field-length normalization. Repeated query terms contribute once to relevance scoring; repeated terms in a phrase require distinct successive token positions. Phrases cannot cross fields. Ordered proximity allows a total number of intervening tokens, not a per-pair allowance.
@@ -30,6 +34,7 @@ node research/advanced/fulltext/verify.mjs
 node --expose-gc research/advanced/fulltext/bench.mjs bench 10000 frequency "$OUT" file
 node --expose-gc research/advanced/fulltext/bench.mjs bench 10000 positions "$OUT" file
 node --expose-gc research/advanced/fulltext/bench.mjs bench 10000 positions-packed-heap "$OUT" file
+node --expose-gc research/advanced/fulltext/bench.mjs bench 10000 positions-packed-heap-chunked "$OUT" file
 node --expose-gc research/advanced/fulltext/bench.mjs bench 10000 positions-first "$OUT" file
 node --expose-gc research/advanced/fulltext/bench.mjs bench 10000 positions-whitespace "$OUT" file
 node research/advanced/fulltext/bench.mjs export 10000 positions "$OUT"
@@ -53,7 +58,7 @@ Lucene receives the same already segmented text through WhitespaceAnalyzer, with
 
 ## Practical limits
 
-The initial builder retains source rows and an unbounded posting map. It is not a streaming builder. The whole term dictionary and ID/length metadata remain resident. Every query loads complete postings for its terms; these candidates do not implement WAND or block-max score skipping. The packed reader allocates 21 bytes per document in fresh dense score/membership arrays before candidate objects and active postings. Its cache budget accounts for retained typed arrays, not total process memory or active query work. Concurrent source eligibility is rechecked independently.
+The initial builder retains an unbounded posting map. The chunked alternative caps pending rows per term, not total memory: vocabulary size, term-position frequency, document metadata and compressed output still grow. Source rows remain resident in the benchmark harness. The whole term dictionary and ID/length metadata remain resident. Every query loads complete postings for its terms; these candidates do not implement WAND or block-max score skipping. The packed reader allocates 21 bytes per document in fresh dense score/membership arrays before candidate objects and active postings. Its cache budget accounts for retained typed arrays, not total process memory or active query work. Concurrent source eligibility is rechecked independently.
 
 Benchmark reports include compressed postings plus compressed metadata (IDs, lengths, dictionary, page sizes), actual file page and source reads, CPU, build memory and retained memory. Source documents are reported separately. Fresh-reader samples clear decoded pages, but do not flush the operating-system file cache. SQLite preprocessing and Lucene preprocessing exclude the shared segmentation pass. SQLite and JavaScript builds omit fsync; Lucene uses its normal commit.
 

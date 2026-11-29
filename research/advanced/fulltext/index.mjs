@@ -21,6 +21,21 @@ function get(bytes, state) {
   do { next = bytes[state.at++]; value += (next & 127) * factor; factor *= 128; } while (next & 128);
   return value;
 }
+export function encodePostingEntries(entries, start, end, positions) {
+  const out = []; put(out, end - start); let previousDoc = 0;
+  for (let i = start; i < end; i++) {
+    const entry = entries[i]; put(out, entry.doc - previousDoc); previousDoc = entry.doc;
+    for (const list of entry.fields) {
+      put(out, positions ? list.length : list);
+      if (positions) {
+        let previousPosition = 0;
+        for (const position of list) { put(out, position - previousPosition); previousPosition = position; }
+      }
+    }
+  }
+  const raw = Buffer.from(out);
+  return { page: deflateRawSync(raw), rawBytes: raw.length };
+}
 export function buildIndex(rows, { positions = true, analyzer = 'segment', chunkRows = 256 } = {}) {
   const terms = new Map(), lengths = new Uint32Array(rows.length), ids = [], pages = [], lexicon = new Map();
   let totalTokens = 0, occurrences = 0, rawPostingBytes = 0;
@@ -45,31 +60,24 @@ export function buildIndex(rows, { positions = true, analyzer = 'segment', chunk
   for (const term of [...terms.keys()].sort()) {
     const entries = terms.get(term), chunks = [];
     for (let start = 0; start < entries.length; start += chunkRows) {
-      const end = Math.min(entries.length, start + chunkRows), out = [];
-      put(out, end - start); let previousDoc = 0;
-      for (let i = start; i < end; i++) {
-        const entry = entries[i]; put(out, entry.doc - previousDoc); previousDoc = entry.doc;
-        for (const list of entry.fields) {
-          put(out, positions ? list.length : list);
-          if (positions) {
-            let previousPosition = 0;
-            for (const position of list) { put(out, position - previousPosition); previousPosition = position; }
-          }
-        }
-      }
-      const raw = Buffer.from(out); rawPostingBytes += raw.length;
-      chunks.push(pages.length); pages.push(deflateRawSync(raw));
+      const encoded = encodePostingEntries(entries, start, Math.min(entries.length, start + chunkRows), positions);
+      rawPostingBytes += encoded.rawBytes;
+      chunks.push(pages.length); pages.push(encoded.page);
     }
     lexicon.set(term, { df: entries.length, chunks });
   }
+  return finishIndex({ positions, analyzer, chunkRows, ids, lengths, totalTokens, lexicon, pages, occurrences, rawPostingBytes });
+}
+export function finishIndex({ positions, analyzer, chunkRows, ids, lengths, totalTokens, lexicon, pages, occurrences, rawPostingBytes }) {
   const metadata = { version: 1, positions, analyzer, analyzerRuntime: { unicode: process.versions.unicode, icu: process.versions.icu }, chunkRows, ids, lengths: [...lengths], totalTokens,
     terms: [...lexicon], pageSizes: pages.map(page => page.length) };
   const metadataBytes = deflateRawSync(Buffer.from(JSON.stringify(metadata)));
   let postingBytes = 0; for (const page of pages) postingBytes += page.length;
   return { positions, analyzer, ids, lengths, totalTokens, lexicon, pages, metadataBytes,
-    stats: { documents: rows.length, vocabulary: lexicon.size, occurrences, pages: pages.length,
+    stats: { documents: ids.length, vocabulary: lexicon.size, occurrences, pages: pages.length,
       postingBytes, metadataBytes: metadataBytes.length, totalBytes: postingBytes + metadataBytes.length, rawPostingBytes } };
 }
+
 export function memoryStore(pages) {
   return { async readPages(numbers) { return numbers.map(number => pages[number]); } };
 }
