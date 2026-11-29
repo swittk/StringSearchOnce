@@ -65,8 +65,15 @@ export function buildFuzzyIndex(input: readonly PostingDocument[], posting: Post
   let nodes = 1, previous: readonly string[] = [];
   for (const entry of entries) { nodes += entry.points.length - common(previous, entry.points); previous = entry.points; }
   const maskWords = Math.ceil(rootCount * 2 / 32);
-  const offsets = new Uint32Array(nodes + 1), points = new Uint32Array(nodes - 1);
-  const targets = new Uint32Array(nodes - 1), masks = new Uint32Array(nodes * maskWords);
+  const bytes = new Uint8Array((nodes + 1 + 2 * (nodes - 1) + nodes * maskWords) * 4);
+  const littleEndian = endianness() === 'LE';
+  let layoutAt = 0;
+  const layoutArray = (length: number) => {
+    const result = littleEndian ? new Uint32Array(bytes.buffer, layoutAt, length) : new Uint32Array(length);
+    layoutAt += length * 4; return result;
+  };
+  const offsets = layoutArray(nodes + 1), points = layoutArray(nodes - 1);
+  const targets = layoutArray(nodes - 1), masks = layoutArray(nodes * maskWords);
   const parents = new Uint32Array(nodes - 1), edgePoints = new Uint32Array(nodes - 1);
   const path = [0]; let next = 1; previous = [];
   for (const entry of entries) {
@@ -86,10 +93,11 @@ export function buildFuzzyIndex(input: readonly PostingDocument[], posting: Post
     const edge = cursor[parents[child - 1]!]!++;
     points[edge] = edgePoints[child - 1]!; targets[edge] = child;
   }
-  const bytes = new Uint8Array(offsets.byteLength + points.byteLength + targets.byteLength + masks.byteLength);
-  const view = new DataView(bytes.buffer); let at = 0;
-  for (const array of [offsets, points, targets, masks])
-    for (const value of array) { view.setUint32(at, value, true); at += 4; }
+  if (!littleEndian) {
+    const view = new DataView(bytes.buffer); let at = 0;
+    for (const array of [offsets, points, targets, masks])
+      for (const value of array) { view.setUint32(at, value, true); at += 4; }
+  }
   const pages: Uint8Array[] = [];
   for (let at = 0; at < bytes.length; at += blockBytes) pages.push(packPostingPage(bytes.subarray(at, at + blockBytes)));
   return { manifest: { format: FUZZY_INDEX_FORMAT, generation: posting.generation,
