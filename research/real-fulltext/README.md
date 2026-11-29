@@ -27,7 +27,6 @@ Intl segmentation uses ICU's script-sensitive rules and internal dictionary data
 ~~~sh
 python3 research/real-fulltext/acquire.py "$OUT"
 python3 research/real-fulltext/extract.py "$OUT" --language th --full
-python3 research/real-fulltext/extract.py "$OUT" --language en --sample 200000 --queries 100
 node research/real-fulltext/export.mjs "$OUT/profiles/th-full" intl-word
 node research/real-fulltext/verify.mjs
 node --max-old-space-size=8192 --expose-gc research/real-fulltext/baseline.mjs \
@@ -38,7 +37,7 @@ The initial real-data baseline preserves the previous packed reader and per-term
 
 Natural judged queries use OR BM25 with positive IDF, k1=1.2, b=0.75, equal title/body term weights and total document length. Query terms are scored once. Results use descending score then ascending opaque ID. Phrase/proximity capability checks are separate from natural-query relevance evaluation.
 
-The evaluator reports binary nDCG@10, recall@100, MRR@10 and precision@10 over every selected query, including zero-hit queries. Recall and ideal DCG use each original positive count, including any positives omitted from a sampled corpus. Unjudged documents receive zero gain. Source callbacks recheck current text before satisfying top-100 eligibility; ranking statistics remain generation snapshots.
+The evaluator reports binary nDCG@10, recall@100, MRR@10 and precision@10 over every selected query, including zero-hit queries. Recall and ideal DCG use each original positive count, including any positives omitted from a sampled corpus. Unjudged documents receive zero gain. Source callbacks recheck current text before satisfying top-100 eligibility; ranking statistics remain generation snapshots. Completeness is relative to the pinned generation and configured caps: source rechecks can remove stale matches, while newly added documents or terms require an updated generation. Field weights affect scores, not which fields may match.
 
 Index-only builds consume the common saved token stream. Shared segmentation/export cost is separate. Source reads use the actual raw JSONL file; the OS cache is uncontrolled. Initial sequential-query latency is exploratory and differs from a repeated fresh/warm query study. The first token export did not capture Node CPU or peak RSS; those values must not be inferred.
 
@@ -62,3 +61,30 @@ Query candidates are `packed`, `touched`, `sparse`, `wand` and `blockwand`. All 
 `TEXT_REFERENCE_RESULTS` names a previous result JSON for exact ID/score/completeness comparisons. `TEXT_RESULT_LIMIT` selects top-k; runs below 100 report recall at the returned limit rather than claiming Recall@100. `TEXT_QUERY_COUNT` limits a screening pilot; reports disclose requested and full-profile query counts and do not label a pilot as a complete sweep. Timed runs record implementation hashes. The spill runner recomputes the token-stream hash while building and checks document/token totals against the shared export manifest.
 
 The sparse and WAND controls remain measured alternatives, not automatic routing rules. WAND retains only eligible top-k hits, but currently reads every query posting page and computes exact contribution bounds on first term use. Block-range skipping reduces scoring work without claiming reduced page I/O. Saved bound metadata is additional to the decoded posting-cache budget.
+
+## Reproducing the mixed cohorts
+
+Run these stages from the repository root after acquisition, using a fresh profile/output location. The corpus adapters assign ascending zero-padded ordinal IDs so the file-backed benchmark can resolve raw-source offsets; the index itself treats IDs as opaque. Original language and passage IDs stay in identity sidecars.
+
+~~~sh
+for language in th en zh ja ko ar; do
+  python3 research/real-fulltext/extract.py "$OUT" --language "$language" --sample 200000 --queries 100
+done
+python3 research/real-fulltext/verify-mixed.py
+python3 research/real-fulltext/assemble-mixed.py "$OUT"
+for size in 10000 100000 1000000; do
+  text_profile="$OUT/profiles/mixed-$size"
+  text_index="$OUT/runs/mixed-$size-word-positions"
+  node research/real-fulltext/export.mjs "$text_profile" intl-word
+  TEXT_SPILL_COMPRESSION=raw node --expose-gc --max-old-space-size=6144 research/real-fulltext/run-spill.mjs "$text_profile" "$text_index" positions intl-word
+  node --expose-gc --max-old-space-size=6144 research/real-fulltext/run-queries.mjs "$text_profile" "$text_index" "$OUT/runs/mixed-$size-word-query" touched
+done
+node research/real-fulltext/export.mjs "$OUT/profiles/mixed-100000" character-bigram
+TEXT_SPILL_COMPRESSION=raw node --expose-gc --max-old-space-size=6144 research/real-fulltext/run-spill.mjs "$OUT/profiles/mixed-100000" "$OUT/runs/mixed-100000-character-positions" positions character-bigram
+node --expose-gc --max-old-space-size=6144 research/real-fulltext/run-queries.mjs "$OUT/profiles/mixed-100000" "$OUT/runs/mixed-100000-character-positions" "$OUT/runs/mixed-100000-character-query" touched
+node research/real-fulltext/probe-generations.mjs "$OUT/profiles/mixed-10000" "$OUT/probes/mixed-balanced" 1000
+~~~
+
+The probe runner balances its cohort using evaluation sidecars, then drops those labels from index records and query features. Phrase/proximity requests are derived capability tests with independent scan oracles. The natural-query quality sweeps use the original MIRACL judgments.
+
+See [FINDINGS.md](FINDINGS.md) for complete-Thai and mixed-scale results, measured negative controls, source-policy distinctions, and the resident-memory limitation. [COMPARATORS.md](COMPARATORS.md) gives exact-token external-engine reproduction; [COMPARATOR_FINDINGS.md](COMPARATOR_FINDINGS.md) records the completed SQLite/Lucene results.

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { analyzerProfile, tokenize } from './analyzer.mjs';
@@ -11,8 +11,25 @@ import { WandTextReader, BlockWandTextReader } from './wand.mjs';
 import { prepareOracle, oracle } from './oracle.mjs';
 const [profileDirectory, outputDirectory, count = '1000'] = process.argv.slice(2);
 mkdirSync(outputDirectory, { recursive: true });
-const analyzer = analyzerProfile(), rows = [];
-for (const row of jsonLines(join(profileDirectory, 'docs.jsonl'))) { rows.push(row); if (rows.length === Number(count)) break; }
+const corpus = JSON.parse(readFileSync(join(profileDirectory, 'manifest.json'))), analyzer = analyzerProfile(), rows = [];
+// Cohort selection uses evaluation metadata; the index still receives only id/title/body.
+const languages = Object.keys(corpus.quotas ?? { [corpus.language ?? 'unlabeled']: 0 }).sort();
+const target = Math.min(Number(count), corpus.documents), buckets = new Map(languages.map(language => [language, []])), rowLanguage = new Map();
+const quotas = new Map(languages.map((language, n) => [language, Math.floor(target / languages.length) + Number(n < target % languages.length)]));
+const identityPath = join(profileDirectory, 'identity.jsonl'), identities = existsSync(identityPath) ? jsonLines(identityPath) : null;
+let picked = 0;
+try {
+  for (const row of jsonLines(join(profileDirectory, 'docs.jsonl'))) {
+    const identity = identities?.next().value, language = identity?.language ?? languages[0];
+    if (identity) assert.equal(identity.id, row.id);
+    const bucket = buckets.get(language);
+    if (bucket.length < quotas.get(language)) { bucket.push(row); rowLanguage.set(row.id, language); if (++picked === target) break; }
+  }
+} finally { identities?.return(); }
+assert.equal(picked, target);
+for (let i = 0; rows.length < target; i++) for (const language of languages) if (buckets.get(language)[i]) rows.push(buckets.get(language)[i]);
+const sourceLanguageCounts = Object.fromEntries(languages.map(language => [language, buckets.get(language).length])), probeSourceLanguageCounts = {}, probeQueryLanguageCounts = {};
+let activeProbeLanguage;
 const previous = new Map(rows.map(row => [row.id, row]));
 const updated = rows.filter((row, n) => n % 53 !== 0).map((row, n) => n % 97 === 0 ? { ...row, body: rows[(n + 37) % rows.length].body } : row);
 for (let i = 0; i < 13; i++) updated.push({ ...rows[(i * 41) % rows.length], id: 'inserted-' + i });
@@ -23,9 +40,11 @@ function add(tokens, mode, slop, category) {
   const text = tokens.join(' '), key = mode + ':' + slop + ':' + text;
   if (seen.has(key) || JSON.stringify(tokenize(text, analyzer)) !== JSON.stringify(tokens)) return;
   seen.add(key); requests.push({ text, mode, slop, category, weights: [1, 1] });
+  probeQueryLanguageCounts[activeProbeLanguage] = (probeQueryLanguageCounts[activeProbeLanguage] ?? 0) + 1;
 }
 for (let i = 0; i < Math.min(rows.length, 150); i += 5) {
   const title = tokenize(rows[i].title, analyzer), body = tokenize(rows[i].body, analyzer);
+  const language = rowLanguage.get(rows[i].id); activeProbeLanguage = language; probeSourceLanguageCounts[language] = (probeSourceLanguageCounts[language] ?? 0) + 1;
   if (body.length >= 5) {
     add(body.slice(0, 3), 'phrase', 0, 'real-adjacent');
     add(body.slice(0, 3).reverse(), 'phrase', 0, 'reversed');
@@ -75,7 +94,8 @@ try {
       compare(actual.results, eligible, 'current-source eligibility'); eligibilityChecks++;
     }
   }
-  const report = { corpus: JSON.parse(readFileSync(join(profileDirectory, 'manifest.json'))), analyzer,
+  const report = { corpus, analyzer, sourceLanguageCounts, probeSourceLanguageCounts, probeQueryLanguageCounts,
+    selection: 'Balanced language quotas selected from evaluation sidecar; round-robin fixture order; labels excluded from core records',
     sourceDocuments: rows.length, afterDocuments: updated.length, probes: requests.length, eligibilityChecks, summaries,
     passed: true, notes: [
       'Queries are controlled capability probes derived from actual corpus passages, not additional human relevance judgments.',
@@ -85,5 +105,5 @@ try {
       'A pinned old generation can reject stale source matches; newly added terms/documents require the new generation.',
       'Small probe timing includes memory-backed source callbacks and is not a disk-serving latency benchmark.' ] };
   writeFileSync(join(outputDirectory, 'results.json'), JSON.stringify(report) + '\n');
-  console.log(JSON.stringify({ passed: true, sourceDocuments: rows.length, afterDocuments: updated.length, probes: requests.length, eligibilityChecks }));
+  console.log(JSON.stringify({ passed: true, sourceLanguageCounts, probeSourceLanguageCounts, probeQueryLanguageCounts, sourceDocuments: rows.length, afterDocuments: updated.length, probes: requests.length, eligibilityChecks }));
 } finally { for (const value of retained) value.store.close(); }

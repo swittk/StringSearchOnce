@@ -51,7 +51,7 @@ function report() {
     queryRunMs: performance.now() - start, queryCpu: process.cpuUsage(cpuStarted), memoryBeforeQueries,
     memoryAfterQueries: process.memoryUsage(), peakRssKiB: process.resourceUsage().maxRSS, retainedCacheBytes: reader.retained,
     referenceCompared: reference ? samples.length : 0, completeSweep: samples.length === allQueries.length, completeRequestedSweep: samples.length === queries.length,
-    limitations: ['All query IDs and original positive denominators are retained; unjudged results receive zero gain.',
+    limitations: ['All requested query IDs and original positive denominators are retained; unjudged results receive zero gain.',
       sourcePolicy === 'current' ? 'Raw source reads and same-analyzer current-source verification are included in query time.' : 'Immutable snapshot retrieval omits current-source eligibility and verification callbacks.',
       'OS file cache is uncontrolled; this is a shared-reader sequence, not physical-cold latency.',
       'Enriched subset and mixed-language relevance tasks do not inherit full-corpus MIRACL scores.'] };
