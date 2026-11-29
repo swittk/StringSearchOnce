@@ -153,6 +153,9 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
   const firstMask = -1 << (bank & 31), lastMask = -1 >>> (31 - ((bank + rootCount - 1) & 31));
   const tokenMask = 1 << (bank & 31);
   const initial = Uint32Array.from({ length: length + 1 }, (_, i) => i);
+  // Depth-first traversal reuses the child row after its subtree is finished.
+  // Parent and grandparent rows stay distinct for transposition scoring.
+  const rows: Uint32Array[] = [initial];
   const stack: Frame[] = [{ at: 0, edge: -1, end: 0, all: false, previous: initial, best: length }];
   while (stack.length) {
     const frame = stack[stack.length - 1]!;
@@ -221,7 +224,9 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
       path.push(point); stack.push({ at,
         edge: -1, end: 0, all: true, best: 0 }); continue;
     }
-    const { row, minimum } = nextRow(q, point, path.length + 1, frame.previous!, frame.older, frame.previousPoint, work);
+    const depth = path.length + 1;
+    const buffer = rows[depth] ?? (rows[depth] = new Uint32Array(length + 1));
+    const { row, minimum } = nextRow(q, point, depth, frame.previous!, frame.older, frame.previousPoint, work, buffer);
     if (work.editCells - work.lastYieldCells >= 8192) await work.yield();
     if (q.scope === 'infix' || minimum <= q.radius) {
       const target = trie.word(targetsAt + edge, work.signal);
