@@ -161,12 +161,12 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
         (q.scope === 'infix' && frame.best <= q.radius)
       )) frame.all = true;
       if (frame.all || (q.scope === 'infix' ? frame.best : frame.previous![length]!) <= q.radius) {
-        let text: string | undefined;
+        let text: string | undefined, folded: string | undefined;
         for (let root = 0; root < (tokensOnly ? 1 : rootCount); root++) {
           const bit = bank + root;
           if (!(trie.masks[frame.at * manifest.maskWords + (bit >>> 5)]! & (1 << (bit & 31)))) continue;
           text ??= path.join('');
-          const folded = q.caseSensitive ? foldPostingText(text) : text;
+          folded ??= q.caseSensitive ? foldPostingText(text) : text;
           const key = root === 0 ? 'w|' + folded : postingNameKey(manifest.kinds[root - 1]!, folded);
           if (!keys.has(key)) {
             if (work.termKeys >= work.maxTermKeys) throw new FuzzyLimit('termKeys');
