@@ -2,7 +2,8 @@
 
 This branch compares the reviewed fuzzy reader with two research-only routing
 policies. Production source remains unchanged by the experiment: the runner
-compiles a checked one-site substitution into temporary bundles.
+compiles a checked one-site substitution into temporary bundles. The baseline
+imports the freshly built production package directly.
 
 | Policy | Native grams outside the original infix route |
 | --- | --- |
@@ -47,6 +48,7 @@ Use the repository's development dependencies:
 
 ```sh
 npm ci
+npm run build
 node research/fuzzy-routing/verify.mjs
 node --expose-gc research/fuzzy-routing/benchmark.mjs 100000 3 0 > /tmp/fuzzy-routing.json
 ```

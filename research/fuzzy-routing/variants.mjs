@@ -17,7 +17,7 @@ export async function variants() {
   const source = await readFile(resolve(root, 'src/fuzzy.ts'), 'utf8');
   const site = 'let plan = gramPlan(q);';
   assert.equal(source.split(site).length, 2, 'routing source seam must occur exactly once');
-  const config = { bundle: true, format: 'esm', platform: 'node', target: 'node18',
+  const config = { bundle: true, format: 'esm', platform: 'node', target: 'node18.18',
     logLevel: 'silent', sourcemap: false };
   const hashes = {};
   for (const name of (await readdir(resolve(root, 'src'))).filter(name => name.endsWith('.ts')).sort().map(name => 'src/' + name)) {
@@ -27,15 +27,18 @@ export async function variants() {
     hashes['research/fuzzy-routing/' + name] =
       createHash('sha256').update(await readFile(resolve(here, name))).digest('hex');
   }
-  const provenance = { compiler: { name: 'esbuild', version: compilerVersion }, commit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
+  for (const name of ['dist/index.js', 'dist/fuzzy.js', 'package.json', 'package-lock.json', 'tsup.config.ts'])
+    hashes[name] = createHash('sha256').update(await readFile(resolve(root, name))).digest('hex');
+  const provenance = { productionControl: 'Built package entries dist/index.js and dist/fuzzy.js', compiler: { name: 'esbuild', version: compilerVersion }, commit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
     trackedChanges: execFileSync('git', ['status', '--porcelain', '--untracked-files=no'],
       { cwd: root, encoding: 'utf8' }).trim(), hashes };
   try {
-    await build({ ...config, entryPoints: [resolve(root, 'src/index.ts')], outfile: resolve(directory, 'index.mjs') });
     const apis = {};
     for (const mode of modes) {
-      const contents = mode === 'baseline' ? source :
-        'import { researchGramPlan } from ' + JSON.stringify(resolve(here, 'plan.ts')) + ';\n' +
+      if (mode === 'baseline') {
+        apis[mode] = await import(pathToFileURL(resolve(root, 'dist/fuzzy.js'))); continue;
+      }
+      const contents = 'import { researchGramPlan } from ' + JSON.stringify(resolve(here, 'plan.ts')) + ';\n' +
         source.replace(site, 'let plan = researchGramPlan(q, ' + JSON.stringify(mode) +
           ', this.loaded !== undefined) ?? gramPlan(q);');
       const outfile = resolve(directory, mode + '.mjs');
@@ -48,7 +51,7 @@ export async function variants() {
         'export { prepareFuzzy } from ' + JSON.stringify(resolve(root, 'src/fuzzyMatch.ts')) + ';',
       resolveDir: root, loader: 'ts', sourcefile: 'routing-plan.ts'
     }, outfile: resolve(directory, 'plan.mjs') });
-    return { core: await import(pathToFileURL(resolve(directory, 'index.mjs'))), apis,
+    return { core: await import(pathToFileURL(resolve(root, 'dist/index.js'))), apis,
       planner: await import(pathToFileURL(resolve(directory, 'plan.mjs'))), provenance,
       async dispose() { await rm(directory, { recursive: true, force: true }); } };
   } catch (error) {
