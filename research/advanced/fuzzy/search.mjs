@@ -1,5 +1,6 @@
 import { prepareQuery, scoreRow, compareMatches } from './model.mjs';
 import { deleteLookup, trieLookup } from './dictionary.mjs';
+import { packedTrieLookup, packedTermKeys } from './packed-trie.mjs';
 import { statsFor, lexiconTerms, gramOrdinals, ordinalsFromTerms } from './native.mjs';
 
 function intersect(a, b) {
@@ -14,8 +15,12 @@ function intersect(a, b) {
 }
 
 async function nominate(context, method, query, stats, limits, termsOnly = false) {
-  const { reader, dictionary, deletes, trie } = context;
-  let termIds, entries;
+  const { reader, dictionary, deletes, trie, packedTrie } = context;
+  let termIds, entries, keys;
+  if (method === 'packed-hybrid') {
+    method = query.scope === 'infix' ? 'gram-safe' : 'packed-trie';
+    stats.routes.push({ route: 'packed-hybrid-choice', method });
+  }
   if (method === 'selective-hybrid') {
     method = query.scope === 'whole' ? 'delete-adaptive' : query.scope === 'prefix' ? 'trie' : 'gram-safe';
     stats.routes.push({ route: 'selective-hybrid-choice', method });
@@ -55,8 +60,20 @@ async function nominate(context, method, query, stats, limits, termsOnly = false
     termIds = trieLookup(trie, query, stats, limits);
     stats.routes.push({ route: 'resident-trie', terms: termIds.length });
   }
+  if (method === 'packed-trie') {
+    const matches = packedTrieLookup(packedTrie, query, stats, limits);
+    stats.routes.push({ route: 'packed-trie', terms: matches.length });
+    keys = [];
+    for (const match of matches) {
+      for (const key of packedTermKeys(packedTrie, match)) {
+        if (stats.matchedTerms >= (limits.matchedTerms ?? Infinity)) { stats.caps.add('matchedTerms'); break; }
+        keys.push(key); stats.matchedTerms++;
+      }
+      if (stats.caps.has('matchedTerms')) break;
+    }
+  }
   if (termIds) {
-    const keys = [];
+    keys = [];
     for (const id of termIds) {
       for (const key of dictionary[id].keys) {
         if (stats.matchedTerms >= (limits.matchedTerms ?? Infinity)) { stats.caps.add('matchedTerms'); break; }
@@ -64,6 +81,8 @@ async function nominate(context, method, query, stats, limits, termsOnly = false
       }
       if (stats.caps.has('matchedTerms')) break;
     }
+  }
+  if (keys) {
     entries = (await reader.exactMany(keys)).flat();
   } else {
     entries = await lexiconTerms(reader, query, stats, limits);

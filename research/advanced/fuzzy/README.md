@@ -15,9 +15,10 @@ npm run build
 node research/advanced/fuzzy/verify.mjs
 node research/advanced/fuzzy/verify-boundaries.mjs
 node --expose-gc research/advanced/fuzzy/bench.mjs 10000 2 memory
-node --expose-gc research/advanced/fuzzy/bench.mjs 100000 2 file native-hybrid,selective-hybrid
+node --expose-gc research/advanced/fuzzy/bench.mjs 100000 2 file native-hybrid,selective-hybrid,packed-hybrid
 node research/advanced/fuzzy/policy.mjs 10000
-node --expose-gc research/advanced/fuzzy/scale.mjs 1000000 2
+node --expose-gc --max-old-space-size=8192 research/advanced/fuzzy/scale.mjs 1000000 2 native-hybrid
+node --expose-gc --max-old-space-size=8192 research/advanced/fuzzy/scale.mjs 1000000 2 packed-hybrid
 ~~~
 
 Programs print JSON; keep captured measurements outside the checkout.
@@ -69,7 +70,9 @@ prefix-only rule and does not let source-name array order change kind ties.
 | lexicon | Edit-row traversal of actual paged name/word terms | None |
 | gram-union | Any shared bigram/trigram, followed by verification | None; deliberately unsafe control |
 | gram-safe | Conservative distinct-gram threshold with lexicon fallback | None |
-| trie | DP traversal of a resident trie | Text/key dictionary and trie |
+| trie | DP traversal of a resident trie | Text/key dictionary and Map trie |
+| packed-trie | Same edit traversal over typed adjacency arrays | Code-point edges and terminal field masks; no retained text dictionary |
+| packed-hybrid | Packed trie for whole/prefix, safe grams for infix | Packed trie |
 | delete7 | Symmetric deletion of seven-code-point prefixes, then full-term verification | Dictionary and deletion buckets |
 | length-hybrid | Initial query-length/scope routing hypothesis | Deletion dictionary |
 | native-hybrid | Lexicon for whole/prefix; safe grams for infix | None |
@@ -89,7 +92,10 @@ determinized Levenshtein automaton. The deletion candidate is independently
 written; it is not a benchmark of the complete SymSpell package.
 
 The sidecars have real binary encoders, 64 KiB compressed blocks and roundtrip
-tests. Queries currently expand them into resident maps. Lazy sidecar pages and
+tests. The dictionary/deletion controls expand into resident maps. The packed trie
+decodes to typed arrays and reconstructs text only for matches. Its direct
+two-pass builder uses a temporary dictionary and typed scratch arrays, not a
+Map trie. Terminal masks support more than 64 kinds. Lazy sidecar pages and
 bounded decoded caches are not implemented. Heap and startup costs are charged
 to the candidate instead of treating preprocessing as free.
 
@@ -122,7 +128,10 @@ presented as a complete or globally best result set.
 
 The prototypes collect and rank accepted candidates. Streaming fuzzy top-k,
 signed fuzzy pagination, live fuzzy overlays, cancellation across auxiliary
-work and bounded sidecar readers remain unimplemented.
+work and bounded sidecar readers remain unimplemented. A production sidecar
+would also need a versioned format tied to the same generation and kind order
+as its posting index. Recursive traversal and 16-bit edit rows target short
+names and queries; this is not a long-document fuzzy engine.
 
 ## Verification and measurement limits
 
@@ -136,13 +145,16 @@ including supplementary characters and UTF-16 upper fences. It independently
 checks deletion recall, gram bounds and trie pruning. These are finite experiments,
 not an exhaustive proof over all Unicode strings.
 
-The new-reader benchmark state empties library caches; sidecar maps remain
+The new-reader benchmark state empties library caches; sidecar maps/arrays remain
 resident and filesystem caches are not flushed. Startup decoding is reported
-separately. File mode does real native-page file reads but does not claim cold
+separately. Source callbacks read an in-memory Map; external source latency is
+not simulated, so source counts matter when choosing an application adapter.
+File mode does real native-page file reads but does not claim cold
 physical-device latency. Different adapters will have different costs.
 
-scale.mjs runs selected rare and broad queries against a larger native index
-without building sidecars. It is a scale probe with target checks, not a full
+scale.mjs runs selected rare and broad queries against a larger native index,
+with either no sidecar or an isolated packed trie. The latter releases its
+construction dictionary before measuring retained memory. It is a scale probe with target checks, not a full
 million-row oracle or human-relevance evaluation.
 
 The scan control uses pre-normalized names. Sources, oracle data and candidate
@@ -161,6 +173,88 @@ It keeps ordinary results first. A literal cofee poster result suppresses the
 useful coffee correction under empty-only fallback; underfilled fallback appends
 it. Always-run also charges queries with enough ordinary hits. Disabled mode
 calls the unchanged ordinary reader and makes no fuzzy source reads.
+
+## Qualified findings
+
+The checked comparison used Node 20 on one Linux host, generated 10k/100k
+catalogs, a 91-query extended suite, and two repetitions of each query at 100k.
+These numbers describe this fixture and cache protocol, not a product latency
+promise. Per-scope sample sizes differ; the whole group has 150 measurements
+per method/state, while infix and multiword each have only ten.
+
+| 100k whole-name/token route | New-reader p50/p95, ms | Warm-reader p50/p95, ms | Optional retained structure |
+| --- | ---: | ---: | --- |
+| native-hybrid | 56.33 / 215.52 | 0.92 / 6.27 | None |
+| selective-hybrid | 2.04 / 81.76 | 0.10 / 6.45 | Dictionary, deletion buckets, Map trie |
+| Map trie | 2.25 / 7.40 | 0.20 / 1.62 | Dictionary + Map trie |
+| packed-hybrid | 1.96 / 7.09 | 0.16 / 1.15 | 11.03 MB typed payload |
+
+The 100k native index occupies 3.83 MB compressed. The packed trie adds 3.17 MB
+compressed, decodes in 64 ms, and requires no retained text/key dictionary.
+Its 689,375 nodes occupy 11,029,996 bytes of typed payload, excluding small
+JavaScript wrappers and root labels. The Map trie and its dictionary retained
+approximately 241 MB of heap together. The deletion sidecar added approximately
+212 MB beyond its 76 MB dictionary, plus a 3.05 MB compressed deletion payload.
+These are concrete reasons to retain the packed candidate for further design.
+
+Packing did not solve infix pruning. On these infix queries, the packed trie
+alone took a warm p50 of 188 ms; safe grams plus fallback took 41 ms. That hybrid
+can still hit the source-candidate cap. It preserves the known oracle matches
+in this fixture while reporting incompleteness.
+
+All selected complete-planning routes found 50,012 of 60,028 aggregate oracle
+matches per cache state. The missing 10,016 are exactly the two broad sliver
+variants, each with 12,504 valid rows, capped at 10,000 across two repetitions.
+This is **not** uncapped 100% recall. Native/gram hybrids also reported four
+infix candidate-cap events despite finding the known matches. The pure tries
+avoided those infix candidate caps but paid for scanning their edit states.
+No selected route reported unsupported source matches.
+
+The million-row probe has 14 selected queries repeated twice per state, without
+a full million-row source oracle. Its native index occupies 32.29 MB compressed.
+The default reader cache no longer holds the required native lexicon working
+set: one warm cofee query reread 58 lexicon pages to verify one source row.
+
+| Million-row selected probe | New-reader p50/p95, ms | Warm-reader p50/p95, ms | Extra packed bytes |
+| --- | ---: | ---: | --- |
+| native-hybrid | 150.65 / 807.10 | 78.04 / 791.35 | None |
+| packed-hybrid | 2.73 / 262.64 | 0.25 / 195.32 | 15.81 MB compressed / 68.63 MB typed payload |
+
+The packed sidecar contains 4,289,375 nodes. Construction took 19.16 s and
+encoding 2.10 s; decoding measured in that build process took 4.25 s and includes
+its allocation/GC conditions. The temporary dictionary is released: post-GC heap
+returned to approximately 409 MB, including the retained source fixture. The
+dictionary construction snapshot reached 1.56 GB heap, while process peak RSS
+was 2.87 GB including native-index construction. Compact query retention does
+not imply a bounded-memory builder.
+
+The packed warm cofee query took 0.15 ms, fetched one source row and read no
+pages. Broad query caps did not disappear: both million-row routes reported six
+incomplete query instances per state. The packed cofee silvr query found its
+intended source but hit 30,000 matched terms; sliver verified 10,000 sources in
+157 calls and still excluded its intended row from the top ten. Candidate
+pruning, result budgets and useful ranking remain separate concerns.
+
+The candidates worth carrying forward are the native plan when zero additional
+index bytes matter, and the packed hybrid when a compact optional structure is
+acceptable. The deletion/Map controls establish useful alternatives but their
+measured resident cost does not justify choosing them as a general default.
+Prefix completion and multiword intersection can share this fuzzy machinery;
+full positional text search remains a separate indexing problem.
+
+The naive gram union is rejected: the small independent oracle suite records
+1,397 omissions. The complete candidates instead fall back when the overlap
+bound cannot establish safe nomination. A long-name deletion-prefix bucket can
+also be large; switching to lexicon traversal above 256 unique candidates
+avoided that measured pathology without presenting the bucket cutoff as a
+complete answer.
+
+The ordinary-policy fixture contained 75 labeled queries. Disabled, empty-only,
+underfilled and always-run policies found 13, 61, 63 and 63 intended top-ten
+results respectively. Added fuzzy source IDs were 0, 3,795, 5,303 and 5,409.
+Underfilled is a useful candidate policy when a literal typo result already
+occupies the ordinary list; these synthetic labels do not establish a universal
+default or a human relevance improvement.
 
 ## References
 

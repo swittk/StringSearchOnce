@@ -3,12 +3,15 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildPostingGeneration, PostingReader } from '../../../dist/index.js';
+import { dictionaryFrom } from './dictionary.mjs';
+import { buildPackedTrie, encodePackedTrie, decodePackedTrie } from './packed-trie.mjs';
 import { makeIo } from './native.mjs';
 import { searchFuzzy } from './search.mjs';
 import { kinds, makeCorpus, queries, generatedQueries } from './fixture.mjs';
 
 const count = Number(process.argv[2] ?? 1000000);
 const repetitions = Number(process.argv[3] ?? 2);
+const method = process.argv[4] ?? 'native-hybrid';
 const rows = makeCorpus(count), byId = new Map(rows.map(row => [row.id, row]));
 const memory = () => {
   global.gc?.();
@@ -22,6 +25,24 @@ const cpu = process.cpuUsage(buildCpu);
 const build = { elapsedMs: performance.now() - buildStart, cpuMs: (cpu.user + cpu.system) / 1000, memory: memory() };
 const pageBytes = {};
 for (const [kind, pages] of built.pages) pageBytes[kind] = pages.reduce((sum, page) => sum + page.byteLength, 0);
+function makeAuxiliary() {
+  const start = performance.now(), cpu = process.cpuUsage();
+  const dictionary = dictionaryFrom(rows, kinds);
+  const dictionaryMemory = process.memoryUsage();
+  const built = buildPackedTrie(dictionary, kinds);
+  const constructionMemory = process.memoryUsage();
+  const builtMs = performance.now() - start, buildUsed = process.cpuUsage(cpu);
+  const encodeStart = performance.now(), encoded = encodePackedTrie(built);
+  const encodingMs = performance.now() - encodeStart;
+  const decodeStart = performance.now(), index = decodePackedTrie(encoded, kinds);
+  const startupMs = performance.now() - decodeStart;
+  return { index, metrics: { nodes: index.offsets.length - 1, buildMs: builtMs,
+    buildCpuMs: (buildUsed.user + buildUsed.system) / 1000, encodingMs, startupMs,
+    compressedBytes: encoded.compressedBytes, rawBytes: encoded.rawBytes, queryBytes: index.byteLength,
+    dictionaryMemory, constructionMemory, maxRssKiB: process.resourceUsage().maxRSS } };
+}
+const auxiliary = method === 'packed-hybrid' || method === 'packed-trie' ? makeAuxiliary() : undefined;
+const auxiliaryMemory = memory();
 const directory = await mkdtemp(join(tmpdir(), 'ssonce-fuzzy-scale-'));
 const storedStart = performance.now();
 for (const [kind, pages] of built.pages) {
@@ -53,22 +74,22 @@ const suite = queries.filter(item => selected.has(item.text));
 const generated = generatedQueries(rows, 4);
 suite.push(...generated.filter(item => item.group.startsWith('generated-')).slice(0, 6));
 const limits = { probes: 200000, termTests: 2000000, matchedTerms: 30000,
-  candidates: 10000, sourceCandidates: 10000, cursorSteps: 2000000 };
+  candidates: 10000, sourceCandidates: 10000, cursorSteps: 2000000, trieStates: 2000000 };
 const records = [];
 try {
   const warmIo = makeIo(), warmReader = reader(warmIo);
   const context = {
-    reader: warmReader,
+    reader: warmReader, packedTrie: auxiliary?.index,
     fetchSources: async ids => ids.flatMap(id => byId.has(id) ? [byId.get(id)] : []),
   };
-  for (const item of suite) await searchFuzzy(context, item.text, { ...item, method: 'native-hybrid', limits });
+  for (const item of suite) await searchFuzzy(context, item.text, { ...item, method, limits });
   for (const state of ['new-reader', 'warm-reader']) {
     for (let repeat = 0; repeat < repetitions; repeat++) for (const item of suite) {
       const io = state === 'new-reader' ? makeIo() : warmIo;
       io.calls = 0; io.bytes = 0; io.pages = 0; io.byKind = {};
       const current = state === 'new-reader' ? { ...context, reader: reader(io) } : context;
       const started = performance.now(), cpu = process.cpuUsage();
-      const result = await searchFuzzy(current, item.text, { ...item, method: 'native-hybrid', limits });
+      const result = await searchFuzzy(current, item.text, { ...item, method, limits });
       const used = process.cpuUsage(cpu);
       records.push({
         state, repeat, query: item.text, scope: item.scope, radius: item.radius,
@@ -92,8 +113,8 @@ try {
   }
   console.log(JSON.stringify({
     node: process.version, unicode: process.versions.unicode, count, repetitions,
-    method: 'native-hybrid', sourceMemory, build, persistMs, manifest: built.manifest, pageBytes,
-    auxiliaryBytes: 0, finalMemory: memory(), limits, summary, records,
-    note: 'Selected-query scale probe, not a full million-row relevance/oracle evaluation. Native candidate correctness is established separately by verify.mjs and lower-scale exhaustive comparisons. No sidecar is built. new-reader empties library caches but does not flush OS filesystem caches.',
+    method, sourceMemory, build, persistMs, manifest: built.manifest, pageBytes,
+    auxiliary: auxiliary?.metrics, auxiliaryBytes: auxiliary?.index.byteLength ?? 0, auxiliaryMemory, finalMemory: memory(), limits, summary, records,
+    note: 'Selected-query scale probe, not a full million-row relevance/oracle evaluation. Native candidate correctness is established separately by verify.mjs and lower-scale exhaustive comparisons. The optional packed mode releases its construction dictionary before measuring retained memory. new-reader empties library caches but does not flush OS filesystem caches.',
   }));
 } finally { await rm(directory, { recursive: true, force: true }); }
