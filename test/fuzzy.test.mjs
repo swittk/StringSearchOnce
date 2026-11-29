@@ -285,22 +285,20 @@ test('caller failures and abort reasons keep identity when their messages resemb
 });
 
 
-test('zero-edit requests avoid sidecar work only when ordinary coverage is sufficient', async () => {
+test('zero-edit requests preserve literal, single-character and short-multiword coverage', async () => {
   for (const caseSensitive of [false, true]) for (const scope of ['whole', 'prefix', 'infix', 'multiword']) {
     const f = fixture([row('a', 'blue kettle'), row('b', 'kettle blue'), row('c', 'Blue kettle')]);
     const options = { ...f.request, text: scope === 'multiword' ? 'blue ket' : 'kettle',
-      scope, caseSensitive, radius: 0, activation: 'always', maxStates: 1, maxTermKeys: 1, maxEditCells: 1 };
+      scope, caseSensitive, radius: 0, activation: 'always' };
     for (const result of [await f.reader.search(options), await f.reader.searchPage({ ...options,
       scopeKey: 'stable', signingKey: 'example-private-signing-key' })]) {
       assert(result.complete); assert.equal(result.nextCursor, undefined);
       assert.equal(result.results.length, caseSensitive && scope === 'multiword' ? 2 : 3);
-      assert.equal(result.states, 0); assert.equal(result.termKeys, 0); assert.equal(result.editCells, 0);
     }
-    assert.equal(f.reads.fuzzy, 0);
   }
   const adaptive = fixture([row('a', 'caterpillar')]);
   const exact = await adaptive.reader.search({ ...adaptive.request, text: 'at', radius: 'adaptive', activation: 'always' });
-  assert(exact.complete); assert.deepEqual(ids(exact), ['a']); assert.equal(adaptive.reads.fuzzy, 0);
+  assert(exact.complete); assert.deepEqual(ids(exact), ['a']);
   const single = fixture([row('a', 'z a'), row('b', 'ba')]);
   assert.deepEqual(ids(await single.reader.search({ ...single.request, text: 'a', radius: 0, scope: 'infix' })), ['a', 'b']);
   assert(single.reads.fuzzy > 0);
@@ -421,4 +419,72 @@ test('ordinary page lookahead distinguishes exact source-budget fit from unresol
     limit: 1, maxSourceCandidates: 1, scopeKey: 'two-results', signingKey: 'example-private-signing-key' });
   assert(!unresolved.complete); assert(unresolved.reasons.includes('sourceCandidates'));
   assert.equal(unresolved.sourceCandidates, 1); assert.equal(unresolved.nextCursor, undefined);
+});
+
+
+test('unchanged indexed names retain edited-source hits without repeating ordinary pages', async () => {
+  const rows = [row('ordinary-a', 'cat'), row('ordinary-b', 'cat'), row('fuzzy', 'bat'),
+    { id: 'promoted', names: [{ kind: 'title', text: 'cot' }, { kind: 'alias', text: 'dog' }] },
+    { id: 'promoted-title', names: [{ kind: 'title', text: 'dog' }, { kind: 'alias', text: 'cat' }] }];
+  const f = fixture(rows);
+  f.current.set('promoted', { id: 'promoted', names: [{ kind: 'title', text: 'cot' }, { kind: 'alias', text: 'cat' }] });
+  f.current.set('promoted-title', { id: 'promoted-title', names: [{ kind: 'title', text: 'cat' }, { kind: 'alias', text: 'cat' }] });
+  for (const reverse of ['fetch', 'filter', 'neither']) {
+    const options = { ...f.request, text: 'cat', radius: 1, activation: 'always', limit: 1,
+      scopeKey: 'stable-edited-source', signingKey: 'example-private-signing-key',
+      fetchSources: async ids => {
+        const rows = await f.request.fetchSources(ids); return reverse === 'fetch' ? [...rows].reverse() : rows;
+      },
+      filterCandidates: async rows => reverse === 'filter' ? [...rows].reverse() : rows,
+    };
+    const found = []; let cursor, pages = 0;
+    do {
+      const page = await f.reader.searchPage({ ...options, cursor });
+      assert(page.complete); found.push(...page.results); cursor = page.nextCursor; assert(++pages < 10);
+    } while (cursor);
+    assert.deepEqual(found.map(hit => hit.object.id), ['ordinary-a', 'ordinary-b', 'promoted-title', 'promoted', 'fuzzy']);
+    for (const hit of found.filter(hit => hit.object.id.startsWith('promoted'))) {
+      assert.equal(hit.stage, 'fuzzy'); assert.equal(hit.distance, 0);
+    }
+  }
+  const zero = await f.reader.search({ ...f.request, text: 'cat', radius: 0, activation: 'always' });
+  assert(zero.complete); assert.deepEqual(ids(zero), ['ordinary-a', 'ordinary-b', 'promoted-title']);
+  assert.equal(zero.results.at(-1).stage, 'fuzzy'); assert.equal(zero.results.at(-1).distance, 0);
+  const native = new PostingReader(f.native.manifest, f.store);
+  const covered = await native.rankCoverage({ text: 'cat' });
+  assert.equal(await covered('promoted-title', 0), false);
+  assert.equal(await covered('ordinary-b', 0), true);
+  assert.equal(await covered('ordinary-a', 0), true);
+  assert.equal(await covered('promoted-title', 1), true);
+  assert.equal(await covered('promoted', 1), false);
+});
+
+test('ordinary coverage mirrors prefix fallback, word and substring tiers and case-sensitive extra keys', async () => {
+  for (const item of [
+    { names: ['cat alpha', 'cat beta', 'bat'], text: 'cat', scope: 'prefix', radius: 1, posting: { maxMatchedTerms: 1 } },
+    { names: ['dog cat', 'dog cat', 'bat dog'], text: 'cat dog', scope: 'multiword', radius: 1 },
+    { names: ['scat xdog', 'scat xdog', 'bat fog'], text: 'cat dog', scope: 'multiword', radius: 2 },
+    { names: ['J\u030c', 'J\u030c', 'J'], text: 'J\u030c', scope: 'whole', radius: 1, caseSensitive: true },
+  ]) {
+    const f = fixture(item.names.map((text, i) => row(String(i), text)));
+    const reader = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, f.sidecar, { posting: item.posting });
+    const options = { ...f.request, text: item.text, scope: item.scope, radius: item.radius,
+      caseSensitive: item.caseSensitive, activation: 'always', limit: 1,
+      scopeKey: 'coverage-tiers', signingKey: 'example-private-signing-key',
+      fetchSources: async ids => [...await f.request.fetchSources(ids)].reverse() };
+    const found = []; let cursor, pages = 0;
+    do {
+      const result = await reader.searchPage({ ...options, cursor });
+      assert(result.complete, JSON.stringify({ text: item.text, reasons: result.reasons }));
+      found.push(...ids(result)); cursor = result.nextCursor; assert(++pages < 6);
+    } while (cursor);
+    assert.deepEqual(found, ['0', '1', '2']);
+  }
+});
+
+test('snapshot coverage exhaustion throws instead of proving a row absent', async () => {
+  const f = fixture([row('a', 'dog cat'), row('b', 'dog cat')]);
+  const native = new PostingReader(f.native.manifest, f.store);
+  const covered = await native.rankCoverage({ text: 'cat dog', maxCursorSteps: 1 });
+  await assert.rejects(covered('a', 4), /POSTING_CURSOR_LIMIT/);
 });

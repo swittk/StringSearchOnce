@@ -182,12 +182,17 @@ export class FuzzyReader {
         return finish();
       }
     }
-    // Native substring coverage contains every zero-edit fuzzy match except its
-    // single-character prefix-only mode and unsupported all-single-word input.
-    if (activation === 'off' || q.radius === 0 && ordinaryPossible && !ordinaryCharacter.test(q.text)) return finish();
+    if (activation === 'off') return finish();
     const ranked: Ranked<T>[] = [];
     let iterator: ReturnType<PostingReader['termIdBatches']> | undefined;
     const ordinaryCursorSteps = result.cursorSteps;
+    let nominationSteps = 0, coverageSteps = 0;
+    let coveredAtRank: Awaited<ReturnType<PostingReader['rankCoverage']>> | undefined;
+    const progress = (nomination: number, coverage: number) => {
+      const total = ordinaryCursorSteps + nomination + coverage;
+      if (total > maxCursors) throw new FuzzyLimit('cursorSteps');
+      nominationSteps = nomination; coverageSteps = coverage; result.cursorSteps = total;
+    };
     try {
       let plan = gramPlan(q);
       if (plan) {
@@ -209,12 +214,12 @@ export class FuzzyReader {
       }
       iterator = this.posting.termIdBatches(plan.groups, { batchSize, minimumGroups: plan.minimum,
         maxCursorSteps: Math.max(0, maxCursors - ordinaryCursorSteps), signal: options.signal,
-        onProgress: (steps) => { result.cursorSteps = ordinaryCursorSteps + steps; } });
+        onProgress: (steps) => progress(steps, coverageSteps) });
       for (;;) {
         work.check();
         const item = await iterator.next();
         if (item.done) {
-          result.cursorSteps = ordinaryCursorSteps + item.value.cursorSteps;
+          progress(item.value.cursorSteps, coverageSteps);
           if (!item.value.complete) incomplete('cursorSteps');
           break;
         }
@@ -229,13 +234,21 @@ export class FuzzyReader {
         for (const row of rows) {
           work.check();
           const names = getNames(row);
-          if (ordinaryPossible && findBestPostingRank(names, {
+          const ordinaryRank = ordinaryPossible ? findBestPostingRank(names, {
             phrase: q.text, words: q.words, caseSensitive: q.caseSensitive,
             prefixOnly: ordinaryCharacter.test(q.text), kindRanks: this.kinds,
-          }) !== Infinity) continue;
+          }) : Infinity;
+          let id: string | undefined;
+          if (ordinaryRank !== Infinity) {
+            id = getId(row);
+            coveredAtRank ??= await this.posting.rankCoverage({ text: options.text,
+              caseSensitive: options.caseSensitive, signal: options.signal, maxCursorSteps: maxCursors,
+              onProgress: (steps) => progress(nominationSteps, steps) });
+            if (await coveredAtRank(id, ordinaryRank)) continue;
+          }
           const score = await scoreFuzzy(names, q, this.kinds, work);
           if (!score) continue;
-          const id = getId(row);
+          id ??= getId(row);
           if (fuzzyAfter && compareScore(score, id, fuzzyAfter, fuzzyAfter[3]) <= 0) continue;
           ranked.push({ id, score, hit: { object: row, stage: 'fuzzy', kind: this.manifest.kinds[score[2]]!,
             distance: score[0], scope: q.scope } });
@@ -244,8 +257,11 @@ export class FuzzyReader {
         if (ids.length > available) throw new FuzzyLimit('sourceCandidates');
       }
     } catch (error) {
-      if (!(error instanceof FuzzyLimit)) throw error;
-      incomplete(error.reason);
+      if (options.signal?.aborted && error === options.signal.reason) throw error;
+      if (error instanceof FuzzyLimit) incomplete(error.reason);
+      else if (error instanceof Error && error.message === 'POSTING_CURSOR_LIMIT') incomplete('cursorSteps');
+      else if (error instanceof Error && error.message === 'POSTING_MATCHED_TERM_LIMIT') incomplete('ordinaryTerms');
+      else throw error;
     } finally {
       if (iterator) await iterator.return({ cursorSteps: 0, complete: false });
     }

@@ -1204,6 +1204,113 @@ export class PostingReader {
     this.pageCache.put(key, page, bytes.byteLength + page.offsets.byteLength + 704);
     return page;
   }
+  /** Optional cursors cooperate inside empty intersections and wide unions. */
+  private async cooperativeCursor(
+    entries: readonly PostingTerm[], tick: () => void,
+    checkpoint: () => Promise<void> | undefined, pause: () => Promise<void>
+  ): Promise<{ size: number; cursor: Cursor }> {
+    let cursors: Cursor[] = [], leaves: Cursor[] = [], size = 0;
+    for (const entry of entries) {
+      const leaf = this.listCursor(entry, tick);
+      size += entry.length === 2 ? 1 : entry[1];
+      leaves.push({ peek: () => leaf.peek(), seek: async (target) => {
+        const pending = checkpoint(); if (pending) await pending;
+        return leaf.seek(target);
+      } });
+      if (leaves.length === 256) {
+        cursors.push(new UnionCursor(leaves, tick)); leaves = []; await pause();
+      }
+    }
+    if (leaves.length) cursors.push(leaves.length === 1 ? leaves[0]! : new UnionCursor(leaves, tick));
+    while (cursors.length > 256) {
+      const parents: Cursor[] = [];
+      for (let start = 0; start < cursors.length; start += 256) {
+        parents.push(new UnionCursor(cursors.slice(start, start + 256), tick)); await pause();
+      }
+      cursors = parents;
+    }
+    return { size, cursor: !cursors.length ? emptyCursor() : cursors.length === 1 ? cursors[0]! : new UnionCursor(cursors, tick) };
+  }
+
+  /** Source-free snapshot membership at an ordinary query's current numeric rank. */
+  async rankCoverage(options: Pick<PostingSearchOptions<unknown>, 'text' | 'caseSensitive'> &
+    Pick<PostingTermOptions, 'maxCursorSteps' | 'signal' | 'onProgress'>
+  ): Promise<(id: string, tier: number) => Promise<boolean>> {
+    checkPostingQueryLength(options.text);
+    const { signal, maxCursorSteps = 1000000 } = options;
+    signal?.throwIfAborted(); await this.open(); signal?.throwIfAborted();
+    const phrase = options.caseSensitive ? options.text.normalize('NFC').trim() : foldPostingText(options.text);
+    const lookup = options.caseSensitive ? lowercasePostingText(phrase) : phrase;
+    const words = lookup.split(/\s+/u).filter(Boolean), matchingWords = phrase.split(/\s+/u).filter(Boolean);
+    if (words.length > 32) throw new Error('POSTING_QUERY_TOO_LONG');
+    const gramTerms = new Set<string>();
+    for (const word of words) {
+      const length = Array.from(word).length;
+      if (length >= 2) for (const gram of postingGrams(word, Math.min(3, length))) gramTerms.add(gram);
+      else if (/^\p{S}$/u.test(word)) gramTerms.add('g1|' + word);
+    }
+    if (words.length > 1 && (!gramTerms.size || options.caseSensitive && matchingWords.every(word => ordinaryPostingCharacter.test(word))))
+      throw new Error('POSTING_QUERY_TOO_SHORT');
+    const extra = Boolean(options.caseSensitive && this.directory.at(-1)?.[0].startsWith(caseSensitivePostingPrefix));
+    const tiers = createPostingTiers(this.manifest.kinds, ordinaryPostingCharacter.test(phrase));
+    let steps = 0, lastYield = 0;
+    const ceiling = new Error('POSTING_CURSOR_LIMIT');
+    const tick = () => {
+      signal?.throwIfAborted(); if (steps >= maxCursorSteps) throw ceiling;
+      options.onProgress?.(steps + 1); steps++;
+    };
+    const pause = async () => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      signal?.throwIfAborted(); lastYield = steps;
+    };
+    const checkpoint = () => {
+      signal?.throwIfAborted(); if (steps - lastYield >= 256) return pause();
+    };
+    const compose = async (groups: readonly (readonly PostingTerm[])[]) => {
+      if (!groups.length || groups.some(group => !group.length)) return emptyCursor();
+      const streams: { size: number; cursor: Cursor }[] = [];
+      for (const group of groups) streams.push(await this.cooperativeCursor(group, tick, checkpoint, pause));
+      streams.sort((a, b) => a.size - b.size);
+      return streams.length === 1 ? streams[0]!.cursor : new IntersectionCursor(streams.map(({ cursor }) => cursor), tick);
+    };
+    let wordGroups: Promise<PostingTerm[][]> | undefined;
+    const prefixes = () => wordGroups ??= this.prefixMany([...new Set(words)], extra);
+    type Plan = { groups: readonly (readonly PostingTerm[])[]; cursor: Cursor; last: number };
+    const plans = new Map<number, Promise<Plan>>();
+    const planFor = async (number: number): Promise<Plan> => {
+      const tier = tiers[number]!;
+      let groups: readonly (readonly PostingTerm[])[];
+      if (tier.stage === 'exact') groups = [await this.exact(postingNameKey(tier.kind, lookup), extra)];
+      else if (tier.stage === 'prefix') {
+        try { groups = [await this.prefix(postingNameKey(tier.kind, lookup), extra)]; }
+        catch (error) {
+          if (!this.matchedTermLimitError || error !== this.matchedTermLimitError) throw error;
+          groups = await prefixes();
+        }
+      } else if (tier.stage === 'word-prefix') groups = await prefixes();
+      else groups = await this.exactMany([...gramTerms], extra);
+      return { groups, cursor: await compose(groups), last: -1 };
+    };
+    return async (id, tier) => {
+      signal?.throwIfAborted();
+      if (!phrase || !tiers[tier]) return false;
+      const { ordinal } = await this.rankPosition(tier, id);
+      signal?.throwIfAborted();
+      if (ordinal < 0) return false;
+      const actual = await this.objectIds([ordinal]); signal?.throwIfAborted();
+      if (actual[0] !== id) return false;
+      let pending = plans.get(tier);
+      if (!pending) { pending = planFor(tier); plans.set(tier, pending); }
+      const plan = await pending;
+      // Source callbacks may reorder a requested batch. Never interpret a
+      // monotone cursor already beyond a backward target as proof of absence.
+      if (ordinal < plan.last) plan.cursor = await compose(plan.groups);
+      plan.last = ordinal;
+      const found = await plan.cursor.seek(ordinal); signal?.throwIfAborted();
+      return found === ordinal;
+    };
+  }
+
   /**
    * Exact-key unions within groups, minimum overlap across groups (default: all).
    * Native candidate IDs require caller-owned current-source admission.
@@ -1219,6 +1326,7 @@ export class PostingReader {
     const tick = () => {
       signal?.throwIfAborted();
       if (stats.cursorSteps >= maxCursorSteps) throw ceiling;
+      options.onProgress?.(stats.cursorSteps + 1);
       stats.cursorSteps++;
     };
     signal?.throwIfAborted();
@@ -1235,41 +1343,17 @@ export class PostingReader {
     }
     let lastYield = 0;
     const pause = async () => {
-      options.onProgress?.(stats.cursorSteps);
       await new Promise<void>((resolve) => setImmediate(resolve));
       signal?.throwIfAborted(); lastYield = stats.cursorSteps;
     };
-    // The ordinary local-membership optimizer may scan many disjoint candidates
-    // within one seek. Optional iteration instead composes checkpointed primitive
-    // cursors so both empty intersections and wide unions can yield during seek.
-    const cooperativeCursor = async (entries: readonly PostingTerm[]) => {
-      let cursors: Cursor[] = [], leaves: Cursor[] = [], size = 0;
-      for (const entry of entries) {
-        const leaf = this.listCursor(entry, tick);
-        size += entry.length === 2 ? 1 : entry[1];
-        leaves.push({ peek: () => leaf.peek(), seek: async (target) => {
-          if (stats.cursorSteps - lastYield >= 256) await pause();
-          signal?.throwIfAborted(); return leaf.seek(target);
-        } });
-        if (leaves.length === 256) {
-          cursors.push(new UnionCursor(leaves, tick)); leaves = []; await pause();
-        }
-      }
-      if (leaves.length) cursors.push(leaves.length === 1 ? leaves[0]! : new UnionCursor(leaves, tick));
-      // Bound heap construction too when callers explicitly permit many keys.
-      while (cursors.length > 256) {
-        const parents: Cursor[] = [];
-        for (let start = 0; start < cursors.length; start += 256) {
-          parents.push(new UnionCursor(cursors.slice(start, start + 256), tick)); await pause();
-        }
-        cursors = parents;
-      }
-      return { size, cursor: !cursors.length ? emptyCursor() : cursors.length === 1 ? cursors[0]! : new UnionCursor(cursors, tick) };
+    const checkpoint = () => {
+      signal?.throwIfAborted();
+      if (stats.cursorSteps - lastYield >= 256) return pause();
     };
     let batch: number[] = [];
     try {
       const streams: { size: number; cursor: Cursor }[] = [];
-      for (const group of groups) streams.push(await cooperativeCursor(group));
+      for (const group of groups) streams.push(await this.cooperativeCursor(group, tick, checkpoint, pause));
       if (minimumGroups === groups.length) {
         streams.sort((a, b) => a.size - b.size);
         const cursor = streams.length === 1 ? streams[0]!.cursor : new IntersectionCursor(streams.map(({ cursor }) => cursor), tick);

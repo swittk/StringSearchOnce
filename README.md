@@ -329,9 +329,9 @@ ties use the best participating kind. Fuzzy hits have `stage: 'fuzzy'`,
 nonpaged ordinary result already fills the limit. `'always'` evaluates fuzzy
 candidates in that case too; `'off'` uses only ordinary retrieval.
 An empty query returns no rows and does not load the sidecar. Zero-edit requests
-also skip fuzzy nomination when ordinary substring coverage already contains
-every possible match; single-character and unsupported short multiword inputs
-retain their additional fuzzy coverage.
+can still use fuzzy retrieval: a current name edit can promote an indexed match
+to an ordinary tier absent from the snapshot. Use `activation: 'off'` for explicit
+ordinary-only retrieval.
 
 ### Work, memory and cancellation
 
@@ -347,7 +347,8 @@ Search defaults are 10 results, 64 sources per batch, 10,000 source candidates,
 1,000,000 cursor steps, 1,000,000 trie states, 30,000 term keys and 20,000,000 edit
 cells. Configure `limit`, `batchSize`, `maxSourceCandidates`,
 `maxCursorSteps`, `maxStates`, `maxTermKeys` and `maxEditCells` explicitly
-when needed. Source and cursor budgets span ordinary and fuzzy work.
+when needed. Source and cursor budgets span ordinary and fuzzy work, including
+snapshot coverage checks for current ordinary ranks.
 
 Results report work counters, `complete` and `reasons`. A reached work ceiling
 returns `complete: false`; its partial matches are not a guaranteed global
@@ -374,7 +375,10 @@ ordinary page performs fuzzy lookahead so a subsequent cursor can reach fuzzy
 rows. Denied or stale rows do not prove that another page exists.
 
 Fuzzy ranking uses every admitted current candidate before taking a page; it
-does not stop at a snapshot-distance boundary. Keep the source view stable
+does not stop at a snapshot-distance boundary. A row is excluded as ordinary only
+when the snapshot nominates it at its current best ordinary tier. A row reached
+through an unchanged indexed name can therefore remain a fuzzy hit after another
+name is edited to an exact match. Keep the source view stable
 across pages, or include a source revision in `scopeKey` and restart after
 rank-changing edits. Rechecking sources removes stale matches but cannot
 discover newly introduced names absent from the indexed snapshot. Rebuild and
