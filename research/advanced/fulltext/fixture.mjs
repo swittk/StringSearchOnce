@@ -13,14 +13,14 @@ export const topics = [
   { en: ['bicycle', 'brake'], th: ['จักรยาน', 'เบรก'] },
 ];
 const filler = ['study', 'sample', 'report', 'observed', 'measure', 'result', 'review', 'method', 'change', 'process'];
-export function makeCorpus(count) {
+export function makeCorpus(count, { sections = 1 } = {}) {
   const rows = [];
   for (let i = 0; i < count; i++) {
     const topic = i % topics.length, secondary = (topic + 3 + i % 5) % topics.length;
     const main = topics[topic], other = topics[secondary], language = Math.floor(i / topics.length) % 4;
     const title = language === 0 ? main.th.join('') + 'รายงาน' : main.en.join(' ') + ' study';
     const pieces = [];
-    const cycles = 3 + (Math.floor(i / 7) % 12);
+    const cycles = (3 + (Math.floor(i / 7) % 12)) * sections;
     for (let j = 0; j < cycles; j++) {
       const pair = j % 5 === 4 ? other : main;
       pieces.push(language === 0 || (language === 1 && j % 2) ? pair.th.join('') : pair.en.join(' '));

@@ -65,6 +65,7 @@ for (const text of phrases) {
 }
 await compare(generated, queryCases, 'whitespace');
 await compare(makeCorpus(600), queries);
+await compare(makeCorpus(30, { sections: 10 }), queries);
 
 const current = new Map(rows.map(row => [row.id, row]));
 current.delete('a'); // Deleted or access-denied records never reach final results.
