@@ -1247,11 +1247,16 @@ export class PostingReader {
   /** Optional cursors cooperate inside empty intersections and wide unions. */
   private async cooperativeCursor(
     entries: readonly PostingTerm[], tick: () => void,
-    checkpoint: () => Promise<void> | undefined, pause: () => Promise<void>
+    checkpoint: () => Promise<void> | undefined, pause: () => Promise<void>, signal?: AbortSignal
   ): Promise<{ size: number; cursor: Cursor }> {
     let cursors: Cursor[] = [], leaves: Cursor[] = [], size = 0;
     for (const entry of entries) {
-      const leaf = this.listCursor(entry, tick);
+      const firstDescriptor = entry.length === 2 ? 0 : entry[2];
+      // A descriptor await can resume into another descriptor or chunk access.
+      // Guard the optional cursor's accesses without cancelling shared reads.
+      const leaf = new ListCursor(entry,
+        (index) => { signal?.throwIfAborted(); return this.readDescriptor(firstDescriptor + index); },
+        (chunk) => { signal?.throwIfAborted(); return this.readChunk(chunk); }, tick);
       size += entry.length === 2 ? 1 : entry[1];
       leaves.push({ peek: () => leaf.peek(), seek: async (target) => {
         const pending = checkpoint(); if (pending) await pending;
@@ -1315,7 +1320,7 @@ export class PostingReader {
     const compose = async (groups: readonly (readonly PostingTerm[])[]) => {
       if (!groups.length || groups.some(group => !group.length)) return emptyCursor();
       const streams: { size: number; cursor: Cursor }[] = [];
-      for (const group of groups) streams.push(await this.cooperativeCursor(group, tick, checkpoint, pause));
+      for (const group of groups) streams.push(await this.cooperativeCursor(group, tick, checkpoint, pause, signal));
       streams.sort((a, b) => a.size - b.size);
       return streams.length === 1 ? streams[0]!.cursor : new IntersectionCursor(streams.map(({ cursor }) => cursor), tick);
     };
@@ -1367,6 +1372,7 @@ export class PostingReader {
   ): AsyncGenerator<readonly string[], PostingTermStats> {
     const { batchSize = 64, maxCursorSteps = 1000000, minimumGroups = keys.length, signal } = options;
     const stats = { cursorSteps: 0, complete: true };
+    signal?.throwIfAborted();
     if (!keys.length) return stats;
     const ceiling = new Error('POSTING_CURSOR_LIMIT');
     const tick = () => {
@@ -1375,7 +1381,6 @@ export class PostingReader {
       options.onProgress?.(stats.cursorSteps + 1);
       stats.cursorSteps++;
     };
-    signal?.throwIfAborted();
     await this.open();
     const groups: PostingTerm[][] = [];
     for (const group of keys) {
@@ -1399,7 +1404,7 @@ export class PostingReader {
     let batch: number[] = [];
     try {
       const streams: { size: number; cursor: Cursor }[] = [];
-      for (const group of groups) streams.push(await this.cooperativeCursor(group, tick, checkpoint, pause));
+      for (const group of groups) streams.push(await this.cooperativeCursor(group, tick, checkpoint, pause, signal));
       if (minimumGroups === groups.length) {
         streams.sort((a, b) => a.size - b.size);
         const cursor = streams.length === 1 ? streams[0]!.cursor : new IntersectionCursor(streams.map(({ cursor }) => cursor), tick);

@@ -162,3 +162,99 @@ test('coverage ID positioning stops before the next binary-search page after abo
   assert.equal(await fresh('a', 0), true);
   assert.deepEqual(reads, [[2], [1], [0]], 'the completed midpoint page remains reusable');
 });
+
+
+test('optional cursor cancellation stops descriptor-to-chunk and chunk-to-ID continuations', async () => {
+  const rows = [row('a', 'cat'), row('b', 'cat')];
+  const built = generation(rows, { chunkIds: 2, idsPerPage: 1 });
+  for (const consumer of ['batches', 'coverage']) for (const abortKind of ['descriptors', 'postings']) {
+    const controller = new AbortController(), reason = new Error(consumer + ':' + abortKind);
+    const reads = new Map();
+    const reader = new PostingReader(built.manifest, { async readPages(_generation, kind, pages) {
+      reads.set(kind, (reads.get(kind) ?? 0) + pages.length);
+      if (kind === abortKind && !controller.signal.aborted) controller.abort(reason);
+      await new Promise(resolve => setImmediate(resolve));
+      return pagesFor(built, kind, pages);
+    } });
+    if (consumer === 'batches') {
+      const iterator = reader.termIdBatches([['w|cat']], { batchSize: 1, signal: controller.signal });
+      assert.deepEqual((await iterator.next()).value, ['a'], 'the lexicon supplies the first ordinal');
+      assert.equal(reads.get('descriptors') ?? 0, 0);
+      await assert.rejects(iterator.next(), error => error === reason);
+      assert.equal(reads.get('ids'), 1, 'no second ID page starts after cancellation');
+    } else {
+      const covered = await reader.rankCoverage({ text: 'cat', signal: controller.signal });
+      await assert.rejects(covered('b', 0), error => error === reason);
+    }
+    assert.equal(reads.get('descriptors'), 1);
+    assert.equal(reads.get('postings') ?? 0, abortKind === 'descriptors' ? 0 : 1);
+    const fresh = await reader.rankCoverage({ text: 'cat' });
+    assert.equal(await fresh('b', 0), true, 'a fresh request reuses completed shared reads');
+  }
+});
+
+test('optional descriptor binary search stops before another descriptor page after abort', async () => {
+  const rows = Array.from({ length: 8 }, (_, i) => row('doc-' + i, 'cat'));
+  const built = generation(rows, { chunkIds: 2, pageBytes: 24, idsPerPage: 1 });
+  assert.equal(built.manifest.descriptorsPerPage, 1);
+  const controller = new AbortController(), reason = new Error('stop descriptor search');
+  const descriptors = []; let postingReads = 0;
+  const reader = new PostingReader(built.manifest, { async readPages(_generation, kind, pages) {
+    if (kind === 'descriptors') {
+      descriptors.push(...pages);
+      if (!controller.signal.aborted) controller.abort(reason);
+    }
+    if (kind === 'postings') postingReads += pages.length;
+    await new Promise(resolve => setImmediate(resolve));
+    return pagesFor(built, kind, pages);
+  } });
+  const covered = await reader.rankCoverage({ text: 'cat', signal: controller.signal });
+  await assert.rejects(covered('doc-5', 0), error => error === reason);
+  assert.equal(descriptors.length, 1); assert.equal(postingReads, 0);
+  const fresh = await reader.rankCoverage({ text: 'cat' });
+  assert.equal(await fresh('doc-5', 0), true);
+});
+
+test('a cancelled optional cursor preserves a descriptor read shared by another consumer', async () => {
+  const built = generation([row('a', 'cat'), row('b', 'cat')], { chunkIds: 2, idsPerPage: 1 });
+  const controller = new AbortController(), reason = new Error('cancel one descriptor consumer');
+  let release, entered, descriptorReads = 0, postingReads = 0;
+  const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const reader = new PostingReader(built.manifest, { async readPages(_generation, kind, pages) {
+    if (kind === 'descriptors') { descriptorReads += pages.length; entered(); await gate; }
+    if (kind === 'postings') postingReads += pages.length;
+    return pagesFor(built, kind, pages);
+  } });
+  const cancelled = reader.termIdBatches([['w|cat']], { batchSize: 1, signal: controller.signal });
+  const survivor = reader.termIdBatches([['w|cat']], { batchSize: 1 });
+  assert.deepEqual((await cancelled.next()).value, ['a']);
+  assert.deepEqual((await survivor.next()).value, ['a']);
+  const rejected = assert.rejects(cancelled.next(), error => error === reason);
+  await started;
+  const next = survivor.next();
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort(reason); release();
+  await rejected;
+  assert.deepEqual((await next).value, ['b']);
+  assert((await survivor.next()).done);
+  assert.equal(descriptorReads, 1); assert.equal(postingReads, 1);
+  const fresh = [];
+  for await (const batch of reader.termIdBatches([['w|cat']])) fresh.push(...batch);
+  assert.deepEqual(fresh, ['a', 'b']);
+  assert.equal(descriptorReads, 1); assert.equal(postingReads, 1);
+});
+
+test('empty optional enumeration honors pre-abort and otherwise avoids opening the reader', async () => {
+  const built = generation([row('a', 'cat')]);
+  let reads = 0;
+  const reader = new PostingReader(built.manifest, { async readPages(_generation, kind, pages) {
+    reads += pages.length; return pagesFor(built, kind, pages);
+  } });
+  const controller = new AbortController(), reason = new Error('already cancelled');
+  controller.abort(reason);
+  await assert.rejects(reader.termIdBatches([], { signal: controller.signal }).next(), error => error === reason);
+  assert.deepEqual(await reader.termIdBatches([], { signal: new AbortController().signal }).next(),
+    { done: true, value: { cursorSteps: 0, complete: true } });
+  assert.equal(reads, 0); assert.equal(reader.counters.cursorSteps, 0);
+});
