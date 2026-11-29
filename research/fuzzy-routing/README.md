@@ -1,0 +1,65 @@
+# Native gram routing experiment
+
+This branch compares the reviewed fuzzy reader with two research-only routing
+policies. Production source remains unchanged by the experiment: the runner
+compiles a checked one-site substitution into temporary bundles.
+
+| Policy | Native grams outside the original infix route |
+| --- | --- |
+| Baseline | Never |
+| Cold gram first | Try a necessary filter until the reader starts loading its sidecar |
+| Always gram first | Try that filter even after the sidecar is resident |
+
+The existing source verifier, ordinary-first ordering, pagination, budgets and
+current-rank coverage checks are shared by all three bundles. An absent positive
+gram bound falls back to the original route. Preserved-case queries also keep
+the original route, because lowercase expansion does not preserve edit radius.
+
+## Necessary bounds and a rejected shortcut
+
+For width `q`, one Levenshtein edit destroys at most `q` query grams; one OSA
+adjacent transposition destroys at most `q + 1`. A query with `G` distinct grams
+and radius `r` therefore requires at least `G - r * cost` surviving grams.
+The bound applies to whole names, tokens and matching prefixes as well as
+infix windows. A nonpositive bound proves nothing.
+
+Multiword nomination needs a further distinction. The existing trie nominates
+each word with radius `r`, then checks the sum of current-source edit costs.
+To preserve those nominations, the candidate sums
+`max(0, G_i - r * cost)` over words with a positive individual bound. Grams
+belonging to different query words stay separate, including duplicates:
+one source occurrence can satisfy repeated query words. There are no grams
+across query-word boundaries.
+
+The stronger bound `sum(G_i) - r * cost` is valid for a total-radius match
+in an unchanged snapshot, but it is **not a transparent current-source
+optimization**. The executable regression uses an old row with names
+`abcdefgh` and `ijklmnop`, a query `abcdzfgh ijklznop` at radius one,
+and a newly added current alias `ijklznop`. The unchanged old names
+still nominate both words separately; the current total cost is one.
+The aggressive aggregate control nominates no row. The baseline and both
+conservative candidates return the row. The rejected control remains
+available as `snapshotAggregatePlan` for that explicit experiment only.
+
+## Reproduce
+
+Use the repository's development dependencies:
+
+```sh
+npm ci
+node research/fuzzy-routing/verify.mjs
+```
+
+The verifier contains an independent recursive edit oracle; it does not import
+the production edit recurrence. Its initial qualification covers 172 queries,
+44 rows and 1,548 searches across three policies and fresh, warm, and explicitly
+opened readers. It includes repeated grams and words, cross-name matching,
+OSA/Levenshtein, short queries, final-word prefixes, Unicode/case behavior,
+and the changed-source regression. These are generated correctness fixtures,
+not relevance judgments.
+
+The runner records source hashes and compiler/runtime versions. Raw execution
+receipts should be stored outside the repository. The comparison harness
+measures cold and resident behavior on the same deterministic three-name
+catalog, including source amplification and explicit incomplete results.
+No production promotion or latency claim follows from the small oracle run.
