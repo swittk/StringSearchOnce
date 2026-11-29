@@ -11,6 +11,19 @@ token-position section with packed readers for full text. Each solves a differen
 matching contract. The measurements also expose meaningful limits; these are
 investigative implementations, not shipping APIs.
 
+## Follow-up qualification
+
+The initial comparisons below use generated corpora. Subsequent work is kept
+separate so these measurements are not mistaken for new real-corpus evidence:
+
+- [Optional fuzzy production qualification](../qualification/README.md), with
+  [draft PR #8](https://github.com/swittk/StringSearchOnce/pull/8).
+- [Real multilingual FTS study](https://github.com/swittk/StringSearchOnce/tree/research/multilingual-fts-20261129/research/real-fulltext),
+  including the complete Thai corpus, balanced six-language scaling sets and
+  exact-token established-engine controls.
+- [Fuzzy routing controls](https://github.com/swittk/StringSearchOnce/tree/research/fuzzy-routing-20261129),
+  which remain investigative and are not part of the feature PR.
+
 ## Coverage and decisions
 
 | Level | Implemented comparisons | Candidate to retain |

@@ -1,0 +1,150 @@
+# Fuzzy production qualification
+
+The optional feature is proposed in [draft PR #8](https://github.com/swittk/StringSearchOnce/pull/8).
+It is separate from the earlier [candidate comparisons](../advanced/fuzzy/README.md).
+The package version remains 0.1.4; no merge or release is implied by this report.
+The current reviewed candidate is `3df57903a96a09bdf9d0d91d44aa0f663ed69752`.
+Use the feature branch's README for the public API and exact limits.
+
+## What was promoted for review
+
+- Separate `stringsearchonce/fuzzy` entrypoint, packed Unicode trie and independent native-reader caches.
+- Whole-name/token, prefix, infix and multiword contracts; Levenshtein or adjacent-transposition OSA distance.
+- Ordinary tiers first, then verified fuzzy ranks. Activation can be underfilled, always or off.
+- Raw NFC and folded trie profiles: case-sensitive matching cannot safely rely on the same folded edit radius.
+- Current-source and eligibility checks before results count toward the limit.
+- Generation/query/scope-bound signed cursors, explicit incomplete results at work ceilings, and cooperative cancellation.
+
+Keyboard, phonetic and transliteration rules remain outside scope. Optional
+Unicode equivalences remain research policies. Fuzzy multiword matching is not
+a positional phrase query.
+
+## Ordinary search remains separate
+
+Native ordinary building, ranking and lookup loops were not replaced.
+Ordinary imports do not import fuzzy. New cursor/coverage helpers are used by
+optional paths. Fuzzy has independent posting caches.
+
+The paired comparison used released baseline
+`28099177afc789b322c203d33673b2668390c31f` and initial feature
+`f0f3731fbcdc49fb273cdb19223fe201bd982963`, Node 20.11.1 / ICU 73.2.
+Later fixes changed optional methods and wrappers, not ordinary lookup loops.
+Two generated 100,000-row profiles used memory and actual file adapters, five
+AB/BA trials, 150 fresh-reader samples and 750 warm samples per side/adapter/profile.
+Sources were resident Maps; fresh reader does not mean physical-cold storage.
+
+Ordinary pages were byte-identical. Every paired query preserved result order,
+page/source I/O and cursor counts, including matching work-limit failures.
+
+| Profile and adapter | Baseline warm p50 / p95 ms | Candidate warm p50 / p95 ms |
+| --- | ---: | ---: |
+| Repeated catalog, file | 0.0922 / 0.5970 | 0.0909 / 0.5845 |
+| Repeated catalog, memory | 0.1207 / 0.6691 | 0.1187 / 0.6803 |
+| Diverse names, file | 0.1615 / 38.9112 | 0.1619 / 37.9635 |
+| Diverse names, memory | 0.1721 / 38.1344 | 0.1770 / 38.7868 |
+
+Ordinary pages occupied 1,418,834 bytes for the catalog and 10,240,549 for diverse
+names. Small timing differences do not establish a speed improvement.
+
+## Shared CPU is still shared
+
+A separate-process pressure probe scheduled 100 ordinary requests at 5 ms
+intervals over 100,000 two-name generated rows. Sources/pages were resident.
+Queue delay and service time were recorded separately. Imports/builds happened
+outside measurement. Plain mode did not import fuzzy; idle mode loaded it
+without concurrent queries; active mode ran bounded fuzzy work; cold mode
+overlapped the first sidecar load.
+
+| Mode | Ordinary queue-delay p95 ms |
+| --- | ---: |
+| Plain ordinary | 2.48 |
+| Fuzzy loaded but idle | 2.79 |
+| Concurrent bounded fuzzy work, initial run | 17.34 |
+| Concurrent first sidecar load, initial run | 90.02 |
+| Concurrent bounded fuzzy work, cooperative repeat | 16.50 |
+| Concurrent first sidecar load, cooperative repeat | 83.21 |
+
+This is a pressure probe, not a throughput benchmark or SLA. The cooperative
+repeat used `06859c7`, before final review fixes. Timer quantization can produce
+slightly negative raw scheduling jitter; positive p95 values are shown above.
+This fixture's sidecar was 29,109,603 compressed bytes. RSS changes around the
+build include garbage collection and do not isolate reader retention.
+
+Optionality avoids charging ordinary callers for fuzzy indexing/query work.
+Enabled fuzzy queries on a shared event loop can still delay those callers.
+Prewarming and application-specific ceilings matter. Worker/process isolation
+is an application choice, not machinery added to the generic package.
+
+## Correctness and full review
+
+At the current candidate, 99 package checks pass locally on Node 20.11.1.
+[CI run 46267647590](https://github.com/swittk/StringSearchOnce/actions/runs/46267647590)
+passes Node 18.18.0, 20.5.0 and 22.
+
+Independent checks cover 190 search-oracle cases, callback/abort ownership,
+generation switching, immutable pages, stale-source admission, pagination and
+ceilings. A separate coverage audit compared 4,700 probes with actual ordinary
+retrieval across 100 queries, both case profiles, Unicode expansion keys and
+reordered source callbacks. Twenty paging cases cover alias promotion/new exact
+current names.
+
+The first full CodeRabbit review raised seven findings. All were reproduced,
+fixed and covered by regressions.
+
+| Finding | Resolution |
+| --- | --- |
+| Cancellation promise too broad | Document ordinary metadata-enumeration limits |
+| Aborted waiter could leave shared load rejection unobserved | Attach settlement handlers before rejecting waiter |
+| Long kind made cursor exceed its own read limit | Reuse native numeric tier/ordinal pagination |
+| Exact-fit source ceiling incorrectly incomplete | Reuse native exhaustion lookahead |
+| Newly exact current name hid valid fuzzy anchor | Check snapshot coverage at current ordinary tier |
+| Pruned trie edges skipped cooperative yields | Check edit-cell threshold after every computed row |
+| Abort during ID read could still yield batch | Recheck signal after ID resolution |
+
+The builder-memory observation was also addressed: little-endian typed arrays
+now view the final serialized buffer directly. Before/after manifests and pages
+matched on empty input, Unicode and kind counts across mask boundaries.
+Structural copy removal is not a measured process-peak reduction.
+
+A second full review was requested on the current head and remains pending at
+this checkpoint. A bot acknowledgment is not a completed clean review.
+
+## Source and scale limits
+
+Source checks remove deleted, denied and no-longer-matching rows. They cannot
+discover every new name in an old index. An unchanged snapshot anchor can
+nominate a row whose current name became exact. Coverage therefore follows its
+current best ordinary tier. The zero-edit shortcut was removed: radius zero
+can require the sidecar under this contract.
+
+An earlier 100,000-row three-name diverse fixture produced 54,295,128 compressed
+and 150,938,060 decoded trie bytes, alongside 10,231,423 ordinary bytes.
+Broad queries can hit source ceilings and remain incomplete. Final-head timings
+and routing alternatives are recorded on the
+[routing research branch](https://github.com/swittk/StringSearchOnce/tree/research/fuzzy-routing-20261129)
+when complete. Earlier zero-edit no-load timings are obsolete.
+
+## Reproduce
+
+Build baseline and feature checkouts using their prescribed Node version.
+Pass absolute module paths; put generated output outside checkouts.
+
+```sh
+node --expose-gc research/qualification/ordinary-compare.mjs \
+  /path/to/baseline/dist/index.js /path/to/feature/dist/index.js \
+  /path/to/baseline/bench/fixture.mjs /path/to/results/catalog 100000 catalog
+
+node --expose-gc research/qualification/ordinary-compare.mjs \
+  /path/to/baseline/dist/index.js /path/to/feature/dist/index.js \
+  /path/to/baseline/bench/fixture.mjs /path/to/results/diverse 100000 diverse
+
+node --expose-gc research/qualification/fuzzy-pressure.mjs \
+  /path/to/feature/dist/index.js /path/to/feature/dist/fuzzy.js plain 100000 100 5
+
+node research/qualification/paired-generations.mjs \
+  /path/to/feature/dist/index.js /path/to/feature/dist/fuzzy.js
+```
+
+Run pressure modes `plain`, `idle`, `active`, `cold` in separate processes.
+Do not overlap timed comparisons. The generation helper checks paired rebuilds,
+eligibility, stale/new names and cursor-generation boundaries.
