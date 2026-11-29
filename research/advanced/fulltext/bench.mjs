@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { buildIndex, TextReader, fileStore, memoryStore, restoreIndex, tokenize } from './index.mjs';
 import { PackedTextReader } from './packed.mjs';
+import { buildChunkedIndex } from './chunked.mjs';
 import { makeCorpus, queries } from './fixture.mjs';
 
 const [command = 'bench', countText = '10000', variant = 'positions', directory = '.', adapter = 'file'] = process.argv.slice(2);
@@ -23,14 +24,17 @@ let sourceBytes = 0;
 for (const row of rows) sourceBytes += Buffer.byteLength(row.title) + Buffer.byteLength(row.body);
 const byId = new Map(rows.map(row => [row.id, row])), sourceOffsets = new Map();
 const sourceFile = join(directory, 'sources-' + count + '-' + variant + '.jsonl');
-const writeFd = openSync(sourceFile, 'w'); let sourceOffset = 0;
+const writeFd = openSync(sourceFile, 'w'), corpusHasher = createHash('sha256'); let sourceOffset = 0, hashedRows = 0;
+corpusHasher.update('[');
 for (const row of rows) {
-  const bytes = Buffer.from(JSON.stringify(row) + '\n');
+  const serialized = JSON.stringify(row);
+  if (hashedRows++) corpusHasher.update(','); corpusHasher.update(serialized);
+  const bytes = Buffer.from(serialized + '\n');
   sourceOffsets.set(row.id, [sourceOffset, bytes.length]); let written = 0;
   while (written < bytes.length) written += writeSync(writeFd, bytes, written, bytes.length - written);
   sourceOffset += bytes.length;
 }
-closeSync(writeFd);
+closeSync(writeFd); corpusHasher.update(']'); const corpusHash = corpusHasher.digest('hex');
 const sourceFd = openSync(sourceFile, 'r'), sourceIO = { reads: 0, bytes: 0 };
 async function fetchSources(ids) {
   if (adapter === 'memory') return ids.map(id => byId.get(id));
@@ -44,7 +48,8 @@ async function fetchSources(ids) {
 }
 global.gc?.();
 const memoryBefore = process.memoryUsage(), cpuBefore = process.cpuUsage(), buildStart = performance.now();
-let built = buildIndex(rows, { positions, analyzer });
+const builder = variant.includes('chunked') ? buildChunkedIndex : buildIndex;
+let built = builder(rows, { positions, analyzer });
 const buildMs = performance.now() - buildStart, buildCpu = process.cpuUsage(cpuBefore), buildMemory = process.memoryUsage(), buildPeakRssKiB = process.resourceUsage().maxRSS;
 const buildStats = built.stats, metadataBytes = built.metadataBytes;
 writeFileSync(join(directory, 'metadata-' + count + '-' + variant + '.bin'), metadataBytes);
@@ -93,9 +98,9 @@ try {
       pageBytes: selected.reduce((sum, sample) => sum + sample.bytes, 0),
       sourceBytes: selected.reduce((sum, sample) => sum + sample.sourceBytes, 0) });
   }
-  const report = { base: '28099177afc789b322c203d33673b2668390c31f', implementationHash: createHash('sha256').update(readFileSync(new URL('./index.mjs', import.meta.url))).update(readFileSync(new URL('./packed.mjs', import.meta.url))).digest('hex'), count, variant, adapter, sections: variant.includes('long') ? 10 : 1,
+  const report = { base: '28099177afc789b322c203d33673b2668390c31f', implementationHash: createHash('sha256').update(readFileSync(new URL('./index.mjs', import.meta.url))).update(readFileSync(new URL('./packed.mjs', import.meta.url))).update(readFileSync(new URL('./chunked.mjs', import.meta.url))).digest('hex'), count, variant, adapter, sections: variant.includes('long') ? 10 : 1,
     node: process.version, icu: process.versions.icu, unicode: process.versions.unicode,
-    corpusHash: createHash('sha256').update(JSON.stringify(rows)).digest('hex'), sourceBytes,
+    corpusHash, sourceBytes,
     build: { ...buildStats, wallMs: buildMs, cpuMs: (buildCpu.user + buildCpu.system) / 1000,
       memoryBefore, memoryAfter: buildMemory, retainedBeforeQueries, peakRssKiB: buildPeakRssKiB },
     retainedAfterQueries: process.memoryUsage(), processPeakRssKiB: process.resourceUsage().maxRSS, cacheEstimate: reader.retained, summaries, samples,
