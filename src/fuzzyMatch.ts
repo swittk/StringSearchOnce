@@ -154,7 +154,12 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
     if (frame.edge === -1) {
       if (work.states >= work.maxStates) throw new FuzzyLimit('states');
       work.states++; work.check();
-      if (!frame.all && q.scope === 'prefix' && frame.previous![length]! <= q.radius) frame.all = true;
+      // An accepted prefix/window remains a candidate throughout its subtree.
+      // Current-source scoring still computes the final distance.
+      if (!frame.all && (
+        (q.scope === 'prefix' && frame.previous![length]! <= q.radius) ||
+        (q.scope === 'infix' && frame.best <= q.radius)
+      )) frame.all = true;
       if (frame.all || (q.scope === 'infix' ? frame.best : frame.previous![length]!) <= q.radius) {
         let text: string | undefined;
         for (let root = 0; root < (tokensOnly ? 1 : rootCount); root++) {

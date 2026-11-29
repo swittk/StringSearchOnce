@@ -677,3 +677,58 @@ test('cold-load cancellation survives an earlier listener stopping abort propaga
     signal: new AbortController().signal })), ['a']);
   assert.equal(loads, 1);
 });
+
+
+test('accepted infix subtrees skip suffix edit rows and preserve current-source scoring', async () => {
+  for (const metric of ['osa', 'levenshtein']) for (const caseSensitive of [false, true]) {
+    // Keep raw and folded spellings equal here to isolate the accepted subtree.
+    const letter = 'x';
+    const exact = fixture([row('deep', 'z' + letter + 'q'.repeat(5000))]);
+    const result = await exact.reader.search({ ...exact.request, text: letter, scope: 'infix', radius: 0,
+      metric, caseSensitive, activation: 'always', limit: 10, maxEditCells: 64, maxStates: 10000 });
+    assert(result.complete); assert.deepEqual(ids(result), ['deep']);
+    assert(result.editCells <= 64); assert(result.states > 5000);
+
+    const query = 'xy';
+    const indexed = 'zyx';
+    const current = new Map([['deep', row('deep', 'zxy')]]);
+    const fuzzy = fixture([row('deep', indexed + 'q'.repeat(5000))], current);
+    const options = { ...fuzzy.request, text: query, scope: 'infix', radius: 1,
+      metric, caseSensitive, activation: 'always', limit: 10, maxEditCells: 64, maxStates: 10000 };
+    const improved = await fuzzy.reader.search(options);
+    assert(improved.complete); assert.deepEqual(ids(improved), ['deep']);
+    assert.equal(improved.results[0].stage, 'fuzzy');
+    assert.equal(improved.results[0].distance, 0, 'current text can improve on the indexed window');
+    current.set('deep', row('deep', 'zy'));
+    const oneEdit = await fuzzy.reader.search(options);
+    assert(oneEdit.complete); assert.deepEqual(ids(oneEdit), ['deep']);
+    assert.equal(oneEdit.results[0].distance, 1, 'accepted nomination does not assign the result score');
+    current.set('deep', row('deep', 'qqqq'));
+    const rejected = await fuzzy.reader.search(options);
+    assert(rejected.complete); assert.deepEqual(ids(rejected), []);
+  }
+});
+
+test('accepted infix subtrees retain state and key ceilings and unmatched edit work', async () => {
+  const current = new Map([['deep', row('deep', 'zxy')]]);
+  const f = fixture([row('deep', 'zyx' + 'q'.repeat(5000))], current);
+  const options = { ...f.request, text: 'xy', scope: 'infix', radius: 1, activation: 'always', limit: 10,
+    maxStates: 10000, maxEditCells: 64, scopeKey: 'infix-budget', signingKey: 'example-private-signing-key' };
+  for (const [limits, reason] of [
+    [{ maxStates: 8 }, 'states'], [{ maxTermKeys: 1 }, 'termKeys'], [{ maxEditCells: 1 }, 'editCells'],
+  ]) {
+    const result = await f.reader.searchPage({ ...options, ...limits });
+    assert(!result.complete); assert(result.reasons.includes(reason));
+    assert.equal(result.nextCursor, undefined);
+    assert(result.states <= (limits.maxStates ?? 10000));
+    assert(result.editCells <= (limits.maxEditCells ?? 64));
+    assert(result.termKeys <= (limits.maxTermKeys ?? 100000));
+  }
+
+  // An accepted raw branch must not suppress edit work in its unmatched sibling.
+  const sibling = fixture([row('deep', 'zX' + 'q'.repeat(5000))]);
+  const bounded = await sibling.reader.search({ ...sibling.request, text: 'X', scope: 'infix', radius: 0,
+    caseSensitive: true, activation: 'always', maxEditCells: 64, maxStates: 10000 });
+  assert(!bounded.complete); assert(bounded.reasons.includes('editCells'));
+  assert(bounded.termKeys > 0); assert(bounded.editCells <= 64);
+});
