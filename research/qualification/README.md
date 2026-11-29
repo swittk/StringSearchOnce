@@ -3,7 +3,7 @@
 The optional feature is proposed in [draft PR #8](https://github.com/swittk/StringSearchOnce/pull/8).
 It is separate from the earlier [candidate comparisons](../advanced/fuzzy/README.md).
 The package version remains 0.1.4; no merge or release is implied by this report.
-The current candidate is `81be94aceb662dcc477a55cd673c9c0c29923cae`.
+The current candidate is `cf4d29227cae3d0880f9eb71086f40b6516cfa63`.
 Use the feature branch's README for the public API and exact limits.
 
 ## What was promoted for review
@@ -21,32 +21,49 @@ a positional phrase query.
 
 ## Ordinary search remains separate
 
-Native ordinary building, ranking and lookup loops were not replaced.
-Ordinary imports do not import fuzzy. New cursor/coverage helpers are used by
-optional paths. Fuzzy has independent posting caches. At checkpoint `81be94a`, the built ordinary ESM module grows from 96,627 to 106,001 bytes
-because the optional reader methods are present on its class. This is not a
-zero-code-size change; cold module-import cost was not separately isolated.
+Native ordinary building, ranking and result order remain in place. Ordinary
+imports do not import fuzzy, and fuzzy has independent posting caches. The
+shared exact-key helper now resolves terms from each decoded batch without
+requiring cache retention; optional readers also check cancellation before new
+I/O batches. Ordinary calls do not enable fuzzy candidate traversal.
 
-The paired comparison used released baseline
-`28099177afc789b322c203d33673b2668390c31f` and initial feature
-`f0f3731fbcdc49fb273cdb19223fe201bd982963`, Node 20.11.1 / ICU 73.2.
-Later fixes changed optional methods and wrappers, not ordinary lookup loops.
-Two generated 100,000-row profiles used memory and actual file adapters, five
+At checkpoint `cf4d292`, the built ordinary ESM module grows from 96,627 to
+107,265 bytes. This includes optional reader methods and the shared helper
+repair. Cold module-import cost was not separately isolated.
+
+The final paired comparison used released baseline
+`28099177afc789b322c203d33673b2668390c31f` and candidate
+`cf4d29227cae3d0880f9eb71086f40b6516cfa63`, Node 20.11.1 / ICU 73.2.
+This repeats the ordinary controls after the shared-helper changes. Two
+generated 100,000-row profiles used memory and actual file adapters, five
 AB/BA trials, 150 fresh-reader samples and 750 warm samples per side/adapter/profile.
 Sources were resident Maps; fresh reader does not mean physical-cold storage.
 
 Ordinary pages were byte-identical. Every paired query preserved result order,
 page/source I/O and cursor counts, including matching work-limit failures.
 
-| Profile and adapter | Baseline warm p50 / p95 ms | Candidate warm p50 / p95 ms |
+Warm readers:
+
+| Profile and adapter | Baseline p50 / p95 ms | Candidate p50 / p95 ms |
 | --- | ---: | ---: |
-| Repeated catalog, file | 0.0922 / 0.5970 | 0.0909 / 0.5845 |
-| Repeated catalog, memory | 0.1207 / 0.6691 | 0.1187 / 0.6803 |
-| Diverse names, file | 0.1615 / 38.9112 | 0.1619 / 37.9635 |
-| Diverse names, memory | 0.1721 / 38.1344 | 0.1770 / 38.7868 |
+| Repeated catalog, file | 0.1071 / 0.6135 | 0.1110 / 0.6719 |
+| Repeated catalog, memory | 0.1282 / 0.6856 | 0.1254 / 0.6829 |
+| Diverse names, file | 0.1597 / 39.1062 | 0.1490 / 38.7270 |
+| Diverse names, memory | 0.2114 / 39.3656 | 0.1931 / 40.1048 |
+
+Fresh readers, with OS caches retained:
+
+| Profile and adapter | Baseline p50 / p95 ms | Candidate p50 / p95 ms |
+| --- | ---: | ---: |
+| Repeated catalog, file | 4.8350 / 10.0414 | 4.9101 / 10.8959 |
+| Repeated catalog, memory | 2.8635 / 5.8776 | 2.9180 / 5.3532 |
+| Diverse names, file | 17.9356 / 68.0252 | 18.0271 / 69.1762 |
+| Diverse names, memory | 13.1515 / 61.2698 | 12.4511 / 62.4598 |
 
 Ordinary pages occupied 1,418,834 bytes for the catalog and 10,240,549 for diverse
-names. Small timing differences do not establish a speed improvement.
+names. Timing differences are mixed across profiles and adapters; this run does
+not establish zero overhead or a general speed improvement. The separate
+zero-retention control below verifies the intended page-read reduction.
 
 ## Shared CPU is still shared
 
@@ -79,8 +96,8 @@ is an application choice, not machinery added to the generic package.
 
 ## Correctness and full review
 
-At the current candidate, all 103 package checks pass locally on Node 20.11.1 and in
-[CI run 46270189127](https://github.com/swittk/StringSearchOnce/actions/runs/46270189127)
+At the current candidate, all 110 package checks pass locally on Node 20.11.1 and in
+[CI run 46276812232](https://github.com/swittk/StringSearchOnce/actions/runs/46276812232)
 on Node 18.18.0, 20.5.0 and 22.
 
 Independent checks cover 190 search-oracle cases, callback/abort ownership,
@@ -90,9 +107,20 @@ retrieval across 100 queries, both case profiles, Unicode expansion keys and
 reordered source callbacks. Twenty paging cases cover alias promotion/new exact
 current names.
 
-Two full CodeRabbit reviews have examined the entire feature PR. The review loop
-is still active; final fixes and reviewer dispositions are tracked in the PR.
-This checkpoint is not a claim of a clean final-head review.
+Three full CodeRabbit reviews have examined the entire feature PR. The latest
+findings have been fixed in `3eb3736` and `cf4d292`, and targeted reviewer
+verification is complete: all 17 inline threads are resolved and the outside-diff
+exact-key finding is accepted as addressed. The next complete final-head review
+remains pending; this checkpoint is not a claim of a clean final-head review.
+
+The shared-helper differential adds 285 ordinary result/order/budget cases,
+84 grouped-term cases, 36 coverage cases and eight cancellation/shared-read
+pairs. With caching disabled, 26 distinct lexicon pages require 26 reads instead
+of 52, with at most four pages per storage call. Cancelling during the first
+batch stops later exclusive lexicon/ID reads; active requests sharing those
+reads and subsequent retries remain usable. Shared-load regressions cover
+surviving waiters, failure after all waiters cancel, and synchronous abort-listener
+reentry without a duplicate fill.
 
 The builder now writes little-endian typed-array views directly into the final
 serialized buffer. Before/after manifests and pages matched on empty input,
@@ -135,7 +163,7 @@ gram route avoids loading the sidecar for eligible cold queries, but can greatly
 amplify source/cursor work once warm. Routing that changes with cache state can
 also change valid changed-source results; neither policy was silently promoted.
 
-## Final matcher follow-up
+## Bounded matcher follow-up
 
 A focused comparison rebuilt `3df5790` and `81be94a` against the same 100,000-row
 paired index, preloaded both readers, and alternated 11 repetitions for each of
@@ -143,7 +171,7 @@ six cases: 132 timed samples. IDs, reasons, completeness and work counters
 matched in every pair. Long-title stress cases used 100,000 ASCII or
 supplementary code points in current-source names.
 
-| Current-source case | Before median ms | Final candidate median ms |
+| Current-source case | `3df5790` median ms | `81be94a` median ms |
 | --- | ---: | ---: |
 | Long ASCII, whole | 4.28 | 2.09 |
 | Long ASCII, prefix | 6.16 | 1.79 |

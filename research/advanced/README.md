@@ -24,6 +24,13 @@ separate so these measurements are not mistaken for new real-corpus evidence:
 - [Fuzzy routing controls](https://github.com/swittk/StringSearchOnce/tree/research/fuzzy-routing-20261129),
   which remain investigative and are not part of the feature PR.
 
+The current production proposal is limited to optional fuzzy matching. Literal
+long-text and full-text APIs remain investigative. The real-corpus full-text
+follow-up reaches one million passages without application-specific language
+branches, but resident dictionary/metadata memory and query tails remain material
+limits. Its spill builder and touched-score accumulator are useful retained
+components, not a claim that the full prototype is ready for production.
+
 ## Coverage and decisions
 
 | Level | Implemented comparisons | Candidate to retain |
