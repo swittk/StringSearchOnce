@@ -1,5 +1,5 @@
 import { PostingReader, createPostingKindRanks, findBestPostingRank,
-  type PostingReaderOptions, type PostingSearchOptions, type PostingRankBoundary, type PostingStage } from './PostingReader';
+  type PostingReaderOptions, type PostingSearchOptions, type PostingPageResult, type PostingStage } from './PostingReader';
 import { comparePostingIds, type PostingManifest, type PostingPageStore } from './postingFormat';
 import { postingCursorDigest, readPostingCursor, writePostingCursor } from './postingCursor';
 import { FUZZY_INDEX_FORMAT, loadFuzzyTrie, type FuzzyManifest, type FuzzyPageStore, type FuzzyTrie } from './fuzzyFormat';
@@ -138,41 +138,41 @@ export class FuzzyReader {
     } : undefined;
     const digest = page ? postingCursorDigest(['fuzzy-1', this.manifest.generation, this.manifest.kinds,
       q.text, q.scope, q.radius, q.transpose, q.caseSensitive, q.lastWordPrefix, activation, page.scopeKey]) : '';
-    let phase = 0, ordinaryAfter: PostingRankBoundary | undefined, fuzzyAfter: Boundary | undefined;
+    let phase = 0, ordinaryCursor: string | undefined, fuzzyAfter: Boundary | undefined;
     if (page?.cursor) {
       const saved = readPostingCursor(page.cursor, page.signingKey, digest, 2); phase = saved[0];
       if (typeof saved[1] !== 'string') throw new Error('POSTING_CURSOR_INVALID');
-      const boundary = JSON.parse(saved[1]) as unknown[];
-      if (phase === 0) ordinaryAfter = { stage: boundary[0] as PostingStage, kind: boundary[1] as string, id: boundary[2] as string };
-      else if (boundary.length) fuzzyAfter = boundary as unknown as Boundary;
+      if (phase === 0) ordinaryCursor = saved[1];
+      else {
+        const boundary = JSON.parse(saved[1]) as unknown[];
+        if (boundary.length) fuzzyAfter = boundary as unknown as Boundary;
+      }
     }
     if (!q.text) return finish();
     const ordinaryPossible = q.words.length <= 1 || q.words.some((word) => !ordinaryCharacter.test(word));
     const ordinaryIds = new Set<string>();
     if (phase === 0 && (ordinaryPossible || activation === 'off')) {
-      const demand = page ? Math.min(limit + 1, maxSources) : limit;
       try {
-        const ordinary = await this.posting.searchAfterRank({
+        const request = {
           text: options.text, getId, getNames, fetchSources, filterCandidates,
-          caseSensitive: options.caseSensitive, batchSize, limit: demand,
+          caseSensitive: options.caseSensitive, batchSize, limit,
           maxSourceCandidates: maxSources, maxCursorSteps: maxCursors,
-        }, ordinaryAfter);
+        };
+        // Native paging probes exhaustion without granting another source read,
+        // and its numeric tier/ordinal cursor does not embed arbitrary kind text.
+        const ordinary: PostingPageResult<T> = page
+          ? await this.posting.searchPage({ ...request, scopeKey: page.scopeKey,
+            signingKey: page.signingKey, cursor: ordinaryCursor })
+          : await this.posting.search(request);
         work.check(); result.cursorSteps += ordinary.cursorSteps;
-        for (const hit of ordinary.results.slice(0, limit)) {
+        for (const hit of ordinary.results) {
           result.results.push(hit); ordinaryIds.add(getId(hit.object));
         }
-        if (ordinary.results.length > limit) {
-          if (page) {
-            const last = result.results[limit - 1]!;
-            result.nextCursor = writePostingCursor(page.signingKey, digest, 0,
-              JSON.stringify([last.stage, last.kind, getId(last.object)]));
-          }
+        if (page && ordinary.nextCursor) {
+          result.nextCursor = writePostingCursor(page.signingKey, digest, 0, ordinary.nextCursor);
           return finish();
         }
         if (!page && (activation === 'off' || activation === 'underfilled' && result.results.length === limit)) return finish();
-        if (page && ordinary.results.length === demand && demand <= limit) {
-          incomplete('sourceCandidates'); return finish();
-        }
       } catch (error) {
         if (!(error instanceof Error) || options.signal?.aborted && error === options.signal.reason) throw error;
         if (error.message === 'POSTING_SOURCE_CANDIDATE_LIMIT') incomplete('sourceCandidates');

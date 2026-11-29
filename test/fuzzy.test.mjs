@@ -384,3 +384,41 @@ test('optional posting batches check abort after a cold ID read in every yield p
     assert.deepEqual(survivor, ['a']);
   }
 });
+
+
+test('ordinary fuzzy-page cursors roundtrip with long registered kind names', async () => {
+  const kind = 'k'.repeat(4000), rows = [row('a', 'cat', kind), row('b', 'cat', kind), row('c', 'bat', kind)];
+  const native = buildPostingGeneration(rows, { generation: 'long-kind', kinds: [kind] });
+  const fuzzy = buildFuzzyIndex(rows, native.manifest);
+  const reader = new FuzzyReader(native.manifest, { async readPages(_generation, type, pages) {
+    return new Map(pages.map(page => [page, native.pages.get(type)[page]]));
+  } }, fuzzy.manifest, { async readPages(_generation, pages) {
+    return new Map(pages.map(page => [page, fuzzy.pages[page]]));
+  } });
+  const source = new Map(rows.map(row => [row.id, row])), collected = [];
+  const options = { text: 'cat', limit: 1, activation: 'always', scopeKey: 'long-kind',
+    signingKey: 'example-private-signing-key', getId: row => row.id, getNames: row => row.names,
+    fetchSources: async ids => ids.map(id => source.get(id)) };
+  let cursor;
+  do {
+    const page = await reader.searchPage({ ...options, cursor });
+    assert(page.complete); collected.push(...ids(page)); cursor = page.nextCursor;
+    if (cursor) assert(cursor.length < 4096);
+  } while (cursor);
+  assert.deepEqual(collected, ['a', 'b', 'c']);
+});
+
+test('ordinary page lookahead distinguishes exact source-budget fit from unresolved candidates', async () => {
+  for (const activation of ['off', 'underfilled', 'always']) {
+    const f = fixture([row('a', 'cat'), row('unrelated', 'zzzzzz')]);
+    const result = await f.reader.searchPage({ ...f.request, text: 'cat', activation,
+      limit: 1, maxSourceCandidates: 1, scopeKey: 'one-result', signingKey: 'example-private-signing-key' });
+    assert(result.complete); assert.deepEqual(ids(result), ['a']); assert.equal(result.sourceCandidates, 1);
+    assert.equal(result.nextCursor, undefined);
+  }
+  const f = fixture([row('a', 'catfish'), row('b', 'catsup')]);
+  const unresolved = await f.reader.searchPage({ ...f.request, text: 'cat', activation: 'off',
+    limit: 1, maxSourceCandidates: 1, scopeKey: 'two-results', signingKey: 'example-private-signing-key' });
+  assert(!unresolved.complete); assert(unresolved.reasons.includes('sourceCandidates'));
+  assert.equal(unresolved.sourceCandidates, 1); assert.equal(unresolved.nextCursor, undefined);
+});
