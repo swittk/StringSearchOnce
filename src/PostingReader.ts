@@ -1022,18 +1022,50 @@ export class PostingReader {
     }
     return lo;
   }
-  /** Coalesce a multi-gram lookup into bounded reads of distinct lexicon blocks. */
-  private async exactMany(terms: readonly string[], includeCaseSensitiveKeys = false): Promise<readonly PostingTerm[][]> {
-    const keys = terms.flatMap((term) => includeCaseSensitiveKeys ? [term, caseSensitivePostingPrefix + term] : [term]);
-    const pages = [...new Set(keys.map((key) => this.exactPage(key)).filter((number): number is number => number !== undefined))];
+  /** Resolve exact keys from each bounded decoded batch; cache retention is optional. */
+  private async exactMany(terms: readonly string[], includeCaseSensitiveKeys = false,
+    signal?: AbortSignal): Promise<readonly PostingTerm[][]> {
+    const variants = includeCaseSensitiveKeys ? 2 : 1;
+    const matches = new Array<PostingTerm | undefined>(terms.length * variants);
+    const requests = new Map<number, { key: string; slot: number }[]>();
+    for (let index = 0; index < terms.length; index++) {
+      for (let variant = 0; variant < variants; variant++) {
+        const key = variant ? caseSensitivePostingPrefix + terms[index]! : terms[index]!;
+        const number = this.exactPage(key);
+        if (number === undefined) continue;
+        let group = requests.get(number);
+        if (!group) { group = []; requests.set(number, group); }
+        group.push({ key, slot: index * variants + variant });
+      }
+    }
+    const pages = [...requests.keys()];
     for (let offset = 0; offset < pages.length; offset += 4) {
+      signal?.throwIfAborted();
       const batch = pages.slice(offset, offset + 4);
       const missing = batch.filter((number) => !this.lexiconCache.has(String(number)) &&
-        !this.pageCache.has('lexicon:' + number) && !this.pendingPages.has('lexicon:' + number));
+        !this.pageCache.has('lexicon:' + number) && !this.pendingPages.has('lexicon:' + number) &&
+        !this.pendingLexicon.has(number));
       if (missing.length) this.startPageReads('lexicon', missing);
-      await completeReads(batch.map((number) => this.readLexiconPage(number)));
+      const decoded = await completeReads(batch.map((number) => this.readLexiconPage(number)));
+      signal?.throwIfAborted();
+      for (let index = 0; index < batch.length; index++) {
+        const page = decoded[index]!;
+        for (const { key, slot } of requests.get(batch[index]!)!) {
+          const found = page[this.termLowerBound(page, key)];
+          if (found?.[0] === key) matches[slot] = found;
+        }
+      }
     }
-    return completeReads(terms.map((term) => this.exact(term, includeCaseSensitiveKeys)));
+    const result: PostingTerm[][] = [];
+    for (let index = 0; index < terms.length; index++) {
+      const entries: PostingTerm[] = [];
+      for (let variant = 0; variant < variants; variant++) {
+        const found = matches[index * variants + variant];
+        if (found) entries.push(found);
+      }
+      result.push(entries);
+    }
+    return result;
   }
   private async exact(term: string, includeCaseSensitiveKeys = false): Promise<PostingTerm[]> {
     const entries: PostingTerm[] = [];
@@ -1127,7 +1159,7 @@ export class PostingReader {
     if (block && block !== previous) this.idCache.put(key, block, postingObjectIdBlockBytes(block));
   }
 
-  private async objectIds(ordinals: readonly number[]): Promise<string[]> {
+  private async objectIds(ordinals: readonly number[], signal?: AbortSignal): Promise<string[]> {
     const result = new Array<string>(ordinals.length);
     let pages: Map<number, PostingObjectIdPage | undefined> | undefined;
     let blockNumber = -1;
@@ -1151,11 +1183,13 @@ export class PostingReader {
     if (!pages) return result;
     const missing = [...pages.keys()];
     if (missing.length === 1) {
+      signal?.throwIfAborted();
       const number = missing[0]!;
       pages.set(number, await this.readIdPage(number));
     } else {
       // Keep the existing four-page cold-response bound and only call-local decoded pages.
       for (let start = 0; start < missing.length; start += 4) {
+        signal?.throwIfAborted();
         const batch = missing.slice(start, start + 4);
         this.prefetchIdPages(batch);
         await completeReads(batch.map(async (number) => {
@@ -1296,7 +1330,7 @@ export class PostingReader {
           groups = await prefixes();
         }
       } else if (tier.stage === 'word-prefix') groups = await prefixes();
-      else groups = await this.exactMany([...gramTerms], extra);
+      else groups = await this.exactMany([...gramTerms], extra, signal);
       return { groups, cursor: await compose(groups), last: -1 };
     };
     return async (id, tier) => {
@@ -1305,7 +1339,7 @@ export class PostingReader {
       const { ordinal } = await this.rankPosition(tier, id);
       signal?.throwIfAborted();
       if (ordinal < 0) return false;
-      const actual = await this.objectIds([ordinal]); signal?.throwIfAborted();
+      const actual = await this.objectIds([ordinal], signal); signal?.throwIfAborted();
       if (actual[0] !== id) return false;
       let pending = plans.get(tier);
       if (!pending) { pending = planFor(tier); plans.set(tier, pending); }
@@ -1344,7 +1378,7 @@ export class PostingReader {
       const entries: PostingTerm[] = [];
       for (let at = 0; at < group.length; at += 256) {
         signal?.throwIfAborted();
-        for (const found of await this.exactMany(group.slice(at, at + 256))) entries.push(...found);
+        for (const found of await this.exactMany(group.slice(at, at + 256), false, signal)) entries.push(...found);
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
       groups.push(entries);
@@ -1371,7 +1405,7 @@ export class PostingReader {
           if (batch.length === batchSize) {
             signal?.throwIfAborted();
             options.onProgress?.(stats.cursorSteps);
-            const ids = await this.objectIds(batch); signal?.throwIfAborted();
+            const ids = await this.objectIds(batch, signal); signal?.throwIfAborted();
             yield ids; batch = [];
             await new Promise<void>((resolve) => setImmediate(resolve));
           }
@@ -1394,7 +1428,7 @@ export class PostingReader {
             if (batch.length === batchSize) {
               signal?.throwIfAborted();
               options.onProgress?.(stats.cursorSteps);
-              const ids = await this.objectIds(batch); signal?.throwIfAborted();
+              const ids = await this.objectIds(batch, signal); signal?.throwIfAborted();
               yield ids; batch = [];
             }
           }
@@ -1409,7 +1443,7 @@ export class PostingReader {
     signal?.throwIfAborted();
     options.onProgress?.(stats.cursorSteps);
     if (batch.length) {
-      const ids = await this.objectIds(batch); signal?.throwIfAborted(); yield ids;
+      const ids = await this.objectIds(batch, signal); signal?.throwIfAborted(); yield ids;
     }
     signal?.throwIfAborted();
     return stats;
