@@ -559,3 +559,89 @@ test('independent coverage checkers support concurrent requests and fresh state 
   const fresh = await native.rankCoverage({ text: 'cat dog' });
   assert.equal(await fresh('a', 4), true);
 });
+
+test('cancelled cold-load waiters detach while a survivor and warm reuse share one fill', async () => {
+  const f = fixture([row('a', 'coffee')]);
+  let release, started, loads = 0;
+  const gate = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { started = resolve; });
+  const reader = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, {
+    async readPages(generation, pages) {
+      loads++; started(); await gate;
+      return f.sidecar.readPages(generation, pages);
+    },
+  });
+  const controllers = Array.from({ length: 16 }, () => new AbortController());
+  const reasons = controllers.map((_, i) => new Error('cancelled waiter ' + i));
+  const cancelled = controllers.map((controller, i) =>
+    assert.rejects(reader.search({ ...f.request, text: 'cofee', signal: controller.signal }),
+      error => error === reasons[i]));
+  await entered;
+  let survivorSettled = false;
+  const survivor = reader.search({ ...f.request, text: 'cofee', signal: new AbortController().signal })
+    .then(result => { survivorSettled = true; return result; });
+  await new Promise(resolve => setImmediate(resolve));
+  for (let i = 0; i < controllers.length; i++) controllers[i].abort(reasons[i]);
+  await Promise.all(cancelled);
+  assert.equal(survivorSettled, false);
+  assert.equal(loads, 1);
+  release();
+  assert.deepEqual(ids(await survivor), ['a']);
+  await reader.open();
+  assert.deepEqual(ids(await reader.search({ ...f.request, text: 'cofee',
+    signal: new AbortController().signal })), ['a']);
+  assert.equal(loads, 1);
+});
+
+test('a failed shared load is observed after every waiter cancels and a new request retries', async () => {
+  const f = fixture([row('a', 'coffee')]);
+  let fail, started, loads = 0;
+  const gate = new Promise((_, reject) => { fail = reject; });
+  const entered = new Promise(resolve => { started = resolve; });
+  const failure = new Error('sidecar unavailable after cancellation');
+  const reader = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, {
+    async readPages(generation, pages) {
+      if (++loads === 1) { started(); await gate; }
+      return f.sidecar.readPages(generation, pages);
+    },
+  });
+  const controllers = [new AbortController(), new AbortController()];
+  const reasons = controllers.map((_, i) => new Error('cancelled waiter ' + i));
+  const cancelled = controllers.map((controller, i) =>
+    assert.rejects(reader.search({ ...f.request, text: 'cofee', signal: controller.signal }),
+      error => error === reasons[i]));
+  await entered;
+  await new Promise(resolve => setImmediate(resolve));
+  for (let i = 0; i < controllers.length; i++) controllers[i].abort(reasons[i]);
+  await Promise.all(cancelled);
+  fail(failure);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(ids(await reader.search({ ...f.request, text: 'cofee' })), ['a']);
+  assert.equal(loads, 2);
+});
+
+test('a synchronous store abort can reenter open without starting another shared fill', async () => {
+  const f = fixture([row('a', 'coffee')]), controller = new AbortController();
+  const reason = new Error('cancelled while opening');
+  let release, reentrantOpen, loads = 0;
+  const gate = new Promise(resolve => { release = resolve; });
+  const reader = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, {
+    async readPages(generation, pages) {
+      loads++;
+      if (loads === 1) controller.abort(reason);
+      await gate;
+      return f.sidecar.readPages(generation, pages);
+    },
+  });
+  controller.signal.addEventListener('abort', () => { reentrantOpen = reader.open(); }, { once: true });
+  await assert.rejects(reader.search({ ...f.request, text: 'cofee', signal: controller.signal }),
+    error => error === reason);
+  assert(reentrantOpen);
+  const coldLoads = loads;
+  release();
+  await reentrantOpen;
+  assert.equal(coldLoads, 1);
+  await reader.open();
+  assert.deepEqual(ids(await reader.search({ ...f.request, text: 'cofee' })), ['a']);
+  assert.equal(loads, 1);
+});

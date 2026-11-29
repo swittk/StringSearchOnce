@@ -36,18 +36,26 @@ function compareScore(a: FuzzyScore | Boundary, aId: string, b: FuzzyScore | Bou
   return a[0]! - b[0]! || a[1]! - b[1]! || a[2]! - b[2]! || comparePostingIds(aId, bId);
 }
 
-// The immutable sidecar cache fill belongs to the reader. Aborting one waiter
-// must not cancel another request's shared load.
-function abortable<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return pending;
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener('abort', abort, { once: true });
-    pending.then((value) => { signal.removeEventListener('abort', abort); resolve(value); },
-      (error: unknown) => { signal.removeEventListener('abort', abort); reject(error); });
-    // The store may have aborted synchronously while starting this shared load.
-    // Observe its settlement before rejecting an already-aborted waiter.
-    if (signal.aborted) { signal.removeEventListener('abort', abort); abort(); }
+type TrieWaiter = {
+  signal: AbortSignal; abort: () => void;
+  resolve: (trie: FuzzyTrie) => void; reject: (error: unknown) => void;
+};
+type TrieLoad = { promise: Promise<FuzzyTrie>; waiters?: Set<TrieWaiter> };
+
+// The immutable cache fill belongs to the reader. Cancelled requests detach
+// without retaining their signals or cancelling another request's shared load.
+function waitForTrie(load: TrieLoad, signal?: AbortSignal): Promise<FuzzyTrie> {
+  const waiters = load.waiters;
+  if (!signal || !waiters) return load.promise;
+  return new Promise<FuzzyTrie>((resolve, reject) => {
+    const waiter: TrieWaiter = { signal, resolve, reject, abort: () => {
+      waiters.delete(waiter);
+      signal.removeEventListener('abort', waiter.abort);
+      reject(signal.reason);
+    } };
+    waiters.add(waiter);
+    signal.addEventListener('abort', waiter.abort, { once: true });
+    if (signal.aborted) waiter.abort();
   });
 }
 
@@ -55,7 +63,7 @@ function abortable<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
 export class FuzzyReader {
   private readonly posting: PostingReader;
   private readonly kinds: ReadonlyMap<string, number>;
-  private loaded?: Promise<FuzzyTrie>;
+  private loaded?: TrieLoad;
   constructor(
     postingManifest: PostingManifest, postingStore: PostingPageStore,
     readonly manifest: FuzzyManifest, private store: FuzzyPageStore,
@@ -83,12 +91,37 @@ export class FuzzyReader {
   }
   /** Warm the optional resident index; ordinary-only searches do not call it. */
   async open(): Promise<void> {
-    try { await this.trie(); } catch (error) { throw error instanceof CallbackFailure ? error.error : error; }
+    try { await this.trie().promise; } catch (error) { throw error instanceof CallbackFailure ? error.error : error; }
   }
-  private trie(): Promise<FuzzyTrie> {
-    return this.loaded ??= loadFuzzyTrie(this.manifest, this.store).catch((error: unknown) => {
-      this.loaded = undefined; throw error;
+  private trie(): TrieLoad {
+    if (this.loaded) return this.loaded;
+    // Publish the shared state before storage can synchronously call back into
+    // this reader. One observer settles only the still-active waiters.
+    const load: TrieLoad = {
+      promise: Promise.resolve().then(() => loadFuzzyTrie(this.manifest, this.store)),
+      waiters: new Set(),
+    };
+    this.loaded = load;
+    void load.promise.then((trie) => {
+      const waiters = load.waiters!;
+      load.waiters = undefined;
+      for (const waiter of waiters) {
+        waiter.signal.removeEventListener('abort', waiter.abort);
+        waiter.resolve(trie);
+      }
+      waiters.clear();
+    }, (error: unknown) => {
+      if (this.loaded === load) this.loaded = undefined;
+      const waiters = load.waiters!;
+      load.waiters = undefined;
+      for (const waiter of waiters) {
+        waiter.signal.removeEventListener('abort', waiter.abort);
+        waiter.reject(error);
+      }
+      waiters.clear();
+      // Observe failure even when every waiter has already cancelled.
     });
+    return load;
   }
   async search<T>(options: FuzzySearchOptions<T>): Promise<FuzzyResult<T>> {
     try { return await this.run(options); } catch (error) { throw error instanceof CallbackFailure ? error.error : error; }
@@ -201,7 +234,7 @@ export class FuzzyReader {
           work.termKeys += group.length;
         }
       } else {
-        work.check(); const trie = await abortable(this.trie(), options.signal); work.check();
+        work.check(); const trie = await waitForTrie(this.trie(), options.signal); work.check();
         const groups: string[][] = [];
         if (q.scope === 'multiword') {
           for (let i = 0; i < q.words.length; i++) {
