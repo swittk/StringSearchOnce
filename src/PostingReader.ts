@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import { compactPostingChunk, copyPostingChunkRange, countPostingChunkRange, postingChunkOrdinal, postingChunkOrdinals, seekPostingChunk, type PostingChunkValues } from './postingChunkValues';
 import { decodePostingObjectIds, postingObjectIdAt, type PostingObjectIdPage } from './postingObjectIds';
 import {
@@ -744,6 +745,12 @@ class LocalMembershipIntersectionCursor implements Cursor {
   }
 }
 
+type DirectoryWaiter = {
+  subscription: Disposable;
+  resolve: () => void; reject: (error: unknown) => void;
+};
+type DirectoryLoad = { promise: Promise<void>; waiters?: Set<DirectoryWaiter> };
+
 /**
  * Read one immutable generation. The lexicon contains terms and page offsets,
  * not source objects. Live write/delete capture is deliberately not claimed here.
@@ -752,7 +759,7 @@ export class PostingReader {
   private directory: DirectoryEntry[] = [];
   private lexiconCache: ByteCache<readonly PostingTerm[]>;
   private readonly pendingLexicon = new Map<number, Promise<readonly PostingTerm[]>>();
-  private opened?: Promise<void>;
+  private opened?: DirectoryLoad;
   private readonly pageCache: ByteCache<PostingCachedPage>;
   private readonly chunkCache: ByteCache<PostingChunkValues>;
   private readonly idCache: ByteCache<PostingObjectIdBlock>;
@@ -839,13 +846,54 @@ export class PostingReader {
   }
   /** Load only the sparse block directory; terms and chunk descriptors remain paged. */
   async open(): Promise<void> {
-    if (!this.opened)
-      this.opened = this.loadDirectory().catch((error) => {
+    await this.directoryLoad().promise;
+  }
+  private directoryLoad(): DirectoryLoad {
+    if (this.opened) return this.opened;
+    // The immutable directory fill belongs to the reader. Install its state
+    // before storage can synchronously reenter open().
+    const load: DirectoryLoad = {
+      promise: Promise.resolve().then(() => this.loadDirectory()),
+      waiters: new Set(),
+    };
+    this.opened = load;
+    void load.promise.then(() => {
+      const waiters = load.waiters!;
+      load.waiters = undefined;
+      for (const waiter of waiters) {
+        waiter.subscription[Symbol.dispose]();
+        waiter.resolve();
+      }
+      waiters.clear();
+    }, (error: unknown) => {
+      if (this.opened === load) {
         this.opened = undefined;
         this.directory = [];
-        throw error;
-      });
-    await this.opened;
+      }
+      const waiters = load.waiters!;
+      load.waiters = undefined;
+      for (const waiter of waiters) {
+        waiter.subscription[Symbol.dispose]();
+        waiter.reject(error);
+      }
+      waiters.clear();
+      // Observe failure even after every optional waiter has cancelled.
+    });
+    return load;
+  }
+  private waitForDirectory(signal?: AbortSignal): Promise<void> {
+    if (!signal) return this.open();
+    signal.throwIfAborted();
+    const load = this.directoryLoad(), waiters = load.waiters;
+    if (!waiters) return load.promise;
+    return new Promise<void>((resolve, reject) => {
+      const waiter: DirectoryWaiter = { resolve, reject, subscription: addAbortListener(signal, () => {
+        waiters.delete(waiter);
+        waiter.subscription[Symbol.dispose]();
+        reject(signal.reason);
+      }) };
+      waiters.add(waiter);
+    });
   }
   private async loadDirectory(): Promise<void> {
     const entries: DirectoryEntry[] = [];
@@ -1289,7 +1337,7 @@ export class PostingReader {
   ): Promise<(id: string, tier: number) => Promise<boolean>> {
     checkPostingQueryLength(options.text);
     const { signal, maxCursorSteps = 1000000 } = options;
-    signal?.throwIfAborted(); await this.open(); signal?.throwIfAborted();
+    signal?.throwIfAborted(); await this.waitForDirectory(signal); signal?.throwIfAborted();
     const phrase = options.caseSensitive ? options.text.normalize('NFC').trim() : foldPostingText(options.text);
     const lookup = options.caseSensitive ? lowercasePostingText(phrase) : phrase;
     const words = lookup.split(/\s+/u).filter(Boolean), matchingWords = phrase.split(/\s+/u).filter(Boolean);
@@ -1381,7 +1429,7 @@ export class PostingReader {
       options.onProgress?.(stats.cursorSteps + 1);
       stats.cursorSteps++;
     };
-    await this.open();
+    await this.waitForDirectory(signal); signal?.throwIfAborted();
     const groups: PostingTerm[][] = [];
     for (const group of keys) {
       const entries: PostingTerm[] = [];
@@ -1618,7 +1666,7 @@ export class PostingReader {
     return (await this.searchRun(options, await this.rankPosition(tier, last.id))).result;
   }
   private async rankPosition(tier: number, lastId: string, signal?: AbortSignal): Promise<{ tier: number; ordinal: number }> {
-    await this.open();
+    await this.waitForDirectory(signal); signal?.throwIfAborted();
     // The boundary may not exist in this generation. Cache only examined midpoint IDs.
     const { idsPerPage } = this.manifest;
     let loadedPage = -1;
