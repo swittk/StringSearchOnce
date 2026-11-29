@@ -111,3 +111,54 @@ test('all optional yield paths stop before a later ID-page batch after abort', a
     assert.deepEqual(requests, [[0, 1, 2, 3], [4]], 'completed immutable pages remain reusable');
   }
 });
+
+
+test('coverage prefix, fallback and case-key scans stop before later lexicon reads after abort', async () => {
+  for (const spec of [
+    { label: 'name prefix', text: 'cat', tier: 1 },
+    { label: 'word prefix', text: 'cat', tier: 2 },
+    { label: 'overflow fallback', text: 'cat', tier: 1, maxMatchedTerms: 1, abortAt: 3 },
+    { label: 'case exact', text: 'J\u030c', tier: 0, caseSensitive: true, exact: true },
+    { label: 'case prefix', text: 'J\u030c', tier: 1, caseSensitive: true },
+  ]) {
+    const rows = ['alpha', 'beta', 'gamma', 'delta'].map((suffix, i) =>
+      row(String.fromCharCode(97 + i), spec.text + (spec.exact ? '' : ' ' + suffix)));
+    const built = generation(rows, { metadataPageBytes: 8, idsPerPage: 1 });
+    const controller = new AbortController(), reason = new Error(spec.label), reads = [];
+    const abortAt = spec.abortAt ?? 1;
+    const reader = new PostingReader(built.manifest, { async readPages(_generation, kind, pages) {
+      if (kind === 'lexicon') {
+        reads.push(...pages);
+        if (reads.length === abortAt) controller.abort(reason);
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      return pagesFor(built, kind, pages);
+    } }, { maxMatchedTerms: spec.maxMatchedTerms });
+    const options = { text: spec.text, caseSensitive: spec.caseSensitive };
+    const covered = await reader.rankCoverage({ ...options, signal: controller.signal });
+    await assert.rejects(covered('a', spec.tier), error => error === reason, spec.label);
+    assert.equal(reads.length, abortAt, spec.label);
+    const fresh = await reader.rankCoverage(options);
+    assert.equal(await fresh('a', spec.tier), true, 'a fresh checker reuses completed immutable reads');
+  }
+});
+
+test('coverage ID positioning stops before the next binary-search page after abort', async () => {
+  const rows = ['a', 'b', 'c', 'd'].map(id => row(id, 'cat'));
+  const built = generation(rows, { idsPerPage: 1 });
+  const controller = new AbortController(), reason = new Error('stop ID positioning'), reads = [];
+  const reader = new PostingReader(built.manifest, { async readPages(_generation, kind, pages) {
+    if (kind === 'ids') {
+      reads.push([...pages]);
+      if (reads.length === 1) controller.abort(reason);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    return pagesFor(built, kind, pages);
+  } });
+  const covered = await reader.rankCoverage({ text: 'cat', signal: controller.signal });
+  await assert.rejects(covered('a', 0), error => error === reason);
+  assert.deepEqual(reads, [[2]]);
+  const fresh = await reader.rankCoverage({ text: 'cat' });
+  assert.equal(await fresh('a', 0), true);
+  assert.deepEqual(reads, [[2], [1], [0]], 'the completed midpoint page remains reusable');
+});

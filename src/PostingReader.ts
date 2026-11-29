@@ -1067,19 +1067,21 @@ export class PostingReader {
     }
     return result;
   }
-  private async exact(term: string, includeCaseSensitiveKeys = false): Promise<PostingTerm[]> {
+  private async exact(term: string, includeCaseSensitiveKeys = false, signal?: AbortSignal): Promise<PostingTerm[]> {
     const entries: PostingTerm[] = [];
     for (const key of includeCaseSensitiveKeys ? [term, caseSensitivePostingPrefix + term] : [term]) {
       const number = this.exactPage(key);
       if (number === undefined) continue;
+      signal?.throwIfAborted();
       const page = await this.readLexiconPage(number);
       const found = page[this.termLowerBound(page, key)];
       if (found?.[0] === key) entries.push(found);
     }
     return entries;
   }
-  private async prefixMany(words: readonly string[], includeCaseSensitiveKeys: boolean): Promise<PostingTerm[][]> {
-    const reads = words.map((word) => this.prefix('w|' + word, includeCaseSensitiveKeys));
+  private async prefixMany(words: readonly string[], includeCaseSensitiveKeys: boolean,
+    signal?: AbortSignal): Promise<PostingTerm[][]> {
+    const reads = words.map((word) => this.prefix('w|' + word, includeCaseSensitiveKeys, signal));
     return Promise.all(reads).catch(async (error: unknown) => {
       const settled = await Promise.allSettled(reads);
       const complete: PostingTerm[][] = [];
@@ -1095,17 +1097,19 @@ export class PostingReader {
       throw error;
     });
   }
-  private async prefix(term: string, includeCaseSensitiveKeys = false): Promise<PostingTerm[]> {
+  private async prefix(term: string, includeCaseSensitiveKeys = false, signal?: AbortSignal): Promise<PostingTerm[]> {
     const limit = this.options.maxMatchedTerms ?? 20000;
     const entries: PostingTerm[] = [];
-    await this.appendMatchingTerms(entries, term, limit);
+    await this.appendMatchingTerms(entries, term, limit, signal);
     if (includeCaseSensitiveKeys)
-      await this.appendMatchingTerms(entries, caseSensitivePostingPrefix + term, limit);
+      await this.appendMatchingTerms(entries, caseSensitivePostingPrefix + term, limit, signal);
     return entries;
   }
-  private async appendMatchingTerms(entries: PostingTerm[], term: string, limit: number): Promise<void> {
+  private async appendMatchingTerms(entries: PostingTerm[], term: string, limit: number,
+    signal?: AbortSignal): Promise<void> {
     for (let index = this.directoryLowerBound(term); index < this.directory.length; index++) {
       const fence = this.directory[index]!;
+      signal?.throwIfAborted();
       const page = await this.readLexiconPage(fence[1]);
       for (let at = this.termLowerBound(page, term); at < page.length; at++) {
         const entry = page[at]!;
@@ -1316,15 +1320,15 @@ export class PostingReader {
       return streams.length === 1 ? streams[0]!.cursor : new IntersectionCursor(streams.map(({ cursor }) => cursor), tick);
     };
     let wordGroups: Promise<PostingTerm[][]> | undefined;
-    const prefixes = () => wordGroups ??= this.prefixMany([...new Set(words)], extra);
+    const prefixes = () => wordGroups ??= this.prefixMany([...new Set(words)], extra, signal);
     type Plan = { groups: readonly (readonly PostingTerm[])[]; cursor: Cursor; last: number };
     const plans = new Map<number, Promise<Plan>>();
     const planFor = async (number: number): Promise<Plan> => {
       const tier = tiers[number]!;
       let groups: readonly (readonly PostingTerm[])[];
-      if (tier.stage === 'exact') groups = [await this.exact(postingNameKey(tier.kind, lookup), extra)];
+      if (tier.stage === 'exact') groups = [await this.exact(postingNameKey(tier.kind, lookup), extra, signal)];
       else if (tier.stage === 'prefix') {
-        try { groups = [await this.prefix(postingNameKey(tier.kind, lookup), extra)]; }
+        try { groups = [await this.prefix(postingNameKey(tier.kind, lookup), extra, signal)]; }
         catch (error) {
           if (!this.matchedTermLimitError || error !== this.matchedTermLimitError) throw error;
           groups = await prefixes();
@@ -1336,7 +1340,7 @@ export class PostingReader {
     return async (id, tier) => {
       signal?.throwIfAborted();
       if (!phrase || !tiers[tier]) return false;
-      const { ordinal } = await this.rankPosition(tier, id);
+      const { ordinal } = await this.rankPosition(tier, id, signal);
       signal?.throwIfAborted();
       if (ordinal < 0) return false;
       const actual = await this.objectIds([ordinal], signal); signal?.throwIfAborted();
@@ -1608,7 +1612,7 @@ export class PostingReader {
     if (!options.text.trim()) return (await this.searchRun(options)).result;
     return (await this.searchRun(options, await this.rankPosition(tier, last.id))).result;
   }
-  private async rankPosition(tier: number, lastId: string): Promise<{ tier: number; ordinal: number }> {
+  private async rankPosition(tier: number, lastId: string, signal?: AbortSignal): Promise<{ tier: number; ordinal: number }> {
     await this.open();
     // The boundary may not exist in this generation. Cache only examined midpoint IDs.
     const { idsPerPage } = this.manifest;
@@ -1623,6 +1627,7 @@ export class PostingReader {
       if (id === undefined) {
         const page = Math.floor(mid / idsPerPage);
         if (page !== loadedPage) {
+          signal?.throwIfAborted();
           ids = await this.readIdPage(page);
           loadedPage = page;
         }
