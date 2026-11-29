@@ -123,3 +123,33 @@ This experiment makes no zero-code-size or zero-cold-import-cost claim for the
 ordinary module: optional shared reader methods add code even though the ordinary
 lookup loops remain unchanged. Active fuzzy work shares CPU with ordinary work;
 this routing comparison does not replace a contention measurement.
+
+
+## Bounded follow-up: matcher-loop repair
+
+A separate check compares production source `3df5790` with `81be94a`, using
+`compare-revisions.mjs`. It does not relabel or repeat the routing sweep above.
+Both readers share one generated 100,000-row paired index and explicitly load
+their sidecars before timing. Only the selected current source title changes:
+its existing rare token is followed by 100,000 ASCII or supplementary code points.
+The common cases restore the original source and use a 1,000-source ceiling.
+
+Node 20.11.1; two warmups per version/case, then 11 alternating old/new
+repetitions. All 132 timed samples have identical ranked results, completion
+reasons and work counters across versions. The four long-name cases complete;
+the two common cases remain explicitly incomplete at 1,000 source candidates.
+
+| Case | Before median ms | After median ms | Sources | Completion |
+| --- | ---: | ---: | ---: | --- |
+| long-ascii-whole | 4.28 | 2.09 | 1 | Complete |
+| long-ascii-prefix | 6.16 | 1.79 | 1 | Complete |
+| long-supplementary-whole | 10.14 | 7.07 | 1 | Complete |
+| long-supplementary-prefix | 22.15 | 6.26 | 1 | Complete |
+| common-capped-whole | 14.51 | 14.21 | 1,000 | Incomplete: `sourceCandidates` |
+| common-capped-multiword | 58.55 | 58.54 | 1,000 | Incomplete: `sourceCandidates` |
+
+The bounded loop improves these long-name checks without a material median
+regression in either capped common case. Whole-name normalization and tokenization
+still process the current source; the comparison rewrite does not eliminate those
+costs. These six cases address the concrete loop-change risk and are not a new
+all-query performance claim or a release qualification.
