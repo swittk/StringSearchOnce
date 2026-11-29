@@ -82,3 +82,8 @@ receipts should be stored outside the repository. The comparison harness
 measures cold and resident behavior on the same deterministic three-name
 catalog, including source amplification and explicit incomplete results.
 No production promotion or latency claim follows from the small oracle run.
+
+## Measured outcome
+
+The [100,000-row findings](FINDINGS.md) report the measured production control and
+routing tradeoffs, including complete-result comparisons and capped cases.
