@@ -1159,6 +1159,7 @@ export class PostingReader {
       const fence = this.directory[index]!;
       signal?.throwIfAborted();
       const page = await this.readLexiconPage(fence[1]);
+      signal?.throwIfAborted();
       for (let at = this.termLowerBound(page, term); at < page.length; at++) {
         const entry = page[at]!;
         if (!entry[0].startsWith(term)) return;
