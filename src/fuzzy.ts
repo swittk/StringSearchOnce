@@ -180,7 +180,9 @@ export class FuzzyReader {
         return finish();
       }
     }
-    if (activation === 'off') return finish();
+    // Native substring coverage contains every zero-edit fuzzy match except its
+    // single-character prefix-only mode and unsupported all-single-word input.
+    if (activation === 'off' || q.radius === 0 && ordinaryPossible && !ordinaryCharacter.test(q.text)) return finish();
     const ranked: Ranked<T>[] = [];
     let iterator: ReturnType<PostingReader['termIdBatches']> | undefined;
     const ordinaryCursorSteps = result.cursorSteps;

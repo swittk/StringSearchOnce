@@ -328,7 +328,10 @@ ties use the best participating kind. Fuzzy hits have `stage: 'fuzzy'`,
 `activation: 'underfilled'` is the default and skips fuzzy work when a
 nonpaged ordinary result already fills the limit. `'always'` evaluates fuzzy
 candidates in that case too; `'off'` uses only ordinary retrieval.
-An empty query returns no rows and does not load the sidecar.
+An empty query returns no rows and does not load the sidecar. Zero-edit requests
+also skip fuzzy nomination when ordinary substring coverage already contains
+every possible match; single-character and unsupported short multiword inputs
+retain their additional fuzzy coverage.
 
 ### Work, memory and cancellation
 

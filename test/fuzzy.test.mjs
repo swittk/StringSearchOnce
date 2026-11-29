@@ -283,3 +283,28 @@ test('caller failures and abort reasons keep identity when their messages resemb
     fetchSources: async ids => { controller.abort(reason); return f.request.fetchSources(ids); },
   }), error => error === reason);
 });
+
+
+test('zero-edit requests avoid sidecar work only when ordinary coverage is sufficient', async () => {
+  for (const caseSensitive of [false, true]) for (const scope of ['whole', 'prefix', 'infix', 'multiword']) {
+    const f = fixture([row('a', 'blue kettle'), row('b', 'kettle blue'), row('c', 'Blue kettle')]);
+    const options = { ...f.request, text: scope === 'multiword' ? 'blue ket' : 'kettle',
+      scope, caseSensitive, radius: 0, activation: 'always', maxStates: 1, maxTermKeys: 1, maxEditCells: 1 };
+    for (const result of [await f.reader.search(options), await f.reader.searchPage({ ...options,
+      scopeKey: 'stable', signingKey: 'example-private-signing-key' })]) {
+      assert(result.complete); assert.equal(result.nextCursor, undefined);
+      assert.equal(result.results.length, caseSensitive && scope === 'multiword' ? 2 : 3);
+      assert.equal(result.states, 0); assert.equal(result.termKeys, 0); assert.equal(result.editCells, 0);
+    }
+    assert.equal(f.reads.fuzzy, 0);
+  }
+  const adaptive = fixture([row('a', 'caterpillar')]);
+  const exact = await adaptive.reader.search({ ...adaptive.request, text: 'at', radius: 'adaptive', activation: 'always' });
+  assert(exact.complete); assert.deepEqual(ids(exact), ['a']); assert.equal(adaptive.reads.fuzzy, 0);
+  const single = fixture([row('a', 'z a'), row('b', 'ba')]);
+  assert.deepEqual(ids(await single.reader.search({ ...single.request, text: 'a', radius: 0, scope: 'infix' })), ['a', 'b']);
+  assert(single.reads.fuzzy > 0);
+  const multi = fixture([row('a', 'a b')]);
+  assert.deepEqual(ids(await multi.reader.search({ ...multi.request, text: 'a b', radius: 0, scope: 'multiword' })), ['a']);
+  assert(multi.reads.fuzzy > 0);
+});
