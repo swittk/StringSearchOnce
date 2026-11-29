@@ -645,3 +645,35 @@ test('a synchronous store abort can reenter open without starting another shared
   assert.deepEqual(ids(await reader.search({ ...f.request, text: 'cofee' })), ['a']);
   assert.equal(loads, 1);
 });
+
+test('cold-load cancellation survives an earlier listener stopping abort propagation', async () => {
+  const f = fixture([row('a', 'coffee')]), controller = new AbortController();
+  const reason = new Error('cancelled shared waiter');
+  controller.signal.addEventListener('abort', event => event.stopImmediatePropagation(), { once: true });
+  let release, started, loads = 0, cancelled = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { started = resolve; });
+  const reader = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, {
+    async readPages(generation, pages) {
+      loads++; started(); await gate;
+      return f.sidecar.readPages(generation, pages);
+    },
+  });
+  const first = reader.search({ ...f.request, text: 'cofee', signal: controller.signal })
+    .then(() => assert.fail('cancelled search completed'), error => {
+      assert.equal(error, reason); cancelled = true;
+    });
+  await entered;
+  const survivor = reader.search({ ...f.request, text: 'cofee', signal: new AbortController().signal });
+  controller.abort(reason);
+  await new Promise(resolve => setImmediate(resolve));
+  const cancelledWhileLoading = cancelled;
+  release();
+  const [, result] = await Promise.all([first, survivor]);
+  assert.equal(cancelledWhileLoading, true, 'cancellation must settle before the shared storage read');
+  assert.deepEqual(ids(result), ['a']);
+  await reader.open();
+  assert.deepEqual(ids(await reader.search({ ...f.request, text: 'cofee',
+    signal: new AbortController().signal })), ['a']);
+  assert.equal(loads, 1);
+});

@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import { PostingReader, createPostingKindRanks, findBestPostingRank,
   type PostingReaderOptions, type PostingSearchOptions, type PostingPageResult, type PostingStage } from './PostingReader';
 import { comparePostingIds, type PostingManifest, type PostingPageStore } from './postingFormat';
@@ -37,7 +38,7 @@ function compareScore(a: FuzzyScore | Boundary, aId: string, b: FuzzyScore | Bou
 }
 
 type TrieWaiter = {
-  signal: AbortSignal; abort: () => void;
+  subscription: Disposable;
   resolve: (trie: FuzzyTrie) => void; reject: (error: unknown) => void;
 };
 type TrieLoad = { promise: Promise<FuzzyTrie>; waiters?: Set<TrieWaiter> };
@@ -48,14 +49,12 @@ function waitForTrie(load: TrieLoad, signal?: AbortSignal): Promise<FuzzyTrie> {
   const waiters = load.waiters;
   if (!signal || !waiters) return load.promise;
   return new Promise<FuzzyTrie>((resolve, reject) => {
-    const waiter: TrieWaiter = { signal, resolve, reject, abort: () => {
+    const waiter: TrieWaiter = { resolve, reject, subscription: addAbortListener(signal, () => {
       waiters.delete(waiter);
-      signal.removeEventListener('abort', waiter.abort);
+      waiter.subscription[Symbol.dispose]();
       reject(signal.reason);
-    } };
+    }) };
     waiters.add(waiter);
-    signal.addEventListener('abort', waiter.abort, { once: true });
-    if (signal.aborted) waiter.abort();
   });
 }
 
@@ -106,7 +105,7 @@ export class FuzzyReader {
       const waiters = load.waiters!;
       load.waiters = undefined;
       for (const waiter of waiters) {
-        waiter.signal.removeEventListener('abort', waiter.abort);
+        waiter.subscription[Symbol.dispose]();
         waiter.resolve(trie);
       }
       waiters.clear();
@@ -115,7 +114,7 @@ export class FuzzyReader {
       const waiters = load.waiters!;
       load.waiters = undefined;
       for (const waiter of waiters) {
-        waiter.signal.removeEventListener('abort', waiter.abort);
+        waiter.subscription[Symbol.dispose]();
         waiter.reject(error);
       }
       waiters.clear();
