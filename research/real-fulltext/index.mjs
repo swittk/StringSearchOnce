@@ -299,11 +299,14 @@ export class TextReader {
   }
 }
 export async function finishTextSearch(index, ranked, expansion,
-  { mode, slop, limit, fetchSources, sourceBatch, maxCandidates, rankHeap }, stats) {
+  { mode, slop, limit, fetchSources, sourceBatch, maxCandidates, rankHeap, rankScores }, stats) {
   const groups = expansion.groups, ordered = mode === 'phrase' || mode === 'near';
     const complete = expansion.truncated.length === 0 && ranked.length <= maxCandidates;
     const budget = Math.min(ranked.length, maxCandidates), results = [];
-    const compare = (a, b) => b.score - a.score || (index.ids[a.doc] < index.ids[b.doc] ? -1 : 1);
+    const compare = rankScores
+      ? (a, b) => rankScores[b] - rankScores[a] || (index.ids[a] < index.ids[b] ? -1 : 1)
+      : (a, b) => b.score - a.score || (index.ids[a.doc] < index.ids[b.doc] ? -1 : 1);
+    const itemFor = value => rankScores ? { doc: value, score: rankScores[value] } : value;
     function sift(indexAt) {
       const item = ranked[indexAt];
       for (;;) {
@@ -319,10 +322,10 @@ export async function finishTextSearch(index, ranked, expansion,
     else ranked.sort(compare);
     let consumed = 0;
     function next() {
-      if (!rankHeap) return ranked[consumed++];
+      if (!rankHeap) return itemFor(ranked[consumed++]);
       const item = ranked[0], last = ranked.pop();
       if (ranked.length) { ranked[0] = last; sift(0); }
-      consumed++; return item;
+      consumed++; return itemFor(item);
     }
     while (consumed < budget && results.length < limit) {
       const batch = [], size = Math.min(sourceBatch, budget - consumed);
