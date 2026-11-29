@@ -3,7 +3,7 @@
 The optional feature is proposed in [draft PR #8](https://github.com/swittk/StringSearchOnce/pull/8).
 It is separate from the earlier [candidate comparisons](../advanced/fuzzy/README.md).
 The package version remains 0.1.4; no merge or release is implied by this report.
-The current candidate is `c19ff73b9ff8d0ebda6b3078144ca670d586d595`.
+The current candidate is `40fca0b536efc3c346a162e766a5528ec9263472`.
 Use the feature branch's README for the public API and exact limits.
 
 ## What was promoted for review
@@ -23,18 +23,22 @@ a positional phrase query.
 
 Native ordinary building, ranking and result order remain in place. Ordinary
 imports do not import fuzzy, and fuzzy has independent posting caches. The
-shared exact-key helper now resolves terms from each decoded batch without
+shared exact-key helper resolves terms from each decoded batch without
 requiring cache retention; optional coverage readers also check cancellation
-before each new lexicon or ID-page read. Ordinary calls do not enable fuzzy candidate traversal.
+before each new lexicon or ID-page read. Shared directory initialization now
+installs its load state before storage callbacks and lets optional callers
+detach on cancellation while the reader-owned fill continues. Ordinary calls
+do not enable fuzzy candidate traversal.
 
-At checkpoint `c19ff73`, the built ordinary ESM module grows from 96,627 to
-107,812 bytes. This includes optional reader methods and the shared helper
-repair. Cold module-import cost was not separately isolated.
+At checkpoint `40fca0b`, the built ordinary ESM module grows from 96,627 to
+109,174 bytes. This includes optional reader methods, the shared helper repair
+and the directory-load lifecycle changes. Cold module-import cost was not
+separately isolated.
 
 The final paired comparison used released baseline
 `28099177afc789b322c203d33673b2668390c31f` and candidate
-`c19ff73b9ff8d0ebda6b3078144ca670d586d595`, Node 20.11.1 / ICU 73.2.
-This repeats the ordinary controls after the shared-helper changes. Two
+`40fca0b536efc3c346a162e766a5528ec9263472`, Node 20.11.1 / ICU 73.2.
+This repeats the ordinary controls after the shared-reader changes. Two
 generated 100,000-row profiles used memory and actual file adapters, five
 AB/BA trials, 150 fresh-reader samples and 750 warm samples per side/adapter/profile.
 Sources were resident Maps; fresh reader does not mean physical-cold storage.
@@ -48,24 +52,38 @@ Warm readers:
 
 | Profile and adapter | Baseline p50 / p95 ms | Candidate p50 / p95 ms |
 | --- | ---: | ---: |
-| Repeated catalog, file | 0.0934 / 0.6000 | 0.0951 / 0.6112 |
-| Repeated catalog, memory | 0.1293 / 0.6789 | 0.1310 / 0.6941 |
-| Diverse names, file | 0.1561 / 38.1094 | 0.1471 / 39.6412 |
-| Diverse names, memory | 0.1651 / 37.2742 | 0.1554 / 37.9396 |
+| Repeated catalog, file | 0.0963 / 0.6150 | 0.0984 / 0.6097 |
+| Repeated catalog, memory | 0.1199 / 0.7517 | 0.1192 / 0.7954 |
+| Diverse names, file | 0.1556 / 35.3878 | 0.1454 / 36.3095 |
+| Diverse names, memory | 0.1636 / 36.2211 | 0.1564 / 36.4554 |
 
 Fresh readers, with OS caches retained:
 
 | Profile and adapter | Baseline p50 / p95 ms | Candidate p50 / p95 ms |
 | --- | ---: | ---: |
-| Repeated catalog, file | 3.7618 / 8.5663 | 3.7904 / 8.1308 |
-| Repeated catalog, memory | 2.6208 / 5.4634 | 2.7842 / 5.5358 |
-| Diverse names, file | 16.5922 / 69.0361 | 16.5409 / 66.5816 |
-| Diverse names, memory | 11.2049 / 57.2728 | 10.4526 / 58.4456 |
+| Repeated catalog, file | 4.1125 / 10.4088 | 4.1513 / 10.7053 |
+| Repeated catalog, memory | 2.6026 / 5.9973 | 2.7268 / 6.3637 |
+| Diverse names, file | 17.1189 / 66.0464 | 17.7547 / 66.3455 |
+| Diverse names, memory | 11.4403 / 57.1682 | 11.1816 / 63.7572 |
 
 Ordinary pages occupied 1,418,834 bytes for the catalog and 10,240,549 for diverse
-names. Timing differences are mixed across profiles and adapters; this run does
-not establish zero overhead or a general speed improvement. The separate
-zero-retention control below verifies the intended page-read reduction.
+names. The higher fresh-memory diverse p95 prompted one focused repeat of that
+profile, using the same source and harness. It adds 1,800 paired queries and
+3,600 timings; all byte/result/I/O/counter assertions also pass.
+
+| Diverse-profile repeat | Baseline p50 / p95 ms | Candidate p50 / p95 ms |
+| --- | ---: | ---: |
+| Fresh, memory | 11.2329 / 59.3737 | 11.0215 / 59.1272 |
+| Fresh, file | 15.5588 / 68.4649 | 15.6136 / 69.2269 |
+| Warm, memory | 0.1742 / 38.2670 | 0.1683 / 38.9941 |
+| Warm, file | 0.1565 / 38.3195 | 0.1455 / 38.0270 |
+
+The first fresh-memory diverse p95 was 57.17 ms baseline versus 63.76 ms
+candidate; the repeat was 59.37 versus 59.13 ms. Both runs are retained. The
+higher aggregate tail did not reproduce in that repeat, but these observations
+do not establish zero overhead, statistical equivalence or a general speed
+improvement. The separate zero-retention control below verifies the intended
+page-read reduction.
 
 ## Shared CPU is still shared
 
@@ -98,8 +116,8 @@ is an application choice, not machinery added to the generic package.
 
 ## Correctness and full review
 
-At the current candidate, all 119 package checks pass locally on Node 20.11.1 and in
-[CI run 46287045298](https://github.com/swittk/StringSearchOnce/actions/runs/46287045298)
+At the current candidate, all 124 package checks pass locally on Node 20.11.1 and in
+[CI run 46294766370](https://github.com/swittk/StringSearchOnce/actions/runs/46294766370)
 on Node 18.18.0, 20.5.0 and 22.
 
 Independent checks cover 190 search-oracle cases, callback/abort ownership,
@@ -109,13 +127,13 @@ retrieval across 100 queries, both case profiles, Unicode expansion keys and
 reordered source callbacks. Twenty paging cases cover alias promotion/new exact
 current names.
 
-Five full CodeRabbit reviews have examined the entire feature PR. The latest
-pass identified cancellation between chained descriptor/posting reads and a
-pre-aborted empty-key return. These are repaired in `c19ff73`; `bdef945` also
-reuses each accepted terminal's normalized spelling across roots. CodeRabbit
-has verified the repairs and all 22 inline threads are resolved. The next
-complete final-head review remains pending; this checkpoint is not a claim of
-a clean final-head review.
+Six full CodeRabbit reviews have examined the entire feature PR. The sixth
+pass identified a wide-kind traversal cost and optional callers waiting for
+shared directory initialization after cancellation. These are repaired in
+`40fca0b` and `4e4ed0a`, respectively. CodeRabbit has verified both repairs and
+all 24 inline threads are resolved. A seventh complete review was accepted on
+the current candidate and remains in progress; this checkpoint is not a claim
+of a clean final-head review.
 
 The shared-helper differential adds 285 ordinary result/order/budget cases,
 84 grouped-term cases, 36 coverage cases and eight cancellation/shared-read
@@ -137,12 +155,75 @@ optional consumers alone and sharing active reads. Cancelled requests stop
 before later descriptor or posting accesses; surviving consumers retain their
 results and completed shared pages remain reusable. Active empty-key requests
 still complete without opening the reader, with zero cursor steps. Ordinary
-cursor construction and shared cache implementations remain unchanged.
+cursor construction remains unchanged. The directory initialization lifecycle
+was subsequently repaired and requalified as described below.
 
 The builder now writes little-endian typed-array views directly into the final
 serialized buffer. Before/after manifests and pages matched on empty input,
 Unicode and kind counts across mask boundaries. Structural copy removal is
 not presented as a measured process-peak reduction.
+
+## Shared directory wait repair
+
+An optional request can now cancel its wait for directory initialization even
+when a later storage batch is stalled. A single settlement observer owns the
+shared fill; removable waiter subscriptions are disposed on cancellation or
+settlement. Active callers continue to share the fill, and a failed fill resets
+the reader for retry. Load state is installed before storage callbacks, so
+synchronous callback reentry does not start a duplicate fill.
+
+Four public regressions cover stalled later batches with surviving callers,
+failure after all waiters cancel followed by retry, synchronous reentry, and
+actual fuzzy-only search through the term-ID route. Independent checks also
+exercise earlier abort listeners stopping propagation, exact abort/storage
+error identity, listener cleanup and ordinary result/I/O/cache parity. Six
+cancelled requests settled before the stalled gate was released; 39 repeated
+cancellations left no abort listeners. The reentry fixture used 23 directory
+batches instead of the old duplicate 46. This is lifecycle/correctness evidence,
+not a heap or ordinary throughput benchmark.
+
+## Wide-kind traversal repair
+
+Accepted trie nodes previously tested every configured root separately. The
+repair scans only the selected profile's mask words and enumerates set bits,
+preserving ascending key order. Token-only traversal tests its selected bit
+directly. The terminal spelling remains lazily normalized once per node.
+
+A direct before/after audit compared 2,784 cases across sparse/dense masks,
+unaligned profile boundaries, bit 31, both distance metrics and case profiles,
+token-only traversal, Unicode cases and key ceilings. Ordered keys and all
+state/edit/key counters matched.
+
+A focused timing compared `c19ff73` with the repair commit `188ef2f`; the
+repaired matcher source is identical in the integrated `40fca0b`. Both fixtures
+use the same accepted 70,000-node path, varying configured kind count. Node
+20.11.1 ran two warmups per implementation and five alternating measured pairs
+per case: 80 timed observations. Medians in milliseconds:
+
+| Configured kinds | Case profile | Scope | Before ms | After ms |
+| ---: | --- | --- | ---: | ---: |
+| 10,000 | Folded | Prefix | 5,344.354 | 166.955 |
+| 10,000 | Folded | Infix | 5,337.715 | 133.722 |
+| 10,000 | Case-sensitive | Prefix | 5,429.472 | 153.011 |
+| 10,000 | Case-sensitive | Infix | 5,411.981 | 144.431 |
+| 2 | Folded | Prefix | 13.619 | 10.551 |
+| 2 | Folded | Infix | 12.667 | 10.899 |
+| 2 | Case-sensitive | Prefix | 15.065 | 13.952 |
+| 2 | Case-sensitive | Infix | 11.756 | 10.780 |
+
+Every observation returned the same two ordered keys, visited 70,000 states,
+used two edit cells and emitted two term keys, completing within the configured
+ceilings. The 10,000-kind fixture has 626 mask words per node, a 176,119,996-byte
+decoded payload and 557,465 compressed bytes; it fits the default 256 MiB decoded
+payload cap. The two-kind control has one mask word per node, 1,119,996 decoded
+bytes and 349,176 compressed bytes.
+
+These timings isolate warm nomination over one shared decoded trie. They
+exclude building, loading, ordinary search, source fetching and current-source
+scoring. The roughly 32–40-fold reduction applies to this sparse wide-kind
+nomination case, not end-to-end search. The two-kind control still has an
+unusually long path, not representative short catalog names. Five samples per
+implementation support these medians, not latency-tail claims.
 
 ## Source and scale limits
 
