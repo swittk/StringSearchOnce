@@ -12,7 +12,7 @@ The dataset cards declare Apache-2.0. The underlying passages originate in Wikip
 
 The complete Thai corpus contains 542,166 passages and 539,067,443 UTF-8 title/body bytes. Its 733 development queries have 7,573 judgments, including 1,343 positive judgments. Extraction retains every judged document. This complete-corpus evaluation is distinct from sampled mixed-language pools.
 
-The six corpus-wide pools cover Thai, English, Chinese, Japanese, Korean and Arabic. Each pool unions a deterministic SHA256 bottom-200,000 sample over every corpus shard with all positively and negatively judged documents for 100 deterministically selected development queries. Manifests disclose original corpus counts, sampled/enriched counts, selected/all query counts, original relevant denominators and missing judgments. These easier, judgment-enriched pools cannot support official full-corpus performance claims.
+The six corpus-wide pools cover Thai, English, Chinese, Japanese, Korean and Arabic. Each pool unions a deterministic first-64-bit SHA256 bottom-200,000 sample over every corpus shard with all positively and negatively judged documents for 100 deterministically selected development queries. Manifests disclose original corpus counts, sampled/enriched counts, selected/all query counts, original relevant denominators and missing judgments. These easier, judgment-enriched pools cannot support official full-corpus performance claims.
 
 ## Analyzer contract
 
@@ -41,3 +41,24 @@ Natural judged queries use OR BM25 with positive IDF, k1=1.2, b=0.75, equal titl
 The evaluator reports binary nDCG@10, recall@100, MRR@10 and precision@10 over every selected query, including zero-hit queries. Recall and ideal DCG use each original positive count, including any positives omitted from a sampled corpus. Unjudged documents receive zero gain. Source callbacks recheck current text before satisfying top-100 eligibility; ranking statistics remain generation snapshots.
 
 Index-only builds consume the common saved token stream. Shared segmentation/export cost is separate. Source reads use the actual raw JSONL file; the OS cache is uncontrolled. Initial sequential-query latency is exploratory and differs from a repeated fresh/warm query study. The first token export did not capture Node CPU or peak RSS; those values must not be inferred.
+
+## Bounded builds and query controls
+
+~~~sh
+TEXT_SPILL_COMPRESSION=raw node --expose-gc research/real-fulltext/run-spill.mjs \
+  "$OUT/profiles/th-full" "$OUT/runs/thai-spill-raw" frequency
+node --expose-gc research/real-fulltext/retention.mjs \
+  "$OUT/runs/thai-spill-raw" "$OUT/runs/thai-spill-raw/retention.json"
+node --expose-gc research/real-fulltext/run-queries.mjs \
+  "$OUT/profiles/th-full" "$OUT/runs/thai-spill-raw" "$OUT/runs/thai-touched" touched
+TEXT_SOURCE_POLICY=snapshot node --expose-gc research/real-fulltext/run-queries.mjs \
+  "$OUT/profiles/th-full" "$OUT/runs/thai-spill-raw" "$OUT/runs/thai-wand-snapshot" wand
+~~~
+
+The spill builder defaults to compressed temporary runs; `TEXT_SPILL_COMPRESSION=raw` selects raw varints for temporary data only. Final pages always use the same compression. `TEXT_SPILL_ROWS` and `TEXT_SPILL_POSITIONS` control global pending buffers, with one-entry/largest-document and metadata limitations described in [FINDINGS.md](FINDINGS.md).
+
+Query candidates are `packed`, `touched`, `sparse`, `wand` and `blockwand`. All default to current-source verification. The explicit `snapshot` source policy is a separate immutable-index retrieval contract, useful for comparing with SQLite/Lucene snapshot searches. It forbids a source-filter callback; it cannot silently bypass an application's eligibility policy. Snapshot phrase/proximity searches require stored positions. The default current-source contract remains appropriate when fetched records may have changed or become ineligible.
+
+`TEXT_REFERENCE_RESULTS` names a previous result JSON for exact ID/score/completeness comparisons. `TEXT_QUERY_COUNT` limits a screening pilot; reports disclose requested and full-profile query counts and do not label a pilot as a complete sweep. Timed runs record implementation hashes. The spill runner recomputes the token-stream hash while building and checks document/token totals against the shared export manifest.
+
+The sparse and WAND controls remain measured alternatives, not automatic routing rules. WAND retains only eligible top-k hits, but currently reads every query posting page and computes exact contribution bounds on first term use. Block-range skipping reduces scoring work without claiming reduced page I/O. Saved bound metadata is additional to the decoded posting-cache budget.

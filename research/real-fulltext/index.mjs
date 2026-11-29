@@ -299,8 +299,10 @@ export class TextReader {
   }
 }
 export async function finishTextSearch(index, ranked, expansion,
-  { mode, slop, limit, fetchSources, sourceBatch, maxCandidates, rankHeap, rankScores }, stats) {
+  { mode, slop, limit, fetchSources, sourceBatch, maxCandidates, rankHeap, rankScores, sourcePolicy = 'current' }, stats) {
+  if (sourcePolicy === 'snapshot' && fetchSources) throw new TypeError('Snapshot mode cannot carry a source filter');
   const groups = expansion.groups, ordered = mode === 'phrase' || mode === 'near';
+  if (sourcePolicy === 'snapshot' && ordered && !index.positions) throw new TypeError('Snapshot phrase/proximity needs stored positions');
     const complete = expansion.truncated.length === 0 && ranked.length <= maxCandidates;
     const budget = Math.min(ranked.length, maxCandidates), results = [];
     const compare = rankScores
@@ -326,6 +328,10 @@ export async function finishTextSearch(index, ranked, expansion,
       const item = ranked[0], last = ranked.pop();
       if (ranked.length) { ranked[0] = last; sift(0); }
       consumed++; return itemFor(item);
+    }
+    if (sourcePolicy === 'snapshot') {
+      while (consumed < budget && results.length < limit) { const candidate = next(); results.push({ id: index.ids[candidate.doc], score: candidate.score }); }
+      return { results, stats, complete, expansion };
     }
     while (consumed < budget && results.length < limit) {
       const batch = [], size = Math.min(sourceBatch, budget - consumed);

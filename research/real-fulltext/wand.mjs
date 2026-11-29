@@ -28,7 +28,8 @@ export class WandTextReader extends PackedTextReader {
   constructor(index, store, options) { super(index, store, options); this.upperBounds = new Map(); }
   async search(options = {}) {
     const { text, mode = 'and', limit = 10, weights = [3, 1], maxEdits = 0, maxExpansions = Infinity,
-      fetchSources, sourceBatch = 64, maxCandidates = Infinity } = options;
+      fetchSources, sourceBatch = 64, maxCandidates = Infinity, sourcePolicy = 'current' } = options;
+    if (sourcePolicy === 'snapshot' && fetchSources) throw new TypeError('Snapshot mode cannot carry a source filter');
     if (mode !== 'or' || maxEdits || maxCandidates !== Infinity || !Number.isSafeInteger(limit) || limit <= 0 ||
       weights.some(value => !Number.isFinite(value) || value < 0 || value > 1000000)) return super.search(options);
     const expansion = this.expand(text, { maxEdits, maxExpansions }), { tokens, groups } = expansion;
@@ -123,7 +124,7 @@ export class WandTextReader extends PackedTextReader {
       let score = 0;
       for (const cursor of cursors) if (cursor.doc === pivot) { score += cursor.score(this.index, weights, average); stats.wandScoredPostings++; cursor.next(); }
       stats.nominated++; const value = { doc: pivot, score };
-      if (useful(value)) pending.push(value);
+      if (useful(value)) { if (sourcePolicy === 'snapshot') insert(value); else pending.push(value); }
       if (pending.length >= sourceBatch) await flush();
     }
     await flush();

@@ -5,7 +5,7 @@ import { finishTextSearch } from './index.mjs';
 export class SparseTextReader extends PackedTextReader {
   async search(options = {}) {
     const { text, mode = 'and', slop = 0, limit = 10, weights = [3, 1], maxEdits = 0,
-      maxExpansions = Infinity, fetchSources, sourceBatch = 64, maxCandidates = Infinity } = options;
+      maxExpansions = Infinity, fetchSources, sourceBatch = 64, maxCandidates = Infinity, sourcePolicy = 'current' } = options;
     if (mode !== 'or' || maxEdits) return super.search(options);
     const stats = { readCalls: 0, pages: 0, bytes: 0, decodes: 0, postings: 0, nominated: 0,
       positionalRejected: 0, earlyCandidates: 0, earlyRejected: 0, sourceCalls: 0, sourceCandidates: 0, verified: 0 };
@@ -25,6 +25,6 @@ export class SparseTextReader extends PackedTextReader {
     }
     stats.nominated = ranked.size;
     return finishTextSearch(this.index, [...ranked.values()], expansion,
-      { mode, slop, limit, fetchSources, sourceBatch, maxCandidates, rankHeap: true }, stats);
+      { mode, slop, limit, fetchSources, sourceBatch, maxCandidates, rankHeap: true, sourcePolicy }, stats);
   }
 }

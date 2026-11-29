@@ -11,7 +11,7 @@ export class TouchedTextReader extends PackedTextReader {
   }
   async search(options = {}) {
     const { text, mode = 'and', slop = 0, limit = 10, weights = [3, 1], maxEdits = 0,
-      maxExpansions = Infinity, fetchSources, sourceBatch = 64, maxCandidates = Infinity } = options;
+      maxExpansions = Infinity, fetchSources, sourceBatch = 64, maxCandidates = Infinity, sourcePolicy = 'current' } = options;
     // Positional and expanded-term contracts retain the independently qualified general path.
     if (mode !== 'or' || maxEdits !== 0 || this.busy) return super.search(options);
     this.busy = true;
@@ -41,7 +41,7 @@ export class TouchedTextReader extends PackedTextReader {
     stats.nominated = candidates.length;
     stats.retainedScoreBytes = this.scores.byteLength + this.epochs.byteLength;
     return await finishTextSearch(this.index, candidates, expansion,
-      { mode, slop, limit, fetchSources, sourceBatch, maxCandidates, rankHeap: true, rankScores: scores }, stats);
+      { mode, slop, limit, fetchSources, sourceBatch, maxCandidates, rankHeap: true, rankScores: scores, sourcePolicy }, stats);
     } finally { this.busy = false; }
   }
 }

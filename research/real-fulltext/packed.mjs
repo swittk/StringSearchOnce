@@ -90,7 +90,7 @@ export class PackedTextReader extends TextReader {
     return blocks;
   }
   async search({ text, mode = 'and', slop = 0, limit = 10, weights = [3, 1], maxEdits = 0,
-    maxExpansions = Infinity, fetchSources, sourceBatch = 64, maxCandidates = Infinity, rankHeap = false } = {}) {
+    maxExpansions = Infinity, fetchSources, sourceBatch = 64, maxCandidates = Infinity, rankHeap = false, sourcePolicy = 'current' } = {}) {
     const stats = { readCalls: 0, pages: 0, bytes: 0, decodes: 0, postings: 0, nominated: 0,
       positionalRejected: 0, earlyCandidates: 0, earlyRejected: 0, sourceCalls: 0, sourceCandidates: 0, verified: 0 };
     const expansion = this.expand(text, { maxEdits, maxExpansions }), { tokens, groups } = expansion;
@@ -154,6 +154,6 @@ export class PackedTextReader extends TextReader {
       }
       ranked.push({ doc, score: scores[doc] });
     }
-    return finishTextSearch(this.index, ranked, expansion, { mode, slop, limit, fetchSources, sourceBatch, maxCandidates, rankHeap }, stats);
+    return finishTextSearch(this.index, ranked, expansion, { mode, slop, limit, fetchSources, sourceBatch, maxCandidates, rankHeap, sourcePolicy }, stats);
   }
 }

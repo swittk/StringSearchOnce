@@ -130,4 +130,21 @@ for (const Reader of [SparseTextReader, WandTextReader, BlockWandTextReader]) {
     assert.deepEqual(actual.results, expected.results, Reader.name + ' query ' + n); assert.equal(actual.complete, expected.complete); comparisons++;
   }
 }
-console.log(JSON.stringify({ passed: true, comparisons: comparisons + 2, analyzer: analyzerProfile() }));
+for (const Reader of [PackedTextReader, TouchedTextReader, SparseTextReader, WandTextReader, BlockWandTextReader]) {
+  const reader = new Reader(built);
+  for (let n = 0; n < 40; n++) {
+    const request = { text: [words[random(words.length)], words[random(words.length)]].join(' '), mode: 'or', limit: n % 13 + 1, weights: [1, 1], rankHeap: true };
+    const expected = await packed.search({ ...request, fetchSources: async ids => ids.map(id => many.find(row => row.id === id)) });
+    const actual = await reader.search({ ...request, sourcePolicy: 'snapshot' });
+    assert.deepEqual(actual.results, expected.results); assert.equal(actual.stats.sourceCandidates, 0); comparisons++;
+  }
+  await assert.rejects(reader.search({ text: 'red', mode: 'or', sourcePolicy: 'snapshot', fetchSources: async () => [] }), /source filter/);
+}
+const noPositions = new PackedTextReader(buildChunkedIndex(rows, { analyzer, positions: false }));
+await assert.rejects(noPositions.search({ text: 'red red', mode: 'phrase', sourcePolicy: 'snapshot' }), /stored positions/);
+for (const mode of ['phrase', 'near']) {
+  const request = { text: 'red blue', mode, slop: 2, rankHeap: true };
+  assert.deepEqual((await packed.search({ ...request, sourcePolicy: 'snapshot' })).results,
+    (await packed.search({ ...request, fetchSources: async ids => ids.map(id => many.find(row => row.id === id)) })).results);
+}
+console.log(JSON.stringify({ passed: true, comparisons: comparisons + 4, analyzer: analyzerProfile() }));

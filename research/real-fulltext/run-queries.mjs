@@ -12,6 +12,7 @@ import { SparseTextReader } from './sparse.mjs';
 import { queryMetrics, summarizeMetrics } from './metrics.mjs';
 const [profileDirectory, indexDirectory, outputDirectory, candidate = 'touched'] = process.argv.slice(2);
 mkdirSync(outputDirectory, { recursive: true });
+const sourcePolicy = process.env.TEXT_SOURCE_POLICY ?? 'current';
 const corpus = JSON.parse(readFileSync(join(profileDirectory, 'manifest.json'))), allQueries = JSON.parse(readFileSync(join(profileDirectory, 'queries.json')));
 const queries = allQueries.slice(0, Number(process.env.TEXT_QUERY_COUNT ?? Infinity));
 const implementation = Object.fromEntries(['run-queries.mjs', 'packed.mjs', 'touched.mjs', 'sparse.mjs', 'wand.mjs', 'index.mjs', 'analyzer.mjs', 'metrics.mjs'].map(name => [name, createHash('sha256').update(readFileSync(new URL(name, import.meta.url))).digest('hex')]));
@@ -22,11 +23,11 @@ const store = openPageFile(join(indexDirectory, 'postings.bin'), index.pageSizes
 const Reader = { packed: PackedTextReader, touched: TouchedTextReader, sparse: SparseTextReader, wand: WandTextReader, blockwand: BlockWandTextReader }[candidate];
 const reader = new Reader(index, store, { cacheBytes: Number(process.env.TEXT_CACHE_BYTES ?? 4194304) });
 const offsets = [], sizes = [], hash = createHash('sha256'); let offset = 0;
-for await (const line of createInterface({ input: createReadStream(join(profileDirectory, 'docs.jsonl')), crlfDelay: Infinity })) {
+if (sourcePolicy === 'current') for await (const line of createInterface({ input: createReadStream(join(profileDirectory, 'docs.jsonl')), crlfDelay: Infinity })) {
   const size = Buffer.byteLength(line) + 1; offsets.push(offset); sizes.push(size); offset += size; hash.update(line + '\n');
 }
-if (hash.digest('hex') !== corpus.documentFileSha256) throw new Error('Source fingerprint mismatch');
-const sourceFd = openSync(join(profileDirectory, 'docs.jsonl'), 'r'); let sourceReads = 0, sourceBytes = 0;
+if (sourcePolicy === 'current' && hash.digest('hex') !== corpus.documentFileSha256) throw new Error('Source fingerprint mismatch');
+const sourceFd = sourcePolicy === 'current' ? openSync(join(profileDirectory, 'docs.jsonl'), 'r') : null; let sourceReads = 0, sourceBytes = 0;
 async function fetchSources(ids) {
   const rows = [];
   for (const id of ids) {
@@ -43,21 +44,21 @@ function report() {
   const perLanguage = {};
   for (const language of new Set(samples.map(sample => sample.language))) perLanguage[language] = summarizeMetrics(samples.filter(sample => sample.language === language));
   const times = samples.map(sample => sample.elapsedMs).sort((a, b) => a - b);
-  return { corpus, implementation, allProfileQueries: allQueries.length, requestedQueries: queries.length, analyzer: index.analyzer, candidate, positions: index.positions, node: process.version, samples,
+  return { corpus, implementation, sourcePolicy, allProfileQueries: allQueries.length, requestedQueries: queries.length, analyzer: index.analyzer, candidate, positions: index.positions, node: process.version, samples,
     metrics: summarizeMetrics(samples), perLanguage, incompleteQueries: samples.filter(sample => !sample.complete).length,
     latency: { state: 'shared-reader-sequence', samples: times.length, p50: times[Math.ceil(times.length * .5) - 1], p95: times[Math.ceil(times.length * .95) - 1] },
     queryRunMs: performance.now() - start, queryCpu: process.cpuUsage(cpuStarted), memoryBeforeQueries,
     memoryAfterQueries: process.memoryUsage(), peakRssKiB: process.resourceUsage().maxRSS, retainedCacheBytes: reader.retained,
     referenceCompared: reference ? samples.length : 0, completeSweep: samples.length === allQueries.length, completeRequestedSweep: samples.length === queries.length,
     limitations: ['All query IDs and original positive denominators are retained; unjudged results receive zero gain.',
-      'Raw source reads and same-analyzer current-source verification are included in query time.',
+      sourcePolicy === 'current' ? 'Raw source reads and same-analyzer current-source verification are included in query time.' : 'Immutable snapshot retrieval omits current-source eligibility and verification callbacks.',
       'OS file cache is uncontrolled; this is a shared-reader sequence, not physical-cold latency.',
       'Enriched subset and mixed-language relevance tasks do not inherit full-corpus MIRACL scores.'] };
 }
 try {
   for (let q = 0; q < queries.length; q++) {
     const query = queries[q]; sourceReads = 0; sourceBytes = 0; const cpu = process.cpuUsage(), begin = performance.now();
-    const found = await reader.search({ text: query.text, mode: 'or', limit: 100, weights: [1, 1], rankHeap: true, fetchSources, sourceBatch: 32 });
+    const found = await reader.search({ text: query.text, mode: 'or', limit: 100, weights: [1, 1], rankHeap: true, sourcePolicy, ...(sourcePolicy === 'current' ? { fetchSources } : {}), sourceBatch: 32 });
     const ids = found.results.map(row => row.id), scores = found.results.map(row => row.score), elapsedMs = performance.now() - begin, usedCpu = process.cpuUsage(cpu);
     if (reference) {
       const expected = reference.get(query.id);
@@ -74,4 +75,4 @@ try {
   const final = report(); global.gc?.(); global.gc?.(); final.memoryAfterGc = process.memoryUsage();
   writeFileSync(join(outputDirectory, 'results.json'), JSON.stringify(final) + '\n');
   console.log(JSON.stringify({ stage: 'complete', metrics: final.metrics, latency: final.latency, referenceCompared: final.referenceCompared, peakRssKiB: final.peakRssKiB }));
-} finally { closeSync(sourceFd); store.close(); }
+} finally { if (sourceFd !== null) closeSync(sourceFd); store.close(); }
