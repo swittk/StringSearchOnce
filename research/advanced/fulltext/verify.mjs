@@ -67,6 +67,17 @@ for (const text of phrases) {
 await compare(generated, queryCases, 'whitespace');
 await compare(makeCorpus(600), queries);
 await compare(makeCorpus(30, { sections: 10 }), queries);
+// Exercise position/delta values beyond 16-bit and one-byte ranges without
+// conflating that encoding check with dictionary segmentation performance.
+await compare([
+  { id: 'long', title: 'boundary', body: 'filler '.repeat(65536) + 'red blue red' },
+  { id: 'gap', title: '', body: 'red ' + 'gap '.repeat(300) + 'blue' },
+  { id: 'fields', title: 'blue', body: 'red' },
+], [
+  { text: 'red blue', mode: 'phrase' }, { text: 'blue red', mode: 'phrase' },
+  { text: 'red red', mode: 'phrase' }, { text: 'red red', mode: 'near', slop: 1 },
+  { text: 'red blue', mode: 'near', slop: 299 }, { text: 'red blue', mode: 'near', slop: 300 },
+], 'whitespace');
 
 const current = new Map(rows.map(row => [row.id, row]));
 current.delete('a'); // Deleted or access-denied records never reach final results.
