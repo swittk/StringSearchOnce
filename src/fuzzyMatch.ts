@@ -147,6 +147,9 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
   work: FuzzyWork, tokensOnly = false): Promise<string[]> {
   const keys = new Set<string>(), path: string[] = [], length = q.points.length;
   const rootCount = manifest.kinds.length + 1, bank = q.caseSensitive ? rootCount : 0;
+  const firstWord = Math.floor(bank / 32), lastWord = Math.floor((bank + rootCount - 1) / 32);
+  const firstMask = -1 << (bank & 31), lastMask = -1 >>> (31 - ((bank + rootCount - 1) & 31));
+  const tokenMask = 1 << (bank & 31);
   const initial = Uint32Array.from({ length: length + 1 }, (_, i) => i);
   const stack: Frame[] = [{ at: 0, edge: -1, all: false, previous: initial, best: length }];
   while (stack.length) {
@@ -161,16 +164,32 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
         (q.scope === 'infix' && frame.best <= q.radius)
       )) frame.all = true;
       if (frame.all || (q.scope === 'infix' ? frame.best : frame.previous![length]!) <= q.radius) {
-        let text: string | undefined, folded: string | undefined;
-        for (let root = 0; root < (tokensOnly ? 1 : rootCount); root++) {
-          const bit = bank + root;
-          if (!(trie.masks[frame.at * manifest.maskWords + (bit >>> 5)]! & (1 << (bit & 31)))) continue;
-          text ??= path.join('');
-          folded ??= q.caseSensitive ? foldPostingText(text) : text;
-          const key = root === 0 ? 'w|' + folded : postingNameKey(manifest.kinds[root - 1]!, folded);
-          if (!keys.has(key)) {
-            if (work.termKeys >= work.maxTermKeys) throw new FuzzyLimit('termKeys');
-            work.termKeys++; keys.add(key);
+        const base = frame.at * manifest.maskWords;
+        if (tokensOnly) {
+          if (trie.masks[base + firstWord]! & tokenMask) {
+            const text = path.join(''), key = 'w|' + (q.caseSensitive ? foldPostingText(text) : text);
+            if (!keys.has(key)) {
+              if (work.termKeys >= work.maxTermKeys) throw new FuzzyLimit('termKeys');
+              work.termKeys++; keys.add(key);
+            }
+          }
+        } else {
+          let text: string | undefined, folded: string | undefined;
+          for (let word = firstWord; word <= lastWord; word++) {
+            let bits = trie.masks[base + word]!;
+            if (word === firstWord) bits &= firstMask;
+            if (word === lastWord) bits &= lastMask;
+            while (bits) {
+              const root = word * 32 + 31 - Math.clz32(bits & -bits) - bank;
+              bits &= bits - 1;
+              text ??= path.join('');
+              folded ??= q.caseSensitive ? foldPostingText(text) : text;
+              const key = root === 0 ? 'w|' + folded : postingNameKey(manifest.kinds[root - 1]!, folded);
+              if (!keys.has(key)) {
+                if (work.termKeys >= work.maxTermKeys) throw new FuzzyLimit('termKeys');
+                work.termKeys++; keys.add(key);
+              }
+            }
           }
         }
       }

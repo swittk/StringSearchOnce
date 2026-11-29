@@ -732,3 +732,45 @@ test('accepted infix subtrees retain state and key ceilings and unmatched edit w
   assert(!bounded.complete); assert(bounded.reasons.includes('editCells'));
   assert(bounded.termKeys > 0); assert(bounded.editCells <= 64);
 });
+
+
+test('terminal mask words preserve profile boundaries, sparse kinds and ranked output', async () => {
+  for (const size of [1, 14, 15, 16, 30, 31, 32, 33, 62, 63, 64, 65, 257]) {
+    const kinds = Array.from({ length: size }, (_, i) => 'kind-' + i);
+    const positions = size === 65 ? Array.from({ length: size }, (_, i) => i)
+      : [...new Set([0, 14, 15, 16, 30, 31, 32, 33, size - 1].filter(i => i < size))].sort((a, b) => a - b);
+    const rows = positions.flatMap(i => ['lower', 'upper'].map(profile => ({
+      id: profile + '-' + String(i).padStart(3, '0'),
+      names: [{ kind: kinds[i], text: profile === 'lower' ? 'cat' : 'CAT' }],
+    })));
+    const native = buildPostingGeneration(rows, { generation: 'mask-words-' + size, kinds });
+    const fuzzy = buildFuzzyIndex(rows, native.manifest);
+    const reader = new FuzzyReader(native.manifest, { async readPages(_generation, kind, pages) {
+      return new Map(pages.map(page => [page, native.pages.get(kind)[page]]));
+    } }, fuzzy.manifest, { async readPages(_generation, pages) {
+      return new Map(pages.map(page => [page, fuzzy.pages[page]]));
+    } });
+    const current = new Map(rows.map(value => [value.id, value]));
+    const access = { getId: value => value.id, getNames: value => value.names,
+      fetchSources: async ids => [...ids].reverse().map(id => current.get(id)) };
+    for (const caseSensitive of [false, true]) for (const query of [
+      { text: 'cot', scope: 'whole', radius: 1 },
+      { text: 'cu', scope: 'prefix', radius: 1 },
+      { text: 'cu', scope: 'infix', radius: 1 },
+      { text: 'cot cot', scope: 'multiword', radius: 2, lastWordPrefix: false },
+    ]) {
+      const expected = rows.filter(value => !caseSensitive || value.id.startsWith('lower'));
+      const result = await reader.search({ ...access, ...query, caseSensitive, activation: 'always', limit: rows.length + 1 });
+      assert(result.complete, JSON.stringify({ size, caseSensitive, query, reasons: result.reasons }));
+      assert.deepEqual(result.results.map(hit => [hit.object.id, hit.kind, hit.distance]),
+        expected.map(value => [value.id, value.names[0].kind, query.radius]));
+      assert.equal(result.termKeys, query.scope === 'multiword' ? 2 : positions.length + 1);
+    }
+    if (size === 33) for (const caseSensitive of [false, true]) {
+      const capped = await reader.search({ ...access, text: 'cot', radius: 1, caseSensitive,
+        activation: 'always', maxTermKeys: positions.length });
+      assert(!capped.complete); assert.deepEqual(capped.reasons, ['termKeys']);
+      assert.equal(capped.termKeys, positions.length);
+    }
+  }
+});
