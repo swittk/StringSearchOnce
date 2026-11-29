@@ -48,7 +48,10 @@ Use the repository's development dependencies:
 ```sh
 npm ci
 node research/fuzzy-routing/verify.mjs
+node --expose-gc research/fuzzy-routing/benchmark.mjs 100000 3 0 > /tmp/fuzzy-routing.json
 ```
+
+The benchmark arguments are row count, warm repetitions, and optional source-callback delay in milliseconds. It also records separately timed explicit sidecar loading, exact source work, compressed bytes read and decoder array bytes left unloaded.
 
 The verifier contains an independent recursive edit oracle; it does not import
 the production edit recurrence. Its initial qualification covers 172 queries,
