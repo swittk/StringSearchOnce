@@ -352,8 +352,9 @@ when needed. Source and cursor budgets span ordinary and fuzzy work.
 Results report work counters, `complete` and `reasons`. A reached work ceiling
 returns `complete: false`; its partial matches are not a guaranteed global
 top-k prefix and do not receive a continuation cursor. Verification cannot
-recover candidates excluded by a work ceiling. Broad fuzzy/infix queries can
-still be expensive.
+recover candidates excluded by a work ceiling. If ordinary search ends at a
+source or matched-term limit before returning its cursor total, `cursorSteps`
+omits that failed ordinary stage. Broad fuzzy/infix queries can still be expensive.
 
 An `AbortSignal` is checked between bounded traversal chunks and source
 operations. Active traversal yields to the event loop, but sharing a thread

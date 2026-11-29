@@ -308,3 +308,31 @@ test('zero-edit requests avoid sidecar work only when ordinary coverage is suffi
   assert.deepEqual(ids(await multi.reader.search({ ...multi.request, text: 'a b', radius: 0, scope: 'multiword' })), ['a']);
   assert(multi.reads.fuzzy > 0);
 });
+
+
+test('optional posting traversal cooperates inside empty intersections and wide union seeks', async () => {
+  const disjoint = fixture(Array.from({ length: 2048 }, (_, i) => row(String(i).padStart(4, '0'), i % 2 ? 'bravo' : 'alpha')));
+  const names = Array.from({ length: 1024 }, (_, i) => ({ kind: 'alias', text: 'term' + String(i).padStart(4, '0') }));
+  const wide = fixture([{ id: 'a', names }, { id: 'z', names }]);
+  const keys = names.map(name => 'w|' + name.text);
+  for (const [f, groups, minimumGroups, expected] of [
+    [disjoint, [['w|alpha'], ['w|bravo']], 2, []],
+    [wide, [keys], 1, ['a', 'z']],
+    [wide, [keys, []], 1, ['a', 'z']],
+  ]) {
+    const reader = new PostingReader(f.native.manifest, f.store), found = [];
+    for await (const batch of reader.termIdBatches(groups, { minimumGroups })) found.push(...batch);
+    assert.deepEqual(found, expected);
+    const controller = new AbortController(), reason = new Error('interrupted traversal');
+    let scheduled = false, progress = 0, batches = 0;
+    await assert.rejects(async () => {
+      for await (const _batch of reader.termIdBatches(groups, { minimumGroups, signal: controller.signal,
+        onProgress: steps => {
+          progress = steps;
+          if (steps > 0 && !scheduled) { scheduled = true; setImmediate(() => controller.abort(reason)); }
+        },
+      })) batches++;
+    }, error => error === reason);
+    assert(scheduled); assert(progress > 0 && progress < 512, String(progress)); assert.equal(batches, 0);
+  }
+});

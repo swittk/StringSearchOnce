@@ -1233,10 +1233,46 @@ export class PostingReader {
       }
       groups.push(entries);
     }
+    let lastYield = 0;
+    const pause = async () => {
+      options.onProgress?.(stats.cursorSteps);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      signal?.throwIfAborted(); lastYield = stats.cursorSteps;
+    };
+    // The ordinary local-membership optimizer may scan many disjoint candidates
+    // within one seek. Optional iteration instead composes checkpointed primitive
+    // cursors so both empty intersections and wide unions can yield during seek.
+    const cooperativeCursor = async (entries: readonly PostingTerm[]) => {
+      let cursors: Cursor[] = [], leaves: Cursor[] = [], size = 0;
+      for (const entry of entries) {
+        const leaf = this.listCursor(entry, tick);
+        size += entry.length === 2 ? 1 : entry[1];
+        leaves.push({ peek: () => leaf.peek(), seek: async (target) => {
+          if (stats.cursorSteps - lastYield >= 256) await pause();
+          signal?.throwIfAborted(); return leaf.seek(target);
+        } });
+        if (leaves.length === 256) {
+          cursors.push(new UnionCursor(leaves, tick)); leaves = []; await pause();
+        }
+      }
+      if (leaves.length) cursors.push(leaves.length === 1 ? leaves[0]! : new UnionCursor(leaves, tick));
+      // Bound heap construction too when callers explicitly permit many keys.
+      while (cursors.length > 256) {
+        const parents: Cursor[] = [];
+        for (let start = 0; start < cursors.length; start += 256) {
+          parents.push(new UnionCursor(cursors.slice(start, start + 256), tick)); await pause();
+        }
+        cursors = parents;
+      }
+      return { size, cursor: !cursors.length ? emptyCursor() : cursors.length === 1 ? cursors[0]! : new UnionCursor(cursors, tick) };
+    };
     let batch: number[] = [];
     try {
+      const streams: { size: number; cursor: Cursor }[] = [];
+      for (const group of groups) streams.push(await cooperativeCursor(group));
       if (minimumGroups === groups.length) {
-        const cursor = groups.length === 1 ? this.cursor(groups[0]!, tick) : this.intersection(groups, tick);
+        streams.sort((a, b) => a.size - b.size);
+        const cursor = streams.length === 1 ? streams[0]!.cursor : new IntersectionCursor(streams.map(({ cursor }) => cursor), tick);
         let ordinal = await cursor.seek(0);
         while (ordinal !== Infinity) {
           batch.push(ordinal);
@@ -1249,7 +1285,7 @@ export class PostingReader {
           ordinal = await cursor.seek(ordinal + 1);
         }
       } else {
-        const cursors = groups.map((group) => this.cursor(group, tick));
+        const cursors = streams.map(({ cursor }) => cursor);
         for (const cursor of cursors) await cursor.seek(0);
         let advances = 0;
         for (;;) {
