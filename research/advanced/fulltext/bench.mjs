@@ -8,7 +8,7 @@ import { makeCorpus, queries } from './fixture.mjs';
 
 const [command = 'bench', countText = '10000', variant = 'positions', directory = '.', adapter = 'file'] = process.argv.slice(2);
 const count = Number(countText), analyzer = variant.includes('whitespace') ? 'whitespace' : 'segment';
-const positions = !variant.startsWith('frequency'), rows = makeCorpus(count);
+const positions = !variant.startsWith('frequency'), rows = makeCorpus(count, { sections: variant.includes('long') ? 10 : 1 });
 mkdirSync(directory, { recursive: true });
 function save(name, object) { writeFileSync(join(directory, name), JSON.stringify(object) + '\n'); }
 if (command === 'export') {
@@ -93,7 +93,7 @@ try {
       pageBytes: selected.reduce((sum, sample) => sum + sample.bytes, 0),
       sourceBytes: selected.reduce((sum, sample) => sum + sample.sourceBytes, 0) });
   }
-  const report = { base: '28099177afc789b322c203d33673b2668390c31f', implementationHash: createHash('sha256').update(readFileSync(new URL('./index.mjs', import.meta.url))).update(readFileSync(new URL('./packed.mjs', import.meta.url))).digest('hex'), count, variant, adapter,
+  const report = { base: '28099177afc789b322c203d33673b2668390c31f', implementationHash: createHash('sha256').update(readFileSync(new URL('./index.mjs', import.meta.url))).update(readFileSync(new URL('./packed.mjs', import.meta.url))).digest('hex'), count, variant, adapter, sections: variant.includes('long') ? 10 : 1,
     node: process.version, icu: process.versions.icu, unicode: process.versions.unicode,
     corpusHash: createHash('sha256').update(JSON.stringify(rows)).digest('hex'), sourceBytes,
     build: { ...buildStats, wallMs: buildMs, cpuMs: (buildCpu.user + buildCpu.system) / 1000,
