@@ -8,6 +8,8 @@ import { analyzerProfile, compileAnalyzer, tokenize } from './analyzer.mjs';
 import { buildChunkedIndex } from './chunked.mjs';
 import { PackedTextReader } from './packed.mjs';
 import { TouchedTextReader } from './touched.mjs';
+import { WandTextReader, BlockWandTextReader } from './wand.mjs';
+import { SparseTextReader } from './sparse.mjs';
 import { prepareOracle, oracle } from './oracle.mjs';
 import { queryMetrics, summarizeMetrics } from './metrics.mjs';
 const rows = [
@@ -49,9 +51,10 @@ for (const kind of ['intl-word', 'character-bigram']) {
   const analyzer = analyzerProfile(kind), scan = prepareOracle(rows, analyzer);
   const prepared = rows.map(row => ({ id: row.id, title: tokenize(row.title, analyzer), body: tokenize(row.body, analyzer) }));
   for (const positions of [false, true]) {
+    for (const compressRuns of [true, false]) {
     const directory = mkdtempSync(join(tmpdir(), 'real-text-spill-'));
     const expectedIndex = buildChunkedIndex(prepared, { analyzer, positions, chunkRows: 2, preAnalyzed: true });
-    const built = buildSpillIndex(prepared, { directory, analyzer, positions, chunkRows: 2, preAnalyzed: true, pendingRowBudget: 2, pendingPositionBudget: 5, fanIn: 2 });
+    const built = buildSpillIndex(prepared, { directory, analyzer, positions, chunkRows: 2, preAnalyzed: true, pendingRowBudget: 2, pendingPositionBudget: 5, fanIn: 2, compressRuns });
     assert(built.stats.maxPendingRows <= 2); assert(built.stats.maxOpenRuns <= 2); assert(built.stats.initialRuns > 2);
     assert.deepEqual(built.lengths, expectedIndex.lengths); assert.equal(built.totalTokens, expectedIndex.totalTokens);
     const restored = restoreIndex(built.metadataBytes), store = openPageFile(built.postingsPath, restored.pageSizes);
@@ -73,6 +76,7 @@ for (const kind of ['intl-word', 'character-bigram']) {
         }
       }
     } finally { store.close(); rmSync(directory, { recursive: true }); }
+    }
   }
 }
 // Exercise retained epochs, zero-weight matches, rank cutoffs, and current-source exclusions.
@@ -112,4 +116,18 @@ const second = await touched.search({ text: 'blue', mode: 'or', fetchSources: as
 release();
 assert.deepEqual((await first).results, (await packed.search({ text: 'red', mode: 'or', rankHeap: true, fetchSources: async ids => ids.map(id => many.find(row => row.id === id)) })).results);
 assert.deepEqual(second.results, (await packed.search({ text: 'blue', mode: 'or', rankHeap: true, fetchSources: async ids => ids.map(id => many.find(row => row.id === id)) })).results);
+for (const Reader of [SparseTextReader, WandTextReader, BlockWandTextReader]) {
+  const reader = new Reader(built);
+  for (let n = 0; n < 240; n++) {
+    const text = Array.from({ length: random(6) }, () => words[random(words.length)]).join(' ');
+    const weights = [[1, 1], [0, 0], [0, 3], [.5, 4]][n % 4], limit = n % 17;
+    const maxCandidates = n % 5 ? Infinity : n % 31;
+    const source = new Map(many.filter((row, i) => n % 3 || i % 5 === 1).map(row => [row.id, row]));
+    if (n % 7 === 0) source.set('001', { id: '001', title: 'absent', body: 'unrelated' });
+    const request = { text, mode: 'or', weights, limit, maxCandidates, sourceBatch: n % 5 + 1,
+      fetchSources: async ids => ids.flatMap(id => source.has(id) ? [source.get(id)] : []), rankHeap: true };
+    const expected = await packed.search(request), actual = await reader.search(request);
+    assert.deepEqual(actual.results, expected.results, Reader.name + ' query ' + n); assert.equal(actual.complete, expected.complete); comparisons++;
+  }
+}
 console.log(JSON.stringify({ passed: true, comparisons: comparisons + 2, analyzer: analyzerProfile() }));

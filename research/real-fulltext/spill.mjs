@@ -11,7 +11,7 @@ function readAt(fd, length, position) {
   return bytes;
 }
 function writeFrame(fd, term, entries, positions, stats) {
-  const key = Buffer.from(term), encoded = encodePostingEntries(entries, 0, entries.length, positions), header = Buffer.allocUnsafe(8);
+  const key = Buffer.from(term), encoded = encodePostingEntries(entries, 0, entries.length, positions, stats.compressRuns), header = Buffer.allocUnsafe(8);
   header.writeUInt32LE(key.length, 0); header.writeUInt32LE(encoded.page.length, 4);
   writeAll(fd, header); writeAll(fd, key); writeAll(fd, encoded.page);
   stats.spillBytesWritten += 8 + key.length + encoded.page.length;
@@ -29,7 +29,7 @@ class Run {
   }
   entries() {
     const bytes = readAt(this.fd, this.payloadBytes, this.payloadOffset); this.stats.spillBytesRead += bytes.length;
-    return decodePage(bytes, this.positions).entries;
+    return decodePage(bytes, this.positions, this.stats.compressRuns).entries;
   }
   close() { closeSync(this.fd); }
 }
@@ -69,10 +69,10 @@ function mergeRuns(paths, positions, chunkRows, emit, stats) {
 }
 
 export function buildSpillIndex(rows, { directory, positions = true, analyzer = defaultAnalyzer, preAnalyzed = false,
-  chunkRows = 256, pendingRowBudget = 250000, pendingPositionBudget = 2000000, fanIn = 32, onProgress = () => {} } = {}) {
+  chunkRows = 256, pendingRowBudget = 250000, pendingPositionBudget = 2000000, fanIn = 32, compressRuns = true, onProgress = () => {} } = {}) {
   const analyze = compileAnalyzer(analyzer), work = join(directory, 'spill-runs'); mkdirSync(work, { recursive: true });
   const ids = [], lengths = [], terms = new Map(); let runs = [], totalTokens = 0, pendingRows = 0, pendingPositions = 0;
-  const stats = { builder: 'spill-merge', pendingRowBudget, pendingPositionBudget, maxPendingRows: 0, maxPendingPositions: 0,
+  const stats = { builder: 'spill-merge', compressRuns, pendingRowBudget, pendingPositionBudget, maxPendingRows: 0, maxPendingPositions: 0,
     maxSingleEntryPositions: 0, maxDocumentTokens: 0, maxDocumentTerms: 0, initialRuns: 0, mergePasses: 0, maxOpenRuns: 0, spillBytesWritten: 0, spillBytesRead: 0 };
   function flush() {
     if (!pendingRows) return;

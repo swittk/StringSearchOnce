@@ -7,15 +7,19 @@ import { compileAnalyzer } from './analyzer.mjs';
 import { restoreIndex, openPageFile } from './index.mjs';
 import { PackedTextReader } from './packed.mjs';
 import { TouchedTextReader } from './touched.mjs';
+import { WandTextReader, BlockWandTextReader } from './wand.mjs';
+import { SparseTextReader } from './sparse.mjs';
 import { queryMetrics, summarizeMetrics } from './metrics.mjs';
 const [profileDirectory, indexDirectory, outputDirectory, candidate = 'touched'] = process.argv.slice(2);
 mkdirSync(outputDirectory, { recursive: true });
-const corpus = JSON.parse(readFileSync(join(profileDirectory, 'manifest.json'))), queries = JSON.parse(readFileSync(join(profileDirectory, 'queries.json')));
+const corpus = JSON.parse(readFileSync(join(profileDirectory, 'manifest.json'))), allQueries = JSON.parse(readFileSync(join(profileDirectory, 'queries.json')));
+const queries = allQueries.slice(0, Number(process.env.TEXT_QUERY_COUNT ?? Infinity));
+const implementation = Object.fromEntries(['run-queries.mjs', 'packed.mjs', 'touched.mjs', 'sparse.mjs', 'wand.mjs', 'index.mjs', 'analyzer.mjs', 'metrics.mjs'].map(name => [name, createHash('sha256').update(readFileSync(new URL(name, import.meta.url))).digest('hex')]));
 const build = JSON.parse(readFileSync(join(indexDirectory, 'build.json')));
 if (build.corpus.documentFileSha256 !== corpus.documentFileSha256) throw new Error('Index belongs to another corpus');
 const index = restoreIndex(readFileSync(join(indexDirectory, 'metadata.bin'))); compileAnalyzer(index.analyzer);
 const store = openPageFile(join(indexDirectory, 'postings.bin'), index.pageSizes);
-const Reader = candidate === 'packed' ? PackedTextReader : TouchedTextReader;
+const Reader = { packed: PackedTextReader, touched: TouchedTextReader, sparse: SparseTextReader, wand: WandTextReader, blockwand: BlockWandTextReader }[candidate];
 const reader = new Reader(index, store, { cacheBytes: Number(process.env.TEXT_CACHE_BYTES ?? 4194304) });
 const offsets = [], sizes = [], hash = createHash('sha256'); let offset = 0;
 for await (const line of createInterface({ input: createReadStream(join(profileDirectory, 'docs.jsonl')), crlfDelay: Infinity })) {
@@ -39,12 +43,12 @@ function report() {
   const perLanguage = {};
   for (const language of new Set(samples.map(sample => sample.language))) perLanguage[language] = summarizeMetrics(samples.filter(sample => sample.language === language));
   const times = samples.map(sample => sample.elapsedMs).sort((a, b) => a - b);
-  return { corpus, analyzer: index.analyzer, candidate, positions: index.positions, node: process.version, samples,
+  return { corpus, implementation, allProfileQueries: allQueries.length, requestedQueries: queries.length, analyzer: index.analyzer, candidate, positions: index.positions, node: process.version, samples,
     metrics: summarizeMetrics(samples), perLanguage, incompleteQueries: samples.filter(sample => !sample.complete).length,
     latency: { state: 'shared-reader-sequence', samples: times.length, p50: times[Math.ceil(times.length * .5) - 1], p95: times[Math.ceil(times.length * .95) - 1] },
     queryRunMs: performance.now() - start, queryCpu: process.cpuUsage(cpuStarted), memoryBeforeQueries,
     memoryAfterQueries: process.memoryUsage(), peakRssKiB: process.resourceUsage().maxRSS, retainedCacheBytes: reader.retained,
-    referenceCompared: reference ? samples.length : 0, completeSweep: samples.length === queries.length,
+    referenceCompared: reference ? samples.length : 0, completeSweep: samples.length === allQueries.length, completeRequestedSweep: samples.length === queries.length,
     limitations: ['All query IDs and original positive denominators are retained; unjudged results receive zero gain.',
       'Raw source reads and same-analyzer current-source verification are included in query time.',
       'OS file cache is uncontrolled; this is a shared-reader sequence, not physical-cold latency.',

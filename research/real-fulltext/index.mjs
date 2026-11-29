@@ -12,7 +12,7 @@ function get(bytes, state) {
   do { next = bytes[state.at++]; value += (next & 127) * factor; factor *= 128; } while (next & 128);
   return value;
 }
-export function encodePostingEntries(entries, start, end, positions) {
+export function encodePostingEntries(entries, start, end, positions, compressed = true) {
   const out = []; put(out, end - start); let previousDoc = 0;
   for (let i = start; i < end; i++) {
     const entry = entries[i]; put(out, entry.doc - previousDoc); previousDoc = entry.doc;
@@ -25,7 +25,7 @@ export function encodePostingEntries(entries, start, end, positions) {
     }
   }
   const raw = Buffer.from(out);
-  return { page: deflateRawSync(raw), rawBytes: raw.length };
+  return { page: compressed ? deflateRawSync(raw) : raw, rawBytes: raw.length };
 }
 export function buildIndex(rows, { positions = true, analyzer = defaultAnalyzer, chunkRows = 256 } = {}) {
   compileAnalyzer(analyzer);
@@ -100,8 +100,8 @@ export function openPageFile(filename, sizes) {
     return found;
   }, close() { closeSync(fd); } };
 }
-export function decodePage(bytes, positions) {
-  const raw = inflateRawSync(bytes), state = { at: 0 }, count = get(raw, state), entries = [];
+export function decodePage(bytes, positions, compressed = true) {
+  const raw = compressed ? inflateRawSync(bytes) : bytes, state = { at: 0 }, count = get(raw, state), entries = [];
   let doc = 0;
   for (let i = 0; i < count; i++) {
     doc += get(raw, state); const lists = [], counts = [];
