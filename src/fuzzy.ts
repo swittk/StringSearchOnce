@@ -27,6 +27,10 @@ export type FuzzyPageResult<T> = FuzzyResult<T> & { nextCursor?: string };
 export type FuzzyReaderOptions = { maxIndexBytes?: number; posting?: PostingReaderOptions };
 type Ranked<T> = { hit: FuzzyHit<T>; score: FuzzyScore; id: string };
 type Boundary = readonly [number, number, number, string];
+// Distinguish caller-owned failures from this request's native work ceilings.
+class CallbackFailure {
+  constructor(readonly error: unknown) {}
+}
 const ordinaryCharacter = /^[^\p{S}]$/u;
 function compareScore(a: FuzzyScore | Boundary, aId: string, b: FuzzyScore | Boundary, bId: string): number {
   return a[0]! - b[0]! || a[1]! - b[1]! || a[2]! - b[2]! || comparePostingIds(aId, bId);
@@ -61,18 +65,35 @@ export class FuzzyReader {
       manifest.kinds.some((kind, i) => kind !== postingManifest.kinds[i]))
       throw new Error('FUZZY_GENERATION_MISMATCH');
     if (manifest.bytes > (options.maxIndexBytes ?? 256 * 1024 * 1024)) throw new Error('FUZZY_INDEX_LIMIT');
-    this.posting = new PostingReader(postingManifest, postingStore, options.posting);
+    this.posting = new PostingReader(postingManifest, {
+      readPages: async (generation, kind, pages) => {
+        try { return await postingStore.readPages(generation, kind, pages); }
+        catch (error) { throw new CallbackFailure(error); }
+      },
+    }, options.posting);
+    this.store = {
+      readPages: async (generation, pages) => {
+        try { return await store.readPages(generation, pages); }
+        catch (error) { throw new CallbackFailure(error); }
+      },
+    };
     this.kinds = createPostingKindRanks(manifest.kinds);
   }
   /** Warm the optional resident index; ordinary-only searches do not call it. */
-  async open(): Promise<void> { await this.trie(); }
+  async open(): Promise<void> {
+    try { await this.trie(); } catch (error) { throw error instanceof CallbackFailure ? error.error : error; }
+  }
   private trie(): Promise<FuzzyTrie> {
     return this.loaded ??= loadFuzzyTrie(this.manifest, this.store).catch((error: unknown) => {
       this.loaded = undefined; throw error;
     });
   }
-  async search<T>(options: FuzzySearchOptions<T>): Promise<FuzzyResult<T>> { return this.run(options); }
-  async searchPage<T>(options: FuzzyPageOptions<T>): Promise<FuzzyPageResult<T>> { return this.run(options, options); }
+  async search<T>(options: FuzzySearchOptions<T>): Promise<FuzzyResult<T>> {
+    try { return await this.run(options); } catch (error) { throw error instanceof CallbackFailure ? error.error : error; }
+  }
+  async searchPage<T>(options: FuzzyPageOptions<T>): Promise<FuzzyPageResult<T>> {
+    try { return await this.run(options, options); } catch (error) { throw error instanceof CallbackFailure ? error.error : error; }
+  }
   private async run<T>(options: FuzzySearchOptions<T>, page?: FuzzyPageOptions<T>): Promise<FuzzyPageResult<T>> {
     const q = prepareFuzzy(options.text, options), activation = options.activation ?? 'underfilled';
     const limit = options.limit ?? 10, batchSize = options.batchSize ?? 64;
@@ -96,13 +117,22 @@ export class FuzzyReader {
       if (!result.reasons.includes(reason)) result.reasons.push(reason);
       delete result.nextCursor;
     };
+    const getId = (object: T) => {
+      try { return options.getId(object); } catch (error) { throw new CallbackFailure(error); }
+    };
+    const getNames = (object: T) => {
+      try { return options.getNames(object); } catch (error) { throw new CallbackFailure(error); }
+    };
     const fetchSources = async (ids: readonly string[]) => {
       work.check(); result.sourceReads++; result.sourceCandidates += ids.length;
-      const rows = await options.fetchSources(ids);
+      let rows: readonly T[];
+      try { rows = await options.fetchSources(ids); } catch (error) { throw new CallbackFailure(error); }
       work.check(); result.sourceRows += rows.length; return rows;
     };
     const filterCandidates = options.filterCandidates ? async (rows: readonly T[]) => {
-      work.check(); const filtered = await options.filterCandidates!(rows); work.check(); return filtered;
+      work.check(); let filtered: readonly T[];
+      try { filtered = await options.filterCandidates!(rows); } catch (error) { throw new CallbackFailure(error); }
+      work.check(); return filtered;
     } : undefined;
     const digest = page ? postingCursorDigest(['fuzzy-1', this.manifest.generation, this.manifest.kinds,
       q.text, q.scope, q.radius, q.transpose, q.caseSensitive, q.lastWordPrefix, activation, page.scopeKey]) : '';
@@ -121,19 +151,19 @@ export class FuzzyReader {
       const demand = page ? Math.min(limit + 1, maxSources) : limit;
       try {
         const ordinary = await this.posting.searchAfterRank({
-          text: options.text, getId: options.getId, getNames: options.getNames, fetchSources, filterCandidates,
+          text: options.text, getId, getNames, fetchSources, filterCandidates,
           caseSensitive: options.caseSensitive, batchSize, limit: demand,
           maxSourceCandidates: maxSources, maxCursorSteps: maxCursors,
         }, ordinaryAfter);
         work.check(); result.cursorSteps += ordinary.cursorSteps;
         for (const hit of ordinary.results.slice(0, limit)) {
-          result.results.push(hit); ordinaryIds.add(options.getId(hit.object));
+          result.results.push(hit); ordinaryIds.add(getId(hit.object));
         }
         if (ordinary.results.length > limit) {
           if (page) {
             const last = result.results[limit - 1]!;
             result.nextCursor = writePostingCursor(page.signingKey, digest, 0,
-              JSON.stringify([last.stage, last.kind, options.getId(last.object)]));
+              JSON.stringify([last.stage, last.kind, getId(last.object)]));
           }
           return finish();
         }
@@ -142,7 +172,7 @@ export class FuzzyReader {
           incomplete('sourceCandidates'); return finish();
         }
       } catch (error) {
-        if (!(error instanceof Error)) throw error;
+        if (!(error instanceof Error) || options.signal?.aborted && error === options.signal.reason) throw error;
         if (error.message === 'POSTING_SOURCE_CANDIDATE_LIMIT') incomplete('sourceCandidates');
         else if (error.message === 'POSTING_CURSOR_LIMIT') { result.cursorSteps = maxCursors; incomplete('cursorSteps'); }
         else if (error.message === 'POSTING_MATCHED_TERM_LIMIT') incomplete('ordinaryTerms');
@@ -194,14 +224,14 @@ export class FuzzyReader {
         if (filterCandidates) rows = await filterCandidates(rows);
         for (const row of rows) {
           work.check();
-          const names = options.getNames(row);
+          const names = getNames(row);
           if (ordinaryPossible && findBestPostingRank(names, {
             phrase: q.text, words: q.words, caseSensitive: q.caseSensitive,
             prefixOnly: ordinaryCharacter.test(q.text), kindRanks: this.kinds,
           }) !== Infinity) continue;
           const score = await scoreFuzzy(names, q, this.kinds, work);
           if (!score) continue;
-          const id = options.getId(row);
+          const id = getId(row);
           if (fuzzyAfter && compareScore(score, id, fuzzyAfter, fuzzyAfter[3]) <= 0) continue;
           ranked.push({ id, score, hit: { object: row, stage: 'fuzzy', kind: this.manifest.kinds[score[2]]!,
             distance: score[0], scope: q.scope } });

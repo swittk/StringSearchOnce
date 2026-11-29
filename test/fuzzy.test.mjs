@@ -259,3 +259,27 @@ test('active trie traversal yields so same-thread abort can interrupt CPU work',
     radius: 2, signal: controller.signal }), error => error.name === 'AbortError');
   assert(heartbeat);
 });
+
+test('caller failures and abort reasons keep identity when their messages resemble engine budgets', async () => {
+  for (const message of ['POSTING_SOURCE_CANDIDATE_LIMIT', 'POSTING_CURSOR_LIMIT', 'POSTING_MATCHED_TERM_LIMIT']) {
+    for (const boundary of ['fetchSources', 'filterCandidates', 'getId', 'getNames']) {
+      const f = fixture([row('a', 'coffee')]), failure = new Error(message);
+      await assert.rejects(f.reader.search({ ...f.request, text: 'coffee',
+        [boundary]: () => { throw failure; } }), error => error === failure);
+    }
+    const f = fixture([row('a', 'coffee')]), failure = new Error(message);
+    const reader = new FuzzyReader(f.native.manifest, {
+      async readPages() { throw failure; },
+    }, f.fuzzy.manifest, f.sidecar);
+    await assert.rejects(reader.search({ ...f.request, text: 'coffee' }), error => error === failure);
+    const sidecar = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, {
+      async readPages() { throw failure; },
+    });
+    await assert.rejects(sidecar.open(), error => error === failure);
+  }
+  const f = fixture([row('a', 'coffee')]), controller = new AbortController();
+  const reason = new Error('POSTING_SOURCE_CANDIDATE_LIMIT');
+  await assert.rejects(f.reader.search({ ...f.request, text: 'coffee', signal: controller.signal,
+    fetchSources: async ids => { controller.abort(reason); return f.request.fetchSources(ids); },
+  }), error => error === reason);
+});
