@@ -1,0 +1,88 @@
+import { openSync, closeSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { encodePostingEntries, decodePage, scoreTerm } from './index.mjs';
+import { LexiconWriter, PAGE_BYTES, DOCUMENT_BYTES, BLOCK_BYTES, writeAll, readAt, PageCache } from './paged-storage.mjs';
+
+export const pagedFiles = ['lexicon.bin', 'terms.bin', 'documents.bin', 'identities.bin', 'blocks.bin', 'postings.bin'];
+export class DocumentWriter {
+  constructor(directory) {
+    mkdirSync(directory, { recursive: true });
+    this.documents = openSync(join(directory, 'documents.bin'), 'w');
+    this.identities = openSync(join(directory, 'identities.bin'), 'w');
+    this.idBytes = 0; this.count = 0; this.totalTokens = 0;
+  }
+  add(id, length) {
+    const bytes = Buffer.from(id), row = Buffer.alloc(DOCUMENT_BYTES);
+    row.writeUInt32LE(length, 0); row.writeUInt32LE(bytes.length, 4); row.writeDoubleLE(this.idBytes, 8);
+    writeAll(this.documents, row); writeAll(this.identities, bytes); this.idBytes += bytes.length;
+    this.count++; this.totalTokens += length;
+  }
+  close() { closeSync(this.documents); closeSync(this.identities); }
+}
+export function lengthFile(directory, cacheBytes = 256 * 1024) {
+  const path = join(directory, 'documents.bin'), fd = openSync(path, 'r'), size = statSync(path).size;
+  const cache = new PageCache(cacheBytes);
+  return {
+    read(ordinal) {
+      const offset = ordinal * DOCUMENT_BYTES, page = Math.floor(offset / PAGE_BYTES), key = String(page);
+      let bytes = cache.get(key);
+      if (!bytes) { bytes = readAt(fd, page * PAGE_BYTES, Math.min(PAGE_BYTES, size - page * PAGE_BYTES)); cache.set(key, bytes); }
+      return bytes.readUInt32LE(offset % PAGE_BYTES);
+    },
+    close() { cache.clear(); closeSync(fd); },
+  };
+}
+
+/** Stream sorted term chunks. A term's bounds are finalized with one bounded reread. */
+export class PagedIndexWriter {
+  constructor(directory, { positions, analyzer, documents, totalTokens, provenance = {} }, readLength, onProgress = () => {}) {
+    this.directory = directory; this.profile = { positions, analyzer, documents, totalTokens, provenance };
+    this.readLength = readLength; this.onProgress = onProgress;
+    this.postings = openSync(join(directory, 'postings.bin'), 'w+');
+    this.blocks = openSync(join(directory, 'blocks.bin'), 'w+');
+    this.lexicon = new LexiconWriter(directory); this.hash = createHash('sha256');
+    this.postingOffset = 0; this.blockCount = 0; this.terms = 0;
+  }
+  add(term, entries, encoded) {
+    if (term !== this.term) { this.finishTerm(); this.term = term; this.info = { df: 0, firstBlock: this.blockCount, blocks: 0 }; }
+    encoded ??= encodePostingEntries(entries, 0, entries.length, this.profile.positions);
+    const row = Buffer.alloc(BLOCK_BYTES);
+    row.writeUInt32LE(entries[0].doc, 0); row.writeUInt32LE(entries[entries.length - 1].doc, 4);
+    row.writeDoubleLE(this.postingOffset, 8); row.writeUInt32LE(encoded.page.length, 16); row.writeUInt32LE(entries.length, 20);
+    row.writeUInt32LE(encoded.rawBytes, 36);
+    writeAll(this.blocks, row); writeAll(this.postings, encoded.page); this.hash.update(encoded.page);
+    this.blockCount++; this.postingOffset += encoded.page.length; this.info.df += entries.length; this.info.blocks++;
+  }
+  finishTerm() {
+    if (this.term === undefined) return;
+    const info = this.info, { documents, totalTokens, positions } = this.profile, average = totalTokens / documents;
+    info.maxScore = 0; info.maxTitle = 0; info.maxBody = 0; info.minLength = 0xffffffff;
+    for (let ordinal = info.firstBlock; ordinal < info.firstBlock + info.blocks; ordinal++) {
+      const row = readAt(this.blocks, ordinal * BLOCK_BYTES, BLOCK_BYTES);
+      const decoded = decodePage(readAt(this.postings, row.readDoubleLE(8), row.readUInt32LE(16)), positions);
+      let maxScore = 0, maxTitle = 0, maxBody = 0, minLength = 0xffffffff;
+      for (const entry of decoded.entries) {
+        const length = this.readLength(entry.doc);
+        maxTitle = Math.max(maxTitle, entry.counts[0]); maxBody = Math.max(maxBody, entry.counts[1]); minLength = Math.min(minLength, length);
+        maxScore = Math.max(maxScore, scoreTerm(entry.counts, [1, 1], length, average, info.df, documents));
+      }
+      row.writeUInt32LE(maxTitle, 24); row.writeUInt32LE(maxBody, 28); row.writeUInt32LE(minLength, 32); row.writeDoubleLE(maxScore, 40);
+      writeAll(this.blocks, row, ordinal * BLOCK_BYTES);
+      info.maxScore = Math.max(info.maxScore, maxScore); info.maxTitle = Math.max(info.maxTitle, maxTitle);
+      info.maxBody = Math.max(info.maxBody, maxBody); info.minLength = Math.min(info.minLength, minLength);
+    }
+    this.lexicon.add(this.term, info);
+    if (++this.terms % 100000 === 0) this.onProgress({ terms: this.terms, blocks: this.blockCount, postingBytes: this.postingOffset });
+  }
+  finish() {
+    this.finishTerm(); this.term = undefined;
+    closeSync(this.postings); closeSync(this.blocks);
+    const tree = this.lexicon.finish();
+    const manifest = { version: 'paged-fts-1', ...this.profile, blocks: this.blockCount, ...tree,
+      boundsProfile: { weights: [1, 1], k1: 1.2, b: 0.75 }, postingsSha256: this.hash.digest('hex'), files: {} };
+    for (const name of pagedFiles) manifest.files[name] = statSync(join(this.directory, name)).size;
+    writeFileSync(join(this.directory, 'manifest.json'), JSON.stringify(manifest) + '\n');
+    return manifest;
+  }
+}

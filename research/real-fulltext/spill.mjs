@@ -48,7 +48,7 @@ function pop(heap) {
   }
   heap[at] = last; return result;
 }
-function mergeRuns(paths, positions, chunkRows, emit, stats) {
+export function mergeRuns(paths, positions, chunkRows, emit, stats) {
   const runs = paths.map((path, order) => new Run(path, order, positions, stats)), heap = [];
   stats.maxOpenRuns = Math.max(stats.maxOpenRuns, runs.length);
   for (const run of runs) if (run.term !== null) push(heap, run);
@@ -68,12 +68,17 @@ function mergeRuns(paths, positions, chunkRows, emit, stats) {
   } finally { for (const run of runs) run.close(); }
 }
 
-export function buildSpillIndex(rows, { directory, positions = true, analyzer = defaultAnalyzer, preAnalyzed = false,
-  chunkRows = 256, pendingRowBudget = 250000, pendingPositionBudget = 2000000, fanIn = 32, compressRuns = true, onProgress = () => {} } = {}) {
+/** Bounded run generation shared by the legacy control and the paged metadata builder. */
+export function spillPostingRuns(rows, { directory, positions = true, analyzer = defaultAnalyzer, preAnalyzed = false,
+  chunkRows = 256, pendingRowBudget = 250000, pendingPositionBudget = 2000000,
+  pendingByteBudget = Infinity, fanIn = 32, compressRuns = true, onProgress = () => {} } = {}, onDocument = () => {}) {
   const analyze = compileAnalyzer(analyzer), work = join(directory, 'spill-runs'); mkdirSync(work, { recursive: true });
-  const ids = [], lengths = [], terms = new Map(); let runs = [], totalTokens = 0, pendingRows = 0, pendingPositions = 0;
-  const stats = { builder: 'spill-merge', compressRuns, pendingRowBudget, pendingPositionBudget, maxPendingRows: 0, maxPendingPositions: 0,
-    maxSingleEntryPositions: 0, maxDocumentTokens: 0, maxDocumentTerms: 0, initialRuns: 0, mergePasses: 0, maxOpenRuns: 0, spillBytesWritten: 0, spillBytesRead: 0 };
+  const terms = new Map(); let documents = 0, totalTokens = 0, pendingRows = 0, pendingPositions = 0, pendingBytes = 0;
+  let runCount = 0, runPrefix = 'initial-';
+  const stats = { builder: 'spill-merge', compressRuns, pendingRowBudget, pendingPositionBudget, pendingByteBudget,
+    maxPendingRows: 0, maxPendingPositions: 0, maxPendingEstimatedBytes: 0,
+    maxSingleEntryPositions: 0, maxDocumentTokens: 0, maxDocumentTerms: 0, initialRuns: 0, mergePasses: 0,
+    maxOpenRuns: 0, spillBytesWritten: 0, spillBytesRead: 0 };
   function flush() {
     if (!pendingRows) return;
     const path = join(work, 'initial-' + stats.initialRuns++ + '.bin'), fd = openSync(path, 'w');
@@ -83,11 +88,11 @@ export function buildSpillIndex(rows, { directory, positions = true, analyzer = 
         for (let start = 0; start < entries.length; start += chunkRows) writeFrame(fd, term, entries.slice(start, start + chunkRows), positions, stats);
       }
     } finally { closeSync(fd); }
-    runs.push(path); terms.clear(); pendingRows = 0; pendingPositions = 0;
-    onProgress({ stage: 'spill', runs: runs.length, documents: ids.length });
+    runCount++; terms.clear(); pendingRows = 0; pendingPositions = 0; pendingBytes = 0;
+    onProgress({ stage: 'spill', runs: runCount, documents });
   }
   for (const row of rows) {
-    const doc = ids.length, perDoc = new Map(); let length = 0; ids.push(row.id);
+    const doc = documents, perDoc = new Map(); let length = 0;
     for (let field = 0; field < fields.length; field++) {
       const tokens = preAnalyzed ? row[fields[field]] : analyze(row[fields[field]] ?? ''); length += tokens.length;
       for (let position = 0; position < tokens.length; position++) {
@@ -96,27 +101,44 @@ export function buildSpillIndex(rows, { directory, positions = true, analyzer = 
         if (positions) entry.fields[field].push(position); else entry.fields[field]++;
       }
     }
-    lengths.push(length); totalTokens += length;
+    onDocument(row.id, length, doc); documents++; totalTokens += length;
     stats.maxDocumentTokens = Math.max(stats.maxDocumentTokens, length); stats.maxDocumentTerms = Math.max(stats.maxDocumentTerms, perDoc.size);
     for (const [term, entry] of perDoc) {
-      let entries = terms.get(term); if (!entries) { entries = []; terms.set(term, entries); } entries.push(entry); pendingRows++;
-      const count = positions ? entry.fields[0].length + entry.fields[1].length : 0; pendingPositions += count;
+      let entries = terms.get(term);
+      if (!entries) {
+        entries = []; terms.set(term, entries); pendingBytes += Math.max(term.length * 2, Buffer.byteLength(term)) + 160;
+      }
+      entries.push(entry); pendingRows++;
+      const count = positions ? entry.fields[0].length + entry.fields[1].length : 0;
+      pendingPositions += count; pendingBytes += 112 + count * 16;
       stats.maxSingleEntryPositions = Math.max(stats.maxSingleEntryPositions, count);
       stats.maxPendingRows = Math.max(stats.maxPendingRows, pendingRows); stats.maxPendingPositions = Math.max(stats.maxPendingPositions, pendingPositions);
-      if (pendingRows >= pendingRowBudget || pendingPositions >= pendingPositionBudget) flush();
+      stats.maxPendingEstimatedBytes = Math.max(stats.maxPendingEstimatedBytes, pendingBytes);
+      if (pendingRows >= pendingRowBudget || pendingPositions >= pendingPositionBudget || pendingBytes >= pendingByteBudget) flush();
     }
   }
   flush();
-  while (runs.length > fanIn) {
-    const next = []; stats.mergePasses++;
-    for (let start = 0; start < runs.length; start += fanIn) {
-      const path = join(work, 'merge-' + stats.mergePasses + '-' + start + '.bin'), fd = openSync(path, 'w');
-      try { mergeRuns(runs.slice(start, start + fanIn), positions, chunkRows, (term, entries) => writeFrame(fd, term, entries, positions, stats), stats); }
+  while (runCount > fanIn) {
+    let nextCount = 0; stats.mergePasses++;
+    const nextPrefix = 'merge-' + stats.mergePasses + '-';
+    for (let start = 0; start < runCount; start += fanIn) {
+      const paths = [];
+      for (let i = start; i < Math.min(runCount, start + fanIn); i++) paths.push(join(work, runPrefix + i + '.bin'));
+      const path = join(work, nextPrefix + nextCount++ + '.bin'), fd = openSync(path, 'w');
+      try { mergeRuns(paths, positions, chunkRows, (term, entries) => writeFrame(fd, term, entries, positions, stats), stats); }
       finally { closeSync(fd); }
-      next.push(path);
     }
-    runs = next; onProgress({ stage: 'merge', pass: stats.mergePasses, runs: runs.length });
+    runCount = nextCount; runPrefix = nextPrefix; onProgress({ stage: 'merge', pass: stats.mergePasses, runs: runCount });
   }
+  const runs = [];
+  for (let i = 0; i < runCount; i++) runs.push(join(work, runPrefix + i + '.bin'));
+  return { runs, stats, documents, totalTokens };
+}
+
+export function buildSpillIndex(rows, options = {}) {
+  const { directory, positions = true, analyzer = defaultAnalyzer, chunkRows = 256 } = options;
+  const ids = [], lengths = [];
+  const { runs, stats, totalTokens } = spillPostingRuns(rows, options, (id, length) => { ids.push(id); lengths.push(length); });
   const lexicon = new Map(), pageSizes = []; let postingBytes = 0, rawPostingBytes = 0;
   const postingsPath = join(directory, 'postings.bin'), fd = openSync(postingsPath, 'w');
   try {
