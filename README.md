@@ -164,8 +164,8 @@ The fetch callback must enforce the caller's access rules and current source
 filters and return at most one current record per requested ID. Deleted,
 denied, and stale-name candidates are excluded before the
 limit; the reader continues to later candidates when needed. Optional
-`filterCandidates` can perform additional eligibility checks. Its returned IDs
-select from the originally fetched objects; the filter does not replace the
+`filterCandidates` can perform additional eligibility checks. The IDs of its returned
+objects select from the originally fetched objects; the filter does not replace the
 source objects used for matching or returned to the caller.
 When a name-prefix expansion exceeds `maxMatchedTerms`, the reader can nominate
 from complete word-prefix groups instead. If one word group exceeds the limit,
@@ -352,8 +352,9 @@ ordinary-only retrieval.
 
 `FuzzyReader` reads packed trie pages and native directory pages on demand.
 Its trie, directory, lexicon, posting and ID caches share one 8 MiB accounting
-budget across optional readers in the process, including ESM and CommonJS
-imports. Accounting includes payloads and conservative entry/string overhead.
+budget across optional readers in one JavaScript realm, including ESM and CommonJS
+imports. Node.js worker threads have separate realms and cache budgets. Accounting
+includes payloads and conservative entry/string overhead.
 It does not evict a separate ordinary reader's caches. Optional `posting`
 constructor options can further restrict individual native caches.
 `maxIndexBytes`, when supplied, limits the logical on-disk sidecar size;
@@ -361,6 +362,8 @@ there is no default whole-index allocation or size limit.
 `await reader.open()` warms only the root page. `reader.cacheUsage()` reports
 this reader's caches and the shared accounting total. After active requests
 settle, `reader.clearCache()` releases this reader's retained cache entries.
+An ordinary `PostingReader` keeps its opened directory fences when
+`clearCache()` evicts its other caches.
 
 The cache budget is not a total process-memory limit: runtime, caller records,
 active query state and temporary decoding allocations are separate. Work

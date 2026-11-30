@@ -681,6 +681,7 @@ export class PostingReader {
   private readonly pendingDirectory = new Map<number, SharedRead<readonly DirectoryEntry[]>>();
   private lexiconCache: ByteCache<readonly PostingTerm[]>;
   private readonly pendingLexicon = new Map<number, Promise<readonly PostingTerm[]>>();
+  private optionalLexiconWaits?: WeakMap<Promise<readonly PostingTerm[]>, SharedRead<readonly PostingTerm[]>>;
   private opened?: DirectoryLoad;
   private readonly pageCache: ByteCache<PostingCachedPage>;
   private readonly chunkCache: ByteCache<PostingChunkValues>;
@@ -776,7 +777,9 @@ export class PostingReader {
       limit: this.cacheLimit,
     };
   }
-  /** Release this reader's retained decoded data after active work has settled. */
+  /** Evict this reader's caches after active work settles.
+   * Ordinary readers retain their opened directory fences; paged directory entries are evicted.
+   */
   clearCache(): void {
     this.pageCache.clear(); this.chunkCache.clear(); this.idCache.clear(); this.lexiconCache.clear();
     this.directoryCache?.clear();
@@ -959,7 +962,7 @@ export class PostingReader {
     const entry = this.directory[this.directoryLowerBound(term)];
     return entry?.[1];
   }
-  private async readLexiconPage(number: number): Promise<readonly PostingTerm[]> {
+  private async readLexiconPage(number: number, signal?: AbortSignal): Promise<readonly PostingTerm[]> {
     const cached = this.lexiconCache.get(String(number));
     if (cached) return cached;
     let pending = this.pendingLexicon.get(number);
@@ -998,7 +1001,16 @@ export class PostingReader {
       })().finally(() => this.pendingLexicon.delete(number));
       this.pendingLexicon.set(number, pending);
     }
-    return pending;
+    if (!signal) return pending;
+    // Keep the fill reader-owned; aborted page waiters release their request state.
+    const waits = this.optionalLexiconWaits ??= new WeakMap();
+    let shared = waits.get(pending);
+    if (!shared) {
+      const fill = pending;
+      shared = new SharedRead(() => fill);
+      waits.set(fill, shared);
+    }
+    return shared.wait(signal);
   }
   private readDescriptor(index: number): PostingChunk | Promise<PostingChunk> {
     const page = Math.floor(index / this.manifest.descriptorsPerPage);
@@ -1107,7 +1119,7 @@ export class PostingReader {
         !this.pageCache.has('lexicon:' + number) && !this.pendingPages.has('lexicon:' + number) &&
         !this.pendingLexicon.has(number));
       if (missing.length) this.startPageReads('lexicon', missing);
-      const decoded = await completeReads(batch.map((number) => this.readLexiconPage(number)));
+      const decoded = await completeReads(batch.map((number) => this.readLexiconPage(number, signal)));
       signal?.throwIfAborted();
       for (let index = 0; index < batch.length; index++) {
         const page = decoded[index]!;
@@ -1134,7 +1146,7 @@ export class PostingReader {
       const number = this.sharedCache ? await this.pagedDirectoryLowerBound(key, signal) : this.exactPage(key);
       if (number === undefined) continue;
       signal?.throwIfAborted();
-      const page = await this.readLexiconPage(number);
+      const page = await this.readLexiconPage(number, signal);
       const found = page[this.termLowerBound(page, key)];
       if (found?.[0] === key) entries.push(found);
     }
@@ -1172,7 +1184,7 @@ export class PostingReader {
     if (first === undefined) return;
     for (let index = first; index < this.manifest.lexiconPages; index++) {
       signal?.throwIfAborted();
-      const page = await this.readLexiconPage(index);
+      const page = await this.readLexiconPage(index, signal);
       signal?.throwIfAborted();
       for (let at = this.termLowerBound(page, term); at < page.length; at++) {
         const entry = page[at]!;
@@ -1485,9 +1497,10 @@ export class PostingReader {
         }
       } else {
         const cursors = streams.map(({ cursor }) => cursor);
-        for (const cursor of cursors) await cursor.seek(0);
+        let active = 0;
+        for (const cursor of cursors) if (await cursor.seek(0) !== Infinity) active++;
         let advances = 0;
-        for (;;) {
+        for (; active >= minimumGroups;) {
           let ordinal = Infinity, overlap = 0;
           for (const cursor of cursors) {
             const value = cursor.peek();
@@ -1504,7 +1517,12 @@ export class PostingReader {
               yield ids; batch = [];
             }
           }
-          for (const cursor of cursors) if (cursor.peek() === ordinal) await cursor.seek(ordinal + 1);
+          for (const cursor of cursors) if (cursor.peek() === ordinal) {
+            if (await cursor.seek(ordinal + 1) === Infinity) {
+              active--;
+              if (active < minimumGroups) break;
+            }
+          }
           if (++advances % 256 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
         }
       }

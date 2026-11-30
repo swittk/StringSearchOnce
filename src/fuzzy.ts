@@ -117,7 +117,7 @@ export class FuzzyReader {
     };
     this.kinds = createPostingKindRanks(manifest.kinds);
   }
-  /** Shared byte accounting includes all optional readers in this process. */
+  /** Shared byte accounting covers this JavaScript realm; workers have separate budgets. */
   cacheUsage() {
     return { trie: this.loaded?.value?.cacheBytes() ?? 0, posting: this.posting.cacheUsage(),
       sharedBytes: optionalSearchCache.bytes, sharedLimit: optionalSearchCache.limit };
