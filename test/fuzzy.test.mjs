@@ -54,8 +54,9 @@ test('signed pages cross an exactly full ordinary page into fuzzy rank order', a
       signingKey: 'example-private-signing-key' };
     const first = await f.reader.searchPage(options);
     assert.deepEqual(ids(first), ['a', 'e']); assert(first.nextCursor);
-    const all = [...ids(first)]; let cursor = first.nextCursor;
+    const all = [...ids(first)]; let cursor = first.nextCursor, pages = 1;
     while (cursor) {
+      assert(pages++ < Math.ceil(f.current.size / options.limit), 'pagination exceeded the fixture result count');
       const page = await f.reader.searchPage({ ...options, cursor });
       assert(page.complete); all.push(...ids(page)); cursor = page.nextCursor;
     }
@@ -397,8 +398,9 @@ test('ordinary fuzzy-page cursors roundtrip with long registered kind names', as
   const options = { text: 'cat', limit: 1, activation: 'always', scopeKey: 'long-kind',
     signingKey: 'example-private-signing-key', getId: row => row.id, getNames: row => row.names,
     fetchSources: async ids => ids.map(id => source.get(id)) };
-  let cursor;
+  let cursor, pages = 0;
   do {
+    assert(++pages <= rows.length, 'pagination exceeded the fixture result count');
     const page = await reader.searchPage({ ...options, cursor });
     assert(page.complete); collected.push(...ids(page)); cursor = page.nextCursor;
     if (cursor) assert(cursor.length < 4096);
@@ -842,4 +844,71 @@ test('requested source ordering retains a falsy source value', async () => {
     filterCandidates: async values => values.filter(value => value !== 1),
   });
   assert(result.complete); assert.deepEqual(result.results.map(hit => hit.object), [0, 2]);
+});
+
+test('ordinary work ceilings preserve abort reasons while live requests remain incomplete', async () => {
+  for (const [index, reason] of [new Error('ordinary lexicon cancellation'), 0, null].entries()) {
+    const f = fixture([row('a', 'red catfish'), row('b', 'blue catsup')],
+      undefined, 'ordinary-ceiling-cancel-' + index);
+    const controller = new AbortController(); let interrupted = false;
+    const reader = new FuzzyReader(f.native.manifest, {
+      async readPages(generation, kind, pages) {
+        if (kind === 'lexicon' && !interrupted) { interrupted = true; controller.abort(reason); }
+        return f.store.readPages(generation, kind, pages);
+      },
+    }, f.fuzzy.manifest, f.sidecar, { posting: { maxMatchedTerms: 1 } });
+    try {
+      await assert.rejects(reader.search({ ...f.request, text: 'cat', activation: 'off',
+        signal: controller.signal }), error => Object.is(error, reason));
+      assert(interrupted); assert.equal(f.reads.fuzzy, 0);
+    } finally { reader.clearCache(); }
+    const live = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, f.sidecar,
+      { posting: { maxMatchedTerms: 1 } });
+    try {
+      const result = await live.search({ ...f.request, text: 'cat', activation: 'off' });
+      assert.equal(result.complete, false); assert(result.reasons.includes('ordinaryTerms'));
+    } finally { live.clearCache(); }
+  }
+});
+
+test('source token scans yield during a long token before a later edit ceiling', { timeout: 10000 }, async () => {
+  const f = fixture([row('a', 'a b')]), controller = new AbortController();
+  const current = row('a', 'x'.repeat(1024 * 1024) + ' ' + 'a '.repeat(128) + 'b');
+  f.current.set('a', current);
+  const reason = new Error('interrupt source token scan'); let scheduled = false, immediate;
+  try {
+    await assert.rejects(f.reader.search({ ...f.request, text: 'a b', scope: 'multiword',
+      radius: 0, lastWordPrefix: false, maxEditCells: 128, signal: controller.signal,
+      getNames(value) {
+        if (!scheduled) { scheduled = true; immediate = setImmediate(() => controller.abort(reason)); }
+        return value.names;
+      },
+    }), error => error === reason);
+    assert(scheduled);
+  } finally {
+    clearImmediate(immediate); f.reader.clearCache();
+  }
+});
+
+test('streamed source tokens preserve whitespace, per-word minima and name priority', async () => {
+  const rows = [
+    row('a', 'a b'),
+    { id: 'b', names: [{ kind: 'title', text: 'a' }, { kind: 'alias', text: 'b' }] },
+    row('c', 'a b'),
+  ];
+  for (const separator of [' ', '\t', '\r\n', '\u00a0', '\u2028', '\u3000']) {
+    const f = fixture(rows, undefined, 'source-token-whitespace-' + separator.codePointAt(0));
+    f.current.set('a', row('a', 'noise' + separator + 'a' + separator + 'b'));
+    f.current.set('c', row('c', 'a' + separator + 'c'));
+    try {
+      const exact = await f.reader.search({ ...f.request, text: 'a b', scope: 'multiword',
+        radius: 0, lastWordPrefix: false });
+      assert(exact.complete); assert.deepEqual(ids(exact), ['a', 'b']);
+      assert(exact.results.every(hit => hit.distance === 0 && hit.kind === 'title'));
+      const edited = await f.reader.search({ ...f.request, text: 'a b', scope: 'multiword',
+        radius: 1, lastWordPrefix: false });
+      assert(edited.complete); assert.deepEqual(ids(edited), ['a', 'b', 'c']);
+      assert.deepEqual(edited.results.map(hit => hit.distance), [0, 0, 1]);
+    } finally { f.reader.clearCache(); }
+  }
 });

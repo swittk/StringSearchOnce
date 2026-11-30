@@ -670,9 +670,9 @@ type DirectoryWaiter = {
   resolve: () => void; reject: (error: unknown) => void;
 };
 type DirectoryLoad = { promise: Promise<void>; waiters?: Set<DirectoryWaiter> };
-type DirectoryBatchMemo = {
-  current?: { entries: readonly DirectoryEntry[]; lower: string | undefined; upper: string };
-};
+// Each lookup variant retains at most two call-local physical directory ranges.
+type DirectoryBatchRange = { entries: readonly DirectoryEntry[]; lower: string | undefined; upper: string };
+type DirectoryBatchMemo = { current?: DirectoryBatchRange; previous?: DirectoryBatchRange };
 
 /**
  * Read one immutable generation. The lexicon contains terms and page offsets,
@@ -920,7 +920,12 @@ export class PostingReader {
   private async pagedDirectoryLowerBound(term: string, signal?: AbortSignal,
     memo?: DirectoryBatchMemo): Promise<number | undefined> {
     signal?.throwIfAborted();
-    const remembered = memo?.current;
+    let remembered = memo?.current;
+    if (memo?.previous && (memo.previous.lower === undefined || term > memo.previous.lower) &&
+        term <= memo.previous.upper) {
+      remembered = memo.previous;
+      memo.previous = memo.current; memo.current = remembered;
+    }
     let entries: readonly DirectoryEntry[];
     if (remembered && (remembered.lower === undefined || term > remembered.lower) && term <= remembered.upper) {
       entries = remembered.entries;
@@ -938,7 +943,10 @@ export class PostingReader {
       if (lo === this.manifest.directoryPages) return undefined;
       entries = selected!;
       // At convergence the last failed page is the exact predecessor; page zero has none.
-      if (memo) memo.current = { entries, lower, upper: entries[entries.length - 1]![0] };
+      if (memo) {
+        memo.previous = memo.current;
+        memo.current = { entries, lower, upper: entries[entries.length - 1]![0] };
+      }
     }
     let lo = 0, hi = entries.length;
     while (lo < hi) {
@@ -1051,12 +1059,13 @@ export class PostingReader {
     return signal ? this.waitForOptionalRead(pending, signal) : pending;
   }
   private startPageReads(kind: PostingPageKind, numbers: readonly number[]): void {
-    const read = (async () => {
+    // Register every pending page before storage can synchronously reenter the reader.
+    const read = Promise.resolve().then(async () => {
       this.counters.storeReads++;
       const pages = await this.store.readPages(this.manifest.generation, kind, numbers);
       this.counters.pagesRead += pages.size;
       return pages;
-    })();
+    });
     // Each printable ASCII ID has one length byte and at most 128 payload bytes.
     const maxBytes = kind === 'ids' ? this.manifest.idsPerPage * 129
       : kind === 'lexicon' || kind === 'directory' ? 262144 : 131072;
@@ -1506,7 +1515,7 @@ export class PostingReader {
       if (minimumGroups === groups.length) {
         streams.sort((a, b) => a.size - b.size);
         const cursor = streams.length === 1 ? streams[0]!.cursor : new IntersectionCursor(streams.map(({ cursor }) => cursor), tick);
-        let ordinal = await cursor.seek(0);
+        let ordinal = groups.some(group => !group.length) ? Infinity : await cursor.seek(0);
         while (ordinal !== Infinity) {
           batch.push(ordinal);
           if (batch.length === batchSize) {
@@ -1519,11 +1528,10 @@ export class PostingReader {
           ordinal = await cursor.seek(ordinal + 1);
         }
       } else {
-        const cursors = streams.map(({ cursor }) => cursor);
-        let active = 0;
-        for (const cursor of cursors) if (await cursor.seek(0) !== Infinity) active++;
+        const cursors: Cursor[] = [];
+        for (const { cursor } of streams) if (await cursor.seek(0) !== Infinity) cursors.push(cursor);
         let advances = 0;
-        for (; active >= minimumGroups;) {
+        for (; cursors.length >= minimumGroups;) {
           let ordinal = Infinity, overlap = 0;
           for (const cursor of cursors) {
             const value = cursor.peek();
@@ -1540,12 +1548,14 @@ export class PostingReader {
               yield ids; batch = [];
             }
           }
-          for (const cursor of cursors) if (cursor.peek() === ordinal) {
-            if (await cursor.seek(ordinal + 1) === Infinity) {
-              active--;
-              if (active < minimumGroups) break;
-            }
+          let active = cursors.length, kept = 0;
+          // Compact in place, preserving advancement order and work-cap behavior.
+          for (const cursor of cursors) {
+            if (cursor.peek() === ordinal && await cursor.seek(ordinal + 1) === Infinity) {
+              if (--active < minimumGroups) break;
+            } else cursors[kept++] = cursor;
           }
+          cursors.length = kept;
           if (++advances % 256 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
         }
       }

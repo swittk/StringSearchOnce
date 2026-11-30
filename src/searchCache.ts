@@ -51,7 +51,7 @@ export class CacheBudget {
   }
 }
 
-/** Byte-bounded generation data; cache hits update links without reinserting Map keys. */
+/** Byte-bounded generation data with local and shared recency orders. */
 export class ByteCache<T> {
   private entries = new Map<string | number, CacheEntry<T>>();
   bytes = 0;
@@ -62,6 +62,8 @@ export class ByteCache<T> {
   get(key: string | number): T | undefined {
     const found = this.entries.get(key);
     if (!found) return undefined;
+    this.entries.delete(key);
+    this.entries.set(key, found);
     this.budget.touch(found);
     return found.value;
   }

@@ -22,11 +22,12 @@ function fixture(rows) {
 }
 async function collect(reader, groups, options) {
   const iterator = reader.termIdBatches(groups, options), batches = [];
-  for (;;) {
+  for (let pulls = 0; pulls <= reader.manifest.documents; pulls++) {
     const next = await iterator.next();
     if (next.done) return { batches, ids: batches.flat(), stats: next.value };
     batches.push([...next.value]);
   }
+  assert.fail('ID enumeration exceeded the fixture document count');
 }
 
 test('too few initially active threshold groups finish completely without scanning the surviving list', async () => {
@@ -68,4 +69,48 @@ test('work-cap exhaustion while enough threshold groups remain active still repo
   assert.equal(found.stats.complete, false);
   assert.equal(found.stats.cursorSteps, 1);
   assert.deepEqual(found.batches, [[rows[0].id]]);
+});
+
+test('a known-empty required group is complete with a zero cursor-step ceiling', async () => {
+  for (const groups of [[[], ['w|alpha']], [['w|alpha'], ['w|missing']]]) {
+    const f = fixture([row(0, 'alpha'), row(1, 'alpha')]), progress = [];
+    const found = await collect(f.reader, groups, {
+      maxCursorSteps: 0, onProgress: steps => progress.push(steps),
+    });
+    assert.deepEqual(found.ids, []);
+    assert.deepEqual(found.stats, { cursorSteps: 0, complete: true });
+    assert.deepEqual(progress, [0]);
+    assert.equal(f.reads.descriptors, 0); assert.equal(f.reads.postings, 0); assert.equal(f.reads.ids, 0);
+  }
+  const f = fixture([row(0, 'alpha')]), controller = new AbortController(), reason = { emptyAbort: true };
+  await assert.rejects(collect(f.reader, [[], ['w|alpha']], {
+    maxCursorSteps: 0, signal: controller.signal, onProgress: () => controller.abort(reason),
+  }), error => error === reason);
+});
+
+test('threshold enumeration stops inspecting exhausted groups while live groups keep matching', async () => {
+  const short = Array.from({ length: 16 }, (_, i) => 'short' + String(i).padStart(2, '0'));
+  const rows = Array.from({ length: 12 }, (_, i) => row(i, 'alpha beta' + (i === 0 ? ' ' + short.join(' ') : '')));
+  const f = fixture(rows), createCursor = f.reader.cooperativeCursor.bind(f.reader);
+  let exhaustedPeeks = 0, exhaustedGroups = 0;
+  // Observe real group cursors without replacing their ordinal or work behavior.
+  f.reader.cooperativeCursor = async (...args) => {
+    const stream = await createCursor(...args), cursor = stream.cursor;
+    let exhausted = false;
+    return { size: stream.size, cursor: {
+      peek() { if (exhausted) exhaustedPeeks++; return cursor.peek(); },
+      async seek(target) {
+        const ordinal = await cursor.seek(target);
+        if (ordinal === Infinity && !exhausted) { exhausted = true; exhaustedGroups++; }
+        return ordinal;
+      },
+    } };
+  };
+  const found = await collect(f.reader, [['w|alpha'], ['w|beta'], ...short.map(term => ['w|' + term])],
+    { minimumGroups: 2, batchSize: 5, maxCursorSteps: 128 });
+  assert.equal(found.stats.complete, true);
+  assert.deepEqual(found.ids, rows.map(row => row.id));
+  assert.deepEqual(found.batches.map(batch => batch.length), [5, 5, 2]);
+  assert(exhaustedGroups >= short.length);
+  assert.equal(exhaustedPeeks, 0, 'Retired groups must not participate in later threshold scans');
 });

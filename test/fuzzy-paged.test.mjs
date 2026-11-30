@@ -21,26 +21,65 @@ const access = rows => ({
 });
 
 test('ESM and CommonJS readers share a bounded cache across indexes and release their entries', async () => {
-  const f = fixture([{ id: 'long', names: [{ kind: 'title', text: 'a'.repeat(5000) }] }]);
-  assert(f.fuzzy.manifest.pages > 1);
+  const fixtures = ['a', 'b'].map(letter => fixture([
+    { id: 'long-' + letter, names: [{ kind: 'title', text: letter.repeat(5000) }] },
+  ], { generation: 'paged-shared-' + letter }));
+  for (const f of fixtures) assert(f.fuzzy.manifest.pages > 1);
   const common = createRequire(import.meta.url)('../dist/fuzzy.cjs');
-  const readers = [];
+  const readers = [], generations = [];
   try {
-    for (let i = 0; i < 160; i++) {
-      const Reader = i % 2 ? common.FuzzyReader : FuzzyReader;
-      const reader = new Reader(f.native.manifest, f.store, f.fuzzy.manifest, f.sidecar);
-      readers.push(reader);
-      await reader.open();
+    for (const f of fixtures) {
+      const group = [];
+      for (let i = 0; i < 80; i++) {
+        const Reader = i % 2 ? common.FuzzyReader : FuzzyReader;
+        const reader = new Reader(f.native.manifest, f.store, f.fuzzy.manifest, f.sidecar);
+        readers.push(reader); group.push(reader);
+        await reader.open();
+      }
+      const retained = group.reduce((bytes, reader) => bytes + reader.cacheUsage().trie, 0);
+      const limit = group[0].cacheUsage().sharedLimit;
+      assert(group.every(reader => reader.cacheUsage().trie > 0));
+      assert(retained > limit / 2 && retained < limit, 'Each generation fits independently');
+      generations.push(group);
     }
     const usage = readers.at(-1).cacheUsage();
     assert(usage.sharedBytes <= usage.sharedLimit);
     assert(usage.sharedBytes > usage.sharedLimit - 65536 * 2);
     assert.equal(readers[0].cacheUsage().trie, 0);
     for (const reader of readers) assert.equal(reader.cacheUsage().sharedBytes, usage.sharedBytes);
+    const survivingBytes = generations[1].reduce((bytes, reader) => bytes + reader.cacheUsage().trie, 0);
+    for (const reader of generations[0]) reader.clearCache();
+    assert.equal(generations[1][0].cacheUsage().sharedBytes, survivingBytes);
+    assert(generations[1].every(reader => reader.cacheUsage().trie > 0));
   } finally {
     for (const reader of readers) reader.clearCache();
   }
   assert.equal(readers.at(-1).cacheUsage().sharedBytes, 0);
+});
+
+test('a smaller local page cache evicts its least recently used page within the shared budget', async () => {
+  const rows = Array.from({ length: 3 }, (_, index) => ({
+    id: 'doc-' + String(index).padStart(3, '0'), names: [{ kind: 'title', text: 'alpha' }],
+  }));
+  const f = fixture(rows, { generation: 'paged-local-recency', idsPerPage: 1 }), reads = [];
+  const reader = new FuzzyReader(f.native.manifest, {
+    async readPages(generation, kind, pages) {
+      if (kind === 'ids') reads.push(...pages);
+      return f.store.readPages(generation, kind, pages);
+    },
+  }, f.fuzzy.manifest, f.sidecar, { posting: { pageCacheBytes: 2100, idCacheBytes: 0 } });
+  try {
+    // Exercise the native ID path used by optional coverage without a separate ID cache.
+    for (const ordinal of [0, 1, 0, 2, 0]) {
+      assert.deepEqual(await reader.posting.objectIds([ordinal]), [rows[ordinal].id]);
+      assert(reader.cacheUsage().posting.pages <= 2100);
+    }
+    assert.deepEqual(reads, [0, 1, 2], 'The recent page survives local pressure');
+    assert.deepEqual(await reader.posting.objectIds([1]), [rows[1].id]);
+    assert.deepEqual(reads, [0, 1, 2, 1], 'The untouched older page is reread');
+  } finally { reader.clearCache(); }
+  assert.equal(reader.cacheUsage().posting.pages, 0);
+  assert.equal(reader.cacheUsage().sharedBytes, 0);
 });
 
 test('cancellation detaches from a later directory page while a survivor finishes', async () => {

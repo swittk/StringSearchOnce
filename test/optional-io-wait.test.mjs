@@ -50,7 +50,7 @@ async function collect(reader, options = {}) {
   }
 }
 function gatedReader(kind, generation = built, onFirstRead) {
-  const entered = deferred(), gate = deferred(), requests = [], allReads = [];
+  const entered = deferred(), gate = deferred(), requests = [], allReads = [], state = { gateEntered: false };
   const reader = new PostingReader(generation.manifest, {
     async readPages(name, readKind, pages) {
       assert.equal(name, generation.manifest.generation);
@@ -58,13 +58,13 @@ function gatedReader(kind, generation = built, onFirstRead) {
       if (readKind === kind) {
         requests.push([...pages]);
         if (requests.length === 1) {
-          onFirstRead?.(); entered.resolve(); await gate.promise;
+          onFirstRead?.(); state.gateEntered = true; entered.resolve(); await gate.promise;
         }
       }
       return pagesFor(generation, readKind, pages);
     },
   });
-  return { reader, entered, gate, requests, allReads };
+  return { reader, entered, gate, requests, allReads, state };
 }
 function capture(cancelled, active, noSignal, f) {
   return { cancelled: cancelled.state, reason: cancelled.error, active: active.state,
@@ -121,7 +121,7 @@ for (const kind of ['descriptors', 'postings', 'ids']) {
       controller.abort(reason); await turn();
       before = capture(cancelled, active, noSignal, f);
     } finally {
-      f.gate.reject(failure);
+      if (f.state.gateEntered) f.gate.reject(failure); else f.gate.resolve();
       await bounded(Promise.all([cancelled.done, active?.done, noSignal?.done]), 'drain failed ' + kind);
     }
     assertDetached(before, reason); assert.equal(cancelled.error, reason);
@@ -181,7 +181,8 @@ test('a synchronous ID-prefetch abort observes the later failed transport and pe
     await bounded(f.entered.promise, 'enter ID prefetch'); await turn();
     before = { state: cancelled.state, error: cancelled.error, requests: f.requests.map(pages => [...pages]) };
   } finally {
-    f.gate.reject(failure); await bounded(cancelled.done, 'drain cancelled ID prefetch');
+    if (f.state.gateEntered) f.gate.reject(failure); else f.gate.resolve();
+    await bounded(cancelled.done, 'drain cancelled ID prefetch');
     // All reader-owned page fills must observe rejection even though this caller
     // detached before the transport failed. Do not suppress unhandled rejections.
     await turn();

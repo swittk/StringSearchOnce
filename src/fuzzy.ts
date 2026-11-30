@@ -246,11 +246,13 @@ export class FuzzyReader {
         }
         if (!page && (activation === 'off' || activation === 'underfilled' && result.results.length === limit)) return finish();
       } catch (error) {
-        if (!(error instanceof Error) || options.signal?.aborted && error === options.signal.reason) throw error;
+        if (!(error instanceof Error) ||
+          error.message !== 'POSTING_SOURCE_CANDIDATE_LIMIT' && error.message !== 'POSTING_CURSOR_LIMIT' &&
+          error.message !== 'POSTING_MATCHED_TERM_LIMIT') throw error;
+        work.check();
         if (error.message === 'POSTING_SOURCE_CANDIDATE_LIMIT') incomplete('sourceCandidates');
         else if (error.message === 'POSTING_CURSOR_LIMIT') { result.cursorSteps = maxCursors; incomplete('cursorSteps'); }
-        else if (error.message === 'POSTING_MATCHED_TERM_LIMIT') incomplete('ordinaryTerms');
-        else throw error;
+        else incomplete('ordinaryTerms');
         return finish();
       }
     }

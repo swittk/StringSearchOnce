@@ -101,18 +101,38 @@ async function distance(q: PreparedFuzzy, text: string, scope: 'whole' | 'prefix
   }
   return Math.min(q.radius + 1, scope === 'whole' ? previous[length]! : best);
 }
+const tokenWhitespace = /\s/u;
+/** Scan one normalized name without retaining its full token list. */
+async function tokenDistance(q: PreparedFuzzy, text: string, scope: 'whole' | 'prefix',
+  work: FuzzyWork): Promise<number> {
+  work.check();
+  let offset = 0, scanned = 0, best = q.radius + 1;
+  while (offset < text.length) {
+    const start = offset;
+    while (offset < text.length && !tokenWhitespace.test(text[offset]!)) {
+      offset++;
+      if (++scanned === 8192) { await work.yield(); scanned = 0; }
+    }
+    best = Math.min(best, await distance(q, text.slice(start, offset), scope, work));
+    while (offset < text.length && tokenWhitespace.test(text[offset]!)) {
+      offset++;
+      if (++scanned === 8192) { await work.yield(); scanned = 0; }
+    }
+  }
+  return best;
+}
 /** [distance, match scope, configured name priority]. */
 export type FuzzyScore = readonly [number, number, number];
 export async function scoreFuzzy(names: readonly PostingName[], q: PreparedFuzzy,
   kinds: ReadonlyMap<string, number>, work: FuzzyWork): Promise<FuzzyScore | undefined> {
-  const prepared: { text: string; words: string[]; kind: number }[] = [];
+  const prepared: { text: string; kind: number }[] = [];
   let preparedNames = 0;
   for (const name of names) {
     if (++preparedNames % 64 === 0) await work.yield();
     const kind = kinds.get(name.kind);
     if (kind === undefined) continue;
     const text = fuzzyText(name.text, q.caseSensitive);
-    if (text) prepared.push({ text, words: text.split(/\s+/u), kind });
+    if (text) prepared.push({ text, kind });
   }
   if (q.scope === 'multiword') {
     let total = 0, kind = Infinity;
@@ -120,8 +140,8 @@ export async function scoreFuzzy(names: readonly PostingName[], q: PreparedFuzzy
       const word = q.words[i]!, part = { ...q, text: word, points: Array.from(word) };
       const scope = q.lastWordPrefix && i === q.words.length - 1 ? 'prefix' : 'whole';
       let cost = q.radius + 1, selected = Infinity;
-      for (const name of prepared) for (const token of name.words) {
-        const value = await distance(part, token, scope, work);
+      for (const name of prepared) {
+        const value = await tokenDistance(part, name.text, scope, work);
         if (value < cost || value === cost && name.kind < selected) { cost = value; selected = name.kind; }
       }
       total += cost; kind = Math.min(kind, selected);
@@ -136,10 +156,10 @@ export async function scoreFuzzy(names: readonly PostingName[], q: PreparedFuzzy
   };
   for (const name of prepared) {
     accept(await distance(q, name.text, 'whole', work), 0, name.kind);
-    for (const token of name.words) accept(await distance(q, token, 'whole', work), 1, name.kind);
+    accept(await tokenDistance(q, name.text, 'whole', work), 1, name.kind);
     if (q.scope === 'prefix') {
       accept(await distance(q, name.text, 'prefix', work), 2, name.kind);
-      for (const token of name.words) accept(await distance(q, token, 'prefix', work), 2, name.kind);
+      accept(await tokenDistance(q, name.text, 'prefix', work), 2, name.kind);
     }
     if (q.scope === 'infix') accept(await distance(q, name.text, 'infix', work), 3, name.kind);
   }

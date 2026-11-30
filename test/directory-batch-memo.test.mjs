@@ -127,3 +127,26 @@ test('directory batch reuse respects exclusive lower and inclusive upper fences 
     assert.equal(found.result[1][0][0], upperFence);
   } finally { f.clear(); }
 });
+
+test('one variant reuses two alternating oversized directory ranges within an exact-key batch', async () => {
+  const f = await fixture();
+  try {
+    const pages = [targetPage - 1, targetPage];
+    const ranges = pages.map(number => directory[number].flatMap(([, page]) => lexicon[page].map(entry => entry[0])));
+    const keys = Array.from({ length: 256 }, (_, index) => {
+      const range = ranges[index % 2];
+      return index % 9 === 0 ? range.at(-1) : range[(index * 7) % range.length];
+    });
+    for (const signal of [undefined, new AbortController().signal]) {
+      const found = await f.lookup(keys, signal);
+      assert.deepEqual(found.result, expected(keys));
+      for (const page of pages) {
+        const reads = found.directoryReads.filter(number => number === page).length;
+        assert(reads >= 1 && reads <= 2,
+          'Each physical range is resolved once; the other binary search may also probe it');
+      }
+      assert(found.directoryReads.length <= 2 * (Math.ceil(Math.log2(directory.length)) + 1),
+        'Alternating keys in one variant must not repeat the directory search per key');
+    }
+  } finally { f.clear(); }
+});
