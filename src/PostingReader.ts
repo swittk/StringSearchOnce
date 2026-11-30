@@ -670,6 +670,9 @@ type DirectoryWaiter = {
   resolve: () => void; reject: (error: unknown) => void;
 };
 type DirectoryLoad = { promise: Promise<void>; waiters?: Set<DirectoryWaiter> };
+type DirectoryBatchMemo = {
+  current?: { entries: readonly DirectoryEntry[]; lower: string | undefined; upper: string };
+};
 
 /**
  * Read one immutable generation. The lexicon contains terms and page offsets,
@@ -681,7 +684,7 @@ export class PostingReader {
   private readonly pendingDirectory = new Map<number, SharedRead<readonly DirectoryEntry[]>>();
   private lexiconCache: ByteCache<readonly PostingTerm[]>;
   private readonly pendingLexicon = new Map<number, Promise<readonly PostingTerm[]>>();
-  private optionalLexiconWaits?: WeakMap<Promise<readonly PostingTerm[]>, SharedRead<readonly PostingTerm[]>>;
+  private optionalReadWaits?: WeakMap<Promise<unknown>, SharedRead<unknown>>;
   private opened?: DirectoryLoad;
   private readonly pageCache: ByteCache<PostingCachedPage>;
   private readonly chunkCache: ByteCache<PostingChunkValues>;
@@ -914,19 +917,30 @@ export class PostingReader {
     return pending.wait(signal);
   }
   /** Search physical directory pages; no resident array grows with the vocabulary. */
-  private async pagedDirectoryLowerBound(term: string, signal?: AbortSignal): Promise<number | undefined> {
-    let lo = 0, hi = this.manifest.directoryPages;
-    let selected: readonly DirectoryEntry[] | undefined;
-    while (lo < hi) {
-      signal?.throwIfAborted();
-      const mid = lo + Math.floor((hi - lo) / 2), page = await this.readDirectoryPage(mid, signal);
-      signal?.throwIfAborted();
-      if (page[page.length - 1]![0] < term) lo = mid + 1;
-      else { hi = mid; selected = page; }
+  private async pagedDirectoryLowerBound(term: string, signal?: AbortSignal,
+    memo?: DirectoryBatchMemo): Promise<number | undefined> {
+    signal?.throwIfAborted();
+    const remembered = memo?.current;
+    let entries: readonly DirectoryEntry[];
+    if (remembered && (remembered.lower === undefined || term > remembered.lower) && term <= remembered.upper) {
+      entries = remembered.entries;
+    } else {
+      let lo = 0, hi = this.manifest.directoryPages;
+      let selected: readonly DirectoryEntry[] | undefined, lower: string | undefined;
+      while (lo < hi) {
+        signal?.throwIfAborted();
+        const mid = lo + Math.floor((hi - lo) / 2), page = await this.readDirectoryPage(mid, signal);
+        signal?.throwIfAborted();
+        const last = page[page.length - 1]![0];
+        if (last < term) { lo = mid + 1; lower = last; }
+        else { hi = mid; selected = page; }
+      }
+      if (lo === this.manifest.directoryPages) return undefined;
+      entries = selected!;
+      // At convergence the last failed page is the exact predecessor; page zero has none.
+      if (memo) memo.current = { entries, lower, upper: entries[entries.length - 1]![0] };
     }
-    if (lo === this.manifest.directoryPages) return undefined;
-    const entries = selected!;
-    lo = 0; hi = entries.length;
+    let lo = 0, hi = entries.length;
     while (lo < hi) {
       const mid = lo + Math.floor((hi - lo) / 2);
       if (entries[mid]![0] < term) lo = mid + 1;
@@ -1002,34 +1016,39 @@ export class PostingReader {
       this.pendingLexicon.set(number, pending);
     }
     if (!signal) return pending;
-    // Keep the fill reader-owned; aborted page waiters release their request state.
-    const waits = this.optionalLexiconWaits ??= new WeakMap();
-    let shared = waits.get(pending);
+    return this.waitForOptionalRead(pending, signal);
+  }
+  private waitForOptionalRead<T>(fill: Promise<T>, signal: AbortSignal): Promise<T> {
+    // Observe reader-owned fills before wait() can reject an already-aborted caller.
+    const waits = this.optionalReadWaits ??= new WeakMap<Promise<unknown>, SharedRead<unknown>>();
+    let shared = waits.get(fill);
     if (!shared) {
-      const fill = pending;
-      shared = new SharedRead(() => fill);
+      shared = new SharedRead<unknown>(() => fill);
       waits.set(fill, shared);
     }
-    return shared.wait(signal);
+    // The value type follows the identical promise used as the weak-map key.
+    return shared.wait(signal) as Promise<T>;
   }
-  private readDescriptor(index: number): PostingChunk | Promise<PostingChunk> {
+  private readDescriptor(index: number, signal?: AbortSignal): PostingChunk | Promise<PostingChunk> {
     const page = Math.floor(index / this.manifest.descriptorsPerPage);
     const position = index % this.manifest.descriptorsPerPage;
     const cached = this.pageCache.get('descriptors:' + page);
     if (cached) return descriptorAt(postingCachedPageBytes(cached), position);
-    return this.readDescriptorPage(page, position);
+    return this.readDescriptorPage(page, position, signal);
   }
-  private async readDescriptorPage(page: number, position: number): Promise<PostingChunk> {
-    return descriptorAt(await this.readPage('descriptors', page), position);
+  private async readDescriptorPage(page: number, position: number, signal?: AbortSignal): Promise<PostingChunk> {
+    return descriptorAt(await this.readPage('descriptors', page, signal), position);
   }
-  private async readPage(kind: PostingPageKind, page: number): Promise<Uint8Array> {
+  private async readPage(kind: PostingPageKind, page: number, signal?: AbortSignal): Promise<Uint8Array> {
     const key = kind + ':' + page;
     const hit = this.pageCache.get(key);
     if (hit) return postingCachedPageBytes(hit);
-    const pending = this.pendingPages.get(key);
-    if (pending) return pending;
-    this.startPageReads(kind, [page]);
-    return this.pendingPages.get(key)!;
+    let pending = this.pendingPages.get(key);
+    if (!pending) {
+      this.startPageReads(kind, [page]);
+      pending = this.pendingPages.get(key)!;
+    }
+    return signal ? this.waitForOptionalRead(pending, signal) : pending;
   }
   private startPageReads(kind: PostingPageKind, numbers: readonly number[]): void {
     const read = (async () => {
@@ -1054,7 +1073,7 @@ export class PostingReader {
       this.pendingPages.set(key, pending);
     }
   }
-  private readChunk(chunk: PostingChunk): PostingChunkValues | Promise<PostingChunkValues> {
+  private readChunk(chunk: PostingChunk, signal?: AbortSignal): PostingChunkValues | Promise<PostingChunkValues> {
     // Native bounds: <1M pages, <128 KiB offset and at most 4096 five-byte IDs.
     // The complete page/offset/length identity fits exactly below 2^52.
     const key = (chunk[0] * 131072 + chunk[1]) * 32768 + chunk[2];
@@ -1065,7 +1084,7 @@ export class PostingReader {
       pending = this.loadChunk(chunk, key);
       this.pendingChunks.set(key, pending);
     }
-    return pending;
+    return signal ? this.waitForOptionalRead(pending, signal) : pending;
   }
   private async loadChunk(chunk: PostingChunk, key: number): Promise<PostingChunkValues> {
     try {
@@ -1101,10 +1120,14 @@ export class PostingReader {
     const variants = includeCaseSensitiveKeys ? 2 : 1;
     const matches = new Array<PostingTerm | undefined>(terms.length * variants);
     const requests = new Map<number, { key: string; slot: number }[]>();
+    const directoryMemo: DirectoryBatchMemo | undefined = this.sharedCache ? {} : undefined;
+    const caseDirectoryMemo: DirectoryBatchMemo | undefined = this.sharedCache && variants === 2 ? {} : undefined;
     for (let index = 0; index < terms.length; index++) {
       for (let variant = 0; variant < variants; variant++) {
         const key = variant ? caseSensitivePostingPrefix + terms[index]! : terms[index]!;
-        const number = this.sharedCache ? await this.pagedDirectoryLowerBound(key, signal) : this.exactPage(key);
+        const number = this.sharedCache
+          ? await this.pagedDirectoryLowerBound(key, signal, variant ? caseDirectoryMemo : directoryMemo)
+          : this.exactPage(key);
         if (number === undefined) continue;
         let group = requests.get(number);
         if (!group) { group = []; requests.set(number, group); }
@@ -1264,7 +1287,7 @@ export class PostingReader {
     if (missing.length === 1) {
       signal?.throwIfAborted();
       const number = missing[0]!;
-      pages.set(number, await this.readIdPage(number));
+      pages.set(number, await this.readIdPage(number, signal));
     } else {
       // Keep the existing four-page cold-response bound and only call-local decoded pages.
       for (let start = 0; start < missing.length; start += 4) {
@@ -1272,7 +1295,7 @@ export class PostingReader {
         const batch = missing.slice(start, start + 4);
         this.prefetchIdPages(batch);
         await completeReads(batch.map(async (number) => {
-          pages!.set(number, await this.readIdPage(number));
+          pages!.set(number, await this.readIdPage(number, signal));
         }));
       }
     }
@@ -1299,13 +1322,13 @@ export class PostingReader {
     if (unread.length > 1) this.startPageReads('ids', unread);
   }
 
-  private async readIdPage(number: number): Promise<PostingObjectIdPage> {
+  private async readIdPage(number: number, signal?: AbortSignal): Promise<PostingObjectIdPage> {
     const key = 'ids:' + number;
     const cached = this.pageCache.get(key);
     if (cached && !(cached instanceof Uint8Array)) return cached;
     let bytes = cached;
     if (!bytes) {
-      bytes = await this.readPage('ids', number);
+      bytes = await this.readPage('ids', number, signal);
       // A concurrent consumer may already have parsed the shared raw response.
       const shared = this.pageCache.get(key);
       if (shared && !(shared instanceof Uint8Array)) return shared;
@@ -1330,8 +1353,8 @@ export class PostingReader {
       // A descriptor await can resume into another descriptor or chunk access.
       // Guard the optional cursor's accesses without cancelling shared reads.
       const leaf = new ListCursor(entry,
-        (index) => { signal?.throwIfAborted(); return this.readDescriptor(firstDescriptor + index); },
-        (chunk) => { signal?.throwIfAborted(); return this.readChunk(chunk); }, tick);
+        (index) => { signal?.throwIfAborted(); return this.readDescriptor(firstDescriptor + index, signal); },
+        (chunk) => { signal?.throwIfAborted(); return this.readChunk(chunk, signal); }, tick);
       size += entry.length === 2 ? 1 : entry[1];
       leaves.push({ peek: () => leaf.peek(), seek: async (target) => {
         const pending = checkpoint(); if (pending) await pending;
@@ -1714,7 +1737,7 @@ export class PostingReader {
         const page = Math.floor(mid / idsPerPage);
         if (page !== loadedPage) {
           signal?.throwIfAborted();
-          ids = await this.readIdPage(page);
+          ids = await this.readIdPage(page, signal);
           loadedPage = page;
         }
         id = postingObjectIdAt(ids!, mid % idsPerPage);
