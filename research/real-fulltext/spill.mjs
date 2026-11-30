@@ -5,9 +5,11 @@ import { fields, encodePostingEntries, decodePage } from './index.mjs';
 import { defaultAnalyzer, compileAnalyzer } from './analyzer.mjs';
 import { closeOwned, finishCleanup } from './owned-resources.mjs';
 
-export function validateSpillOptions({ chunkRows = 256, fanIn = 32 } = {}) {
+export function validateSpillOptions({ chunkRows = 256, fanIn = 32, pendingByteBudget = Infinity } = {}) {
   if (!Number.isSafeInteger(chunkRows) || chunkRows < 1) throw new RangeError('chunkRows must be a positive integer');
   if (!Number.isSafeInteger(fanIn) || fanIn < 2) throw new RangeError('fanIn must be an integer of at least two');
+  if (pendingByteBudget !== Infinity && (!Number.isSafeInteger(pendingByteBudget) || pendingByteBudget < 1))
+    throw new RangeError('pendingByteBudget must be a positive safe integer or Infinity');
 }
 function writeAll(fd, bytes) {
   let offset = 0;
@@ -96,7 +98,7 @@ export function mergeRuns(paths, positions, chunkRows, emit, stats) {
 export function spillPostingRuns(rows, { directory, positions = true, analyzer = defaultAnalyzer, preAnalyzed = false,
   chunkRows = 256, pendingRowBudget = 250000, pendingPositionBudget = 2000000,
   pendingByteBudget = Infinity, fanIn = 32, compressRuns = true, onProgress = () => {} } = {}, onDocument = () => {}) {
-  validateSpillOptions({ chunkRows, fanIn });
+  validateSpillOptions({ chunkRows, fanIn, pendingByteBudget });
   const analyze = compileAnalyzer(analyzer); mkdirSync(directory, { recursive: true });
   const work = mkdtempSync(join(directory, 'spill-runs-'));
   const cleanup = () => rmSync(work, { recursive: true, force: true });

@@ -1,6 +1,6 @@
-import { openSync, writeFileSync, mkdirSync, statSync, fstatSync } from 'node:fs';
+import { openSync, mkdirSync, statSync, fstatSync, renameSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { encodePostingEntries, decodePage, scoreTerm } from './index.mjs';
 import { LexiconWriter, PAGE_BYTES, DOCUMENT_BYTES, BLOCK_BYTES, writeAll, readAt, PageCache, IDENTITY_ENCODING } from './paged-storage.mjs';
 import { closeOwned, cleanupAll, finishCleanup } from './owned-resources.mjs';
@@ -85,8 +85,8 @@ export class PagedIndexWriter {
     this.lexicon.add(this.term, info);
     if (++this.terms % 100000 === 0) this.onProgress({ terms: this.terms, blocks: this.blockCount, postingBytes: this.postingOffset });
   }
-  finish() {
-    let failed = false;
+  finish(beforePublish = () => {}) {
+    const publication = {}; let failed = false;
     try {
       this.finishTerm(); this.term = undefined;
       closeOwned(this, 'postings'); closeOwned(this, 'blocks');
@@ -94,10 +94,18 @@ export class PagedIndexWriter {
       const manifest = { version: 'paged-fts-1', identityEncoding: IDENTITY_ENCODING, ...this.profile, blocks: this.blockCount, ...tree,
         boundsProfile: { weights: [1, 1], k1: 1.2, b: 0.75 }, postingsSha256: this.hash.digest('hex'), files: {} };
       for (const name of pagedFiles) manifest.files[name] = statSync(join(this.directory, name)).size;
-      writeFileSync(join(this.directory, 'manifest.json'), JSON.stringify(manifest) + '\n');
+      beforePublish();
+      publication.path = join(this.directory, 'manifest-' + randomUUID() + '.tmp');
+      publication.fd = openSync(publication.path, 'wx'); publication.created = true;
+      writeAll(publication.fd, Buffer.from(JSON.stringify(manifest) + '\n'));
+      closeOwned(publication, 'fd');
+      renameSync(publication.path, join(this.directory, 'manifest.json')); publication.created = false;
       return manifest;
     } catch (error) { failed = true; throw error; }
-    finally { finishCleanup([() => this.close()], failed); }
+    finally {
+      finishCleanup([() => closeOwned(publication, 'fd'),
+        () => { if (publication.created) unlinkSync(publication.path); }, () => this.close()], failed);
+    }
   }
   close() {
     cleanupAll([() => closeOwned(this, 'postings'), () => closeOwned(this, 'blocks'), () => this.lexicon?.close()]);

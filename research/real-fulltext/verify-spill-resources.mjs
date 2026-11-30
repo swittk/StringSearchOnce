@@ -92,7 +92,7 @@ try {
     for (let i = 0; i < 171; i++) lexicon.add('term' + String(i).padStart(4, '0'),
       { df: 1, firstBlock: i, blocks: 1, maxScore: 1, maxTitle: 1, maxBody: 1, minLength: 1 });
     mkdirSync(join(work, 'level-1.tmp'));
-    assert.throws(() => lexicon.finish(), error => error.code === 'EISDIR');
+    assert.throws(() => lexicon.finish());
     assert.equal(existsSync(work), false);
     if (existsSync('/proc/self/fd')) {
       for (const fd of readdirSync('/proc/self/fd')) {

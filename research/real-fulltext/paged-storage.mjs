@@ -73,6 +73,7 @@ export function fileByteStore(directory, names, { readSlabBytes = 0 } = {}) {
   };
   try {
     for (const name of names) {
+      if (files.has(name)) continue;
       const file = { fd: openSync(join(directory, name), 'r'), size: 0 };
       files.set(name, file); file.size = fstatSync(file.fd).size;
     }
@@ -140,7 +141,11 @@ export class PagedBytes {
 }
 export function writeAll(fd, bytes, position = null) {
   let offset = 0;
-  while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset, position === null ? null : position + offset);
+  while (offset < bytes.length) {
+    const count = writeSync(fd, bytes, offset, bytes.length - offset, position === null ? null : position + offset);
+    if (count === 0) throw new Error('Index write made no progress');
+    offset += count;
+  }
 }
 export function readAt(fd, position, length) {
   const bytes = Buffer.allocUnsafeSlow(length); let received = 0;
