@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, existsSync, mkdirSync, writeFileSync, readdirSync, readFileSync, readlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spillPostingRuns, mergeRuns } from './spill.mjs';
 import { buildPagedSpillIndex } from './paged-spill.mjs';
@@ -22,7 +22,7 @@ try {
   try {
     assert(generated.stats.mergePasses > 1); assert(generated.runs.length <= 2);
     const work = readdirSync(output).find(name => name.startsWith('spill-runs-'));
-    assert.deepEqual(readdirSync(join(output, work)).sort(), generated.runs.map(path => path.slice(path.lastIndexOf('/') + 1)).sort()); checks++;
+    assert.deepEqual(readdirSync(join(output, work)).sort(), generated.runs.map(path => basename(path)).sort()); checks++;
   } finally { generated.cleanup(); }
   assert.equal(readFileSync(sentinel, 'utf8'), 'existing unrelated evidence');
   assert.deepEqual(readdirSync(output), ['keep.txt']); checks++;

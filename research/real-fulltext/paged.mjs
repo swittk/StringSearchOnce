@@ -1,4 +1,4 @@
-import { PagedBytes, DiskMetadata, sharedPageCache, PAGE_BYTES, DOCUMENT_BYTES } from './paged-storage.mjs';
+import { PagedBytes, DiskMetadata, sharedPageCache, PAGE_BYTES, DOCUMENT_BYTES, decodeIdentity } from './paged-storage.mjs';
 import { compileAnalyzer } from './analyzer.mjs';
 import { scoreFrequency, orderedWithin } from './index.mjs';
 import { decodePackedRaw } from './packed.mjs';
@@ -133,12 +133,12 @@ export class PagedTextReader {
         let cursor = byTerm.get(token);
         if (!byTerm.has(token)) {
           const term = await this.metadata.term(token, stats); check();
-          if (term) { cursor = new Cursor(this, term, stats, inflater, signal, rawScratch); await cursor.initialize(); cursors.push(cursor); }
+          if (term) { cursor = new Cursor(this, term, stats, inflater, signal, rawScratch); if (limit !== 0) await cursor.initialize(); cursors.push(cursor); }
           byTerm.set(token, cursor);
         }
         groups.push(cursor ? [{ term: token, edits: 0, df: cursor.term.df }] : []);
       }
-      if (!tokens.length || !cursors.length || (mode !== 'or' && groups.some(group => !group.length)))
+      if (limit === 0 || !tokens.length || !cursors.length || (mode !== 'or' && groups.some(group => !group.length)))
         return { results: [], stats, complete: true, expansion };
       const total = this.manifest.documents, average = this.manifest.totalTokens / total, orderedMode = mode === 'phrase' || mode === 'near';
       // Exact stored-generation scorer maxima; other weights retain lazy traversal with no pruning.
@@ -242,7 +242,7 @@ export class PagedTextReader {
           if (!admitted) stats.positionalRejected++;
         }
         if (admitted && (heap.length < limit || score >= heap[0].score)) {
-          const id = (await this.bytes.range('identities.bin', documentPage.readDoubleLE(documentAt + 8), documentPage.readUInt32LE(documentAt + 4), stats)).toString();
+          const id = decodeIdentity(await this.bytes.range('identities.bin', documentPage.readDoubleLE(documentAt + 8), documentPage.readUInt32LE(documentAt + 4), stats));
           const item = { id, score };
           if (sourcePolicy === 'snapshot') retain(heap, item, limit);
           else { pending.push(item); if (pending.length >= sourceBatch) await flush(); }

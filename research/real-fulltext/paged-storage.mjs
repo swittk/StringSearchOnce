@@ -1,7 +1,12 @@
-import { openSync, closeSync, readSync, writeSync, statSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs';
+import { openSync, readSync, writeSync, fstatSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { closeOwned, cleanupAll, finishCleanup } from './owned-resources.mjs';
 
 export const PAGE_BYTES = 8192;
+export const IDENTITY_ENCODING = 'json-string-v1';
+export function decodeIdentity(bytes) {
+  return JSON.parse(bytes.toString());
+}
 export const DOCUMENT_BYTES = 16;
 export const BLOCK_BYTES = 48;
 export const LEAF_BYTES = 48;
@@ -57,14 +62,21 @@ export const sharedPageCache = new PageCache();
 /** The reader accepts any immutable byte-range adapter; this adapter uses files. */
 export function fileByteStore(directory, names, { readSlabBytes = 0 } = {}) {
   const files = new Map();
-  for (const name of names) {
-    const fd = openSync(join(directory, name), 'r');
-    files.set(name, { fd, size: statSync(join(directory, name)).size });
-  }
   let slab, slabAt = 0;
   // Cumulative backing requests plus this store's active slab; returned views can outlive close.
   const allocationStats = { readCalls: 0, readBytes: 0, backingAllocations: 0, backingBytes: 0,
     slabAllocations: 0, directAllocations: 0, activeSlabBytes: 0 };
+  const close = () => {
+    const owned = [...files.values()]; files.clear();
+    slab = undefined; slabAt = 0; allocationStats.activeSlabBytes = 0;
+    cleanupAll(owned.map(file => () => closeOwned(file, 'fd')));
+  };
+  try {
+    for (const name of names) {
+      const file = { fd: openSync(join(directory, name), 'r'), size: 0 };
+      files.set(name, file); file.size = fstatSync(file.fd).size;
+    }
+  } catch (error) { finishCleanup([close], true); throw error; }
   const allocate = length => {
     if (!readSlabBytes || !length || length > readSlabBytes) {
       const bytes = Buffer.allocUnsafeSlow(length);
@@ -95,10 +107,7 @@ export function fileByteStore(directory, names, { readSlabBytes = 0 } = {}) {
       allocationStats.readCalls++; allocationStats.readBytes += received;
       return bytes;
     },
-    close() {
-      for (const file of files.values()) closeSync(file.fd); files.clear();
-      slab = undefined; slabAt = 0; allocationStats.activeSlabBytes = 0;
-    },
+    close,
   };
 }
 
@@ -151,7 +160,7 @@ export class LexiconWriter {
       this.lexicon = openSync(join(directory, 'lexicon.bin'), 'w');
       this.terms = openSync(join(directory, 'terms.bin'), 'w');
       this.summaries = openSync(join(this.work, 'level-0.tmp'), 'w');
-    } catch (error) { this.close(); throw error; }
+    } catch (error) { finishCleanup([() => this.close()], true); throw error; }
     this.node = Buffer.alloc(PAGE_BYTES); this.count = 0; this.pages = 0; this.termBytes = 0; this.termCount = 0; this.summaryCount = 0;
   }
   add(term, descriptor) {
@@ -176,38 +185,36 @@ export class LexiconWriter {
     this.node = Buffer.alloc(PAGE_BYTES); this.count = 0;
   }
   finish() {
+    let failed = false;
     try {
-      this.flushLeaf(); closeSync(this.summaries); this.summaries = undefined;
-      closeSync(this.terms); this.terms = undefined;
+      this.flushLeaf(); closeOwned(this, 'summaries'); closeOwned(this, 'terms');
       let count = this.summaryCount, level = 0, rootPage = count ? this.pages - 1 : null;
       while (count > 1) {
         const capacity = Math.floor((PAGE_BYTES - HEADER_BYTES) / BRANCH_BYTES); let nextCount = 0;
-        const input = openSync(join(this.work, 'level-' + level + '.tmp'), 'r');
+        const files = { input: openSync(join(this.work, 'level-' + level + '.tmp'), 'r') };
+        let levelFailed = false;
         try {
-          const output = openSync(join(this.work, 'level-' + (level + 1) + '.tmp'), 'w');
-          try {
-            for (let start = 0; start < count; start += capacity) {
-              const size = Math.min(capacity, count - start), rows = readAt(input, start * BRANCH_BYTES, size * BRANCH_BYTES);
-              const node = Buffer.alloc(PAGE_BYTES); node.writeUInt32LE(1, 0); node.writeUInt32LE(size, 4); rows.copy(node, HEADER_BYTES); writeAll(this.lexicon, node);
-              const summary = Buffer.from(rows.subarray((size - 1) * BRANCH_BYTES, size * BRANCH_BYTES));
-              summary.writeUInt32LE(this.pages, 12); writeAll(output, summary); rootPage = this.pages++;
-              nextCount++;
-            }
-          } finally { closeSync(output); }
-        } finally { closeSync(input); }
+          files.output = openSync(join(this.work, 'level-' + (level + 1) + '.tmp'), 'w');
+          for (let start = 0; start < count; start += capacity) {
+            const size = Math.min(capacity, count - start), rows = readAt(files.input, start * BRANCH_BYTES, size * BRANCH_BYTES);
+            const node = Buffer.alloc(PAGE_BYTES); node.writeUInt32LE(1, 0); node.writeUInt32LE(size, 4); rows.copy(node, HEADER_BYTES); writeAll(this.lexicon, node);
+            const summary = Buffer.from(rows.subarray((size - 1) * BRANCH_BYTES, size * BRANCH_BYTES));
+            summary.writeUInt32LE(this.pages, 12); writeAll(files.output, summary); rootPage = this.pages++;
+            nextCount++;
+          }
+        } catch (error) { levelFailed = true; throw error; }
+        finally { finishCleanup([() => closeOwned(files, 'output'), () => closeOwned(files, 'input')], levelFailed); }
         unlinkSync(join(this.work, 'level-' + level + '.tmp'));
         count = nextCount; level++;
       }
-      closeSync(this.lexicon); this.lexicon = undefined;
+      closeOwned(this, 'lexicon');
       return { rootPage, levels: level + 1, vocabulary: this.termCount, lexiconPages: this.pages, termBytes: this.termBytes };
-    } finally { this.close(); }
+    } catch (error) { failed = true; throw error; }
+    finally { finishCleanup([() => this.close()], failed); }
   }
   close() {
-    for (const key of ['lexicon', 'terms', 'summaries']) {
-      const fd = this[key]; this[key] = undefined;
-      if (fd !== undefined) closeSync(fd);
-    }
-    if (this.work) { rmSync(this.work, { recursive: true, force: true }); this.work = undefined; }
+    cleanupAll([() => closeOwned(this, 'lexicon'), () => closeOwned(this, 'terms'), () => closeOwned(this, 'summaries'),
+      () => { if (this.work) { rmSync(this.work, { recursive: true, force: true }); this.work = undefined; } }]);
   }
 }
 export class DiskMetadata {
@@ -239,7 +246,7 @@ export class DiskMetadata {
     return { length: row.readUInt32LE(0), idBytes: row.readUInt32LE(4), idOffset: row.readDoubleLE(8) };
   }
   async id(record, stats) {
-    return (await this.bytes.range('identities.bin', record.idOffset, record.idBytes, stats)).toString();
+    return decodeIdentity(await this.bytes.range('identities.bin', record.idOffset, record.idBytes, stats));
   }
   async block(ordinal, stats) {
     const row = await this.bytes.range('blocks.bin', ordinal * BLOCK_BYTES, BLOCK_BYTES, stats);

@@ -93,3 +93,16 @@ See [FINDINGS.md](FINDINGS.md) for complete-Thai and mixed-scale results, measur
 ## Query decoding allocation
 
 The paged research reader now reuses one raw decoding buffer per active query. `TEXT_RAW_SCRATCH=0` retains the owned-output control. [Raw scratch research](RAW_SCRATCH.md) records the qualified ownership/default behavior, allocation reduction, mixed latency result, and unresolved memory and disk gates.
+
+
+## Paged research file contracts
+
+New paged builds store each opaque ID as UTF-8 JSON string bytes and declare `identityEncoding: "json-string-v1"` in `manifest.json`. This preserves ordinary Unicode, lone UTF-16 surrogates, quotation marks and replacement characters as distinct JavaScript strings. The reader and writer use this single current representation; IDs are decoded directly as JSON strings.
+
+The ID representation costs two quote bytes for an ordinary ID, plus any JSON escaping. A million ordinary ordinal IDs therefore add 2,000,000 identity bytes, with the marker also adding manifest bytes. The manifest records actual payload sizes; reports must include this overhead and the required manifest in storage totals. Posting bytes, scoring bounds and result order are unchanged.
+
+`run-paged-build.mjs` and `convert-paged.mjs` require a fresh or empty output directory. Rejecting nonempty converter output also prevents overwriting input through directory, symlink or hardlink aliases. The paged build runner validates `TEXT_SPILL_BYTES` as a positive safe integer before creating output; its absent-value default is 8 MiB. It verifies the token export digest and document/token totals at input exhaustion, before final merge and manifest publication. A failed fresh build may retain incomplete `documents.bin` and `identities.bin` for inspection, but publishes no manifest on an input-integrity failure and removes owned spill scratch. Retry in another empty output; preexisting files are never cleared by these CLIs.
+
+Source-offset tables count original JSONL bytes, including CRLF separators and an unterminated final record, using a fixed-size scan buffer. Their receipt hashes the original bytes. The table and its `.json` receipt must both be absent: exclusive opens reject existing paths, including aliases of the input. Failure closes owned descriptors and attempts to remove only files created by that call. To rebuild successful outputs, choose fresh paths; retry a failed attempt only when both output paths are absent. A zero-limit search preserves term expansion metadata while skipping block-descriptor initialization, posting traversal and source callbacks.
+
+Focused regression sources are `verify-paged-review.mjs`, `verify-paged-cleanup.mjs` and `verify-paged-build-cli.mjs`; the CLI checks spawn only small synthetic builds with per-child time and output limits. These complement the existing query, inflater and spill-resource suites.

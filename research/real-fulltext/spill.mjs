@@ -1,8 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, openSync, closeSync, readSync, writeSync, writeFileSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, openSync, closeSync, readSync, writeSync, writeFileSync, fstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import { fields, encodePostingEntries, decodePage } from './index.mjs';
 import { defaultAnalyzer, compileAnalyzer } from './analyzer.mjs';
+import { closeOwned, finishCleanup } from './owned-resources.mjs';
 
 export function validateSpillOptions({ chunkRows = 256, fanIn = 32 } = {}) {
   if (!Number.isSafeInteger(chunkRows) || chunkRows < 1) throw new RangeError('chunkRows must be a positive integer');
@@ -33,8 +34,11 @@ function writeFrame(fd, term, entries, positions, stats) {
 }
 class Run {
   constructor(path, order, positions, stats) {
-    this.fd = openSync(path, 'r'); this.size = statSync(path).size; this.offset = 0; this.order = order; this.positions = positions; this.stats = stats;
-    try { this.advance(); } catch (error) { closeSync(this.fd); throw error; }
+    this.fd = openSync(path, 'r');
+    try {
+      this.size = fstatSync(this.fd).size; this.offset = 0; this.order = order; this.positions = positions; this.stats = stats;
+      this.advance();
+    } catch (error) { finishCleanup([() => this.close()], true); throw error; }
   }
   advance() {
     if (this.offset === this.size) { this.term = null; return; }
@@ -46,7 +50,7 @@ class Run {
     const bytes = readAt(this.fd, this.payloadBytes, this.payloadOffset); this.stats.spillBytesRead += bytes.length;
     return decodePage(bytes, this.positions, this.stats.compressRuns).entries;
   }
-  close() { closeSync(this.fd); }
+  close() { closeOwned(this, 'fd'); }
 }
 function before(a, b) { return a.term < b.term || a.term === b.term && a.order < b.order; }
 function push(heap, value) {
@@ -65,7 +69,7 @@ function pop(heap) {
 }
 export function mergeRuns(paths, positions, chunkRows, emit, stats) {
   validateSpillOptions({ chunkRows });
-  const runs = [], heap = [];
+  const runs = [], heap = []; let failed = false;
   try {
     for (let order = 0; order < paths.length; order++) {
       const run = new Run(paths[order], order, positions, stats); runs.push(run);
@@ -84,7 +88,8 @@ export function mergeRuns(paths, positions, chunkRows, emit, stats) {
       }
       if (chunk.length) emit(term, chunk);
     }
-  } finally { for (const run of runs) run.close(); }
+  } catch (error) { failed = true; throw error; }
+  finally { finishCleanup(runs.map(run => () => run.close()), failed); }
 }
 
 /** Bounded run generation shared by the legacy control and the paged metadata builder. */
@@ -95,7 +100,7 @@ export function spillPostingRuns(rows, { directory, positions = true, analyzer =
   const analyze = compileAnalyzer(analyzer); mkdirSync(directory, { recursive: true });
   const work = mkdtempSync(join(directory, 'spill-runs-'));
   const cleanup = () => rmSync(work, { recursive: true, force: true });
-  let complete = false;
+  let complete = false, failed = false;
   try {
     const terms = new Map(); let documents = 0, totalTokens = 0, pendingRows = 0, pendingPositions = 0, pendingBytes = 0;
     let runCount = 0, runPrefix = 'initial-';
@@ -106,12 +111,14 @@ export function spillPostingRuns(rows, { directory, positions = true, analyzer =
     function flush() {
       if (!pendingRows) return;
       const path = join(work, 'initial-' + stats.initialRuns++ + '.bin'), fd = openSync(path, 'wx');
+      let writeFailed = false;
       try {
         for (const term of [...terms.keys()].sort()) {
           const entries = terms.get(term);
           for (let start = 0; start < entries.length; start += chunkRows) writeFrame(fd, term, entries.slice(start, start + chunkRows), positions, stats);
         }
-      } finally { closeSync(fd); }
+      } catch (error) { writeFailed = true; throw error; }
+      finally { finishCleanup([() => closeSync(fd)], writeFailed); }
       runCount++; terms.clear(); pendingRows = 0; pendingPositions = 0; pendingBytes = 0;
       onProgress({ stage: 'spill', runs: runCount, documents });
     }
@@ -149,8 +156,10 @@ export function spillPostingRuns(rows, { directory, positions = true, analyzer =
         const paths = [];
         for (let i = start; i < Math.min(runCount, start + fanIn); i++) paths.push(join(work, runPrefix + i + '.bin'));
         const path = join(work, nextPrefix + nextCount++ + '.bin'), fd = openSync(path, 'wx');
+        let writeFailed = false;
         try { mergeRuns(paths, positions, chunkRows, (term, entries) => writeFrame(fd, term, entries, positions, stats), stats); }
-        finally { closeSync(fd); }
+        catch (error) { writeFailed = true; throw error; }
+        finally { finishCleanup([() => closeSync(fd)], writeFailed); }
         // Retire inputs only after their replacement has been closed successfully.
         for (const input of paths) unlinkSync(input);
       }
@@ -160,7 +169,8 @@ export function spillPostingRuns(rows, { directory, positions = true, analyzer =
     for (let i = 0; i < runCount; i++) runs.push(join(work, runPrefix + i + '.bin'));
     complete = true;
     return { runs, stats, documents, totalTokens, cleanup };
-  } finally { if (!complete) cleanup(); }
+  } catch (error) { failed = true; throw error; }
+  finally { if (!complete) finishCleanup([cleanup], failed); }
 }
 
 export function buildSpillIndex(rows, options = {}) {
@@ -168,16 +178,19 @@ export function buildSpillIndex(rows, options = {}) {
   const ids = [], lengths = [];
   const generated = spillPostingRuns(rows, options, (id, length) => { ids.push(id); lengths.push(length); });
   const { runs, stats, totalTokens } = generated;
+  let failed = false;
   try {
     const lexicon = new Map(), pageSizes = []; let postingBytes = 0, rawPostingBytes = 0;
     const postingsPath = join(directory, 'postings.bin'), fd = openSync(postingsPath, 'w');
+    let writeFailed = false;
     try {
       mergeRuns(runs, positions, chunkRows, (term, entries) => {
         let info = lexicon.get(term); if (!info) { info = { df: 0, chunks: [] }; lexicon.set(term, info); }
         const encoded = encodePostingEntries(entries, 0, entries.length, positions); info.df += entries.length; info.chunks.push(pageSizes.length);
         pageSizes.push(encoded.page.length); postingBytes += encoded.page.length; rawPostingBytes += encoded.rawBytes; writeAll(fd, encoded.page);
       }, stats);
-    } finally { closeSync(fd); }
+    } catch (error) { writeFailed = true; throw error; }
+    finally { finishCleanup([() => closeSync(fd)], writeFailed); }
     stats.mergePasses++;
     const metadata = { version: 1, positions, analyzer, analyzerRuntime: { unicode: process.versions.unicode, icu: process.versions.icu },
       chunkRows, ids, lengths, totalTokens, terms: [...lexicon], pageSizes };
@@ -185,5 +198,6 @@ export function buildSpillIndex(rows, options = {}) {
     return { positions, analyzer, ids, lengths: Uint32Array.from(lengths), totalTokens, lexicon, pageSizes, metadataBytes, postingsPath,
       stats: { ...stats, documents: ids.length, vocabulary: lexicon.size, occurrences: totalTokens, pages: pageSizes.length,
         postingBytes, metadataBytes: metadataBytes.length, totalBytes: postingBytes + metadataBytes.length, rawPostingBytes } };
-  } finally { generated.cleanup(); }
+  } catch (error) { failed = true; throw error; }
+  finally { finishCleanup([() => generated.cleanup()], failed); }
 }

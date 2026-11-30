@@ -22,7 +22,7 @@ const sourcePolicy = process.env.TEXT_SOURCE_POLICY ?? 'current';
 const reference = process.env.TEXT_REFERENCE_RESULTS
   ? new Map(JSON.parse(readFileSync(process.env.TEXT_REFERENCE_RESULTS)).samples.map(sample => [sample.id, sample])) : null;
 const implementation = {};
-for (const name of ['paged.mjs', 'paged-storage.mjs', 'query-inflater.mjs', 'packed.mjs', 'index.mjs', 'analyzer.mjs', 'run-paged.mjs'])
+for (const name of ['paged.mjs', 'paged-storage.mjs', 'query-inflater.mjs', 'packed.mjs', 'index.mjs', 'analyzer.mjs', 'run-paged.mjs', 'owned-resources.mjs'])
   implementation[name] = createHash('sha256').update(readFileSync(new URL(name, import.meta.url))).digest('hex');
 const statsSum = {}, times = [], cpuStart = process.cpuUsage(), start = performance.now();
 const output = openSync(join(outputDirectory, 'samples.jsonl'), 'w');
@@ -46,7 +46,8 @@ try {
     if (process.env.TEXT_COLD_READER === '1') reader.clear();
     const found = await reader.search({ text: query.text, mode: 'or', limit: resultLimit, weights: [1, 1],
       sourceBatch: 32, algorithm, sourcePolicy, ...(source ? { fetchSources: source.fetch } : {}) });
-    const elapsedMs = performance.now() - begin, ids = found.results.map(row => row.id), scores = found.results.map(row => row.score);
+    const elapsedMs = performance.now() - begin, cpu = process.cpuUsage(used);
+    const ids = found.results.map(row => row.id), scores = found.results.map(row => row.score);
     if (reference) {
       const expected = reference.get(query.id);
       if (JSON.stringify(ids) !== JSON.stringify(expected.ids.slice(0, resultLimit)) ||
@@ -61,7 +62,7 @@ try {
         ? Math.max(previous, value) : previous + value;
     }
     maxActive = Math.max(maxActive, found.stats.activeBlockBytes);
-    const sample = { id: query.id, language: query.language, repetition, elapsedMs, cpu: process.cpuUsage(used),
+    const sample = { id: query.id, language: query.language, repetition, elapsedMs, cpu,
       ids, scores, complete: found.complete, metrics: quality, stats: found.stats, memory: process.memoryUsage(),
       sourceReads: source ? source.stats.reads - ioBefore.reads : 0, sourceBytes: source ? source.stats.bytes - ioBefore.bytes : 0 };
     writeAll(output, Buffer.from(JSON.stringify(sample) + '\n')); times.push(elapsedMs); completed++;
