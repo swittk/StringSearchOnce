@@ -114,6 +114,7 @@ async function tokenDistance(q: PreparedFuzzy, text: string, scope: 'whole' | 'p
       if (++scanned === 8192) { await work.yield(); scanned = 0; }
     }
     best = Math.min(best, await distance(q, text.slice(start, offset), scope, work));
+    if (best === 0) return 0;
     while (offset < text.length && tokenWhitespace.test(text[offset]!)) {
       offset++;
       if (++scanned === 8192) { await work.yield(); scanned = 0; }
@@ -194,6 +195,7 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
   // Parent and grandparent rows stay distinct for transposition scoring.
   const rows: Uint32Array[] = [initial];
   const stack: Frame[] = [{ at: 0, edge: -1, end: 0, all: false, previous: initial, best: length }];
+  let maskWords = 0;
   while (stack.length) {
     const frame = stack[stack.length - 1]!;
     if (frame.edge === -1) {
@@ -224,6 +226,7 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
             const loaded = trie.word(masksAt + base + word, work.signal);
             let bits = typeof loaded === 'number' ? loaded : await loaded;
             work.check();
+            if (++maskWords === 8192) { await work.yield(); maskWords = 0; }
             if (word === firstWord) bits &= firstMask;
             if (word === lastWord) bits &= lastMask;
             while (bits) {

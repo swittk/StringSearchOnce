@@ -652,7 +652,7 @@ test('cold-load cancellation survives an earlier listener stopping abort propaga
   const f = fixture([row('a', 'coffee')]), controller = new AbortController();
   const reason = new Error('cancelled shared waiter');
   controller.signal.addEventListener('abort', event => event.stopImmediatePropagation(), { once: true });
-  let release, started, loads = 0, cancelled = false;
+  let release, started, loads = 0, settled = false, rejected = false, cancellationError;
   const gate = new Promise(resolve => { release = resolve; });
   const entered = new Promise(resolve => { started = resolve; });
   const reader = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, {
@@ -662,16 +662,17 @@ test('cold-load cancellation survives an earlier listener stopping abort propaga
     },
   });
   const first = reader.search({ ...f.request, text: 'cofee', signal: controller.signal })
-    .then(() => assert.fail('cancelled search completed'), error => {
-      assert.equal(error, reason); cancelled = true;
+    .then(() => { settled = true; }, error => {
+      settled = true; rejected = true; cancellationError = error;
     });
   await entered;
   const survivor = reader.search({ ...f.request, text: 'cofee', signal: new AbortController().signal });
   controller.abort(reason);
   await new Promise(resolve => setImmediate(resolve));
-  const cancelledWhileLoading = cancelled;
+  const cancelledWhileLoading = settled && rejected;
   release();
   const [, result] = await Promise.all([first, survivor]);
+  assert.equal(cancellationError, reason);
   assert.equal(cancelledWhileLoading, true, 'cancellation must settle before the shared storage read');
   assert.deepEqual(ids(result), ['a']);
   await reader.open();
@@ -910,5 +911,119 @@ test('streamed source tokens preserve whitespace, per-word minima and name prior
       assert(edited.complete); assert.deepEqual(ids(edited), ['a', 'b', 'c']);
       assert.deepEqual(edited.results.map(hit => hit.distance), [0, 0, 1]);
     } finally { f.reader.clearCache(); }
+  }
+});
+
+
+test('a supplied sidecar byte ceiling must be a nonnegative safe integer', () => {
+  const f = fixture([row('a', 'cat')]);
+  const create = options => new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, f.sidecar, options);
+  for (const maxIndexBytes of [NaN, Infinity, -Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])
+    assert.throws(() => create({ maxIndexBytes }), /FUZZY_INDEX_LIMIT/);
+  assert.throws(() => create({ maxIndexBytes: 0 }), /FUZZY_INDEX_LIMIT/);
+  assert.throws(() => create({ maxIndexBytes: f.fuzzy.manifest.bytes - 1 }), /FUZZY_INDEX_LIMIT/);
+  assert.doesNotThrow(() => create({ maxIndexBytes: f.fuzzy.manifest.bytes }));
+  assert.doesNotThrow(() => create({}));
+});
+
+test('fuzzy page cursors bind the effective matched-term ceiling', async () => {
+  const rows = [row('a', 'red cat'), row('b', 'cot'), row('c', 'cat dog'), row('d', 'cat fish')];
+  const f = fixture(rows, new Map([['a', row('a', 'cat red')], ['b', rows[1]]]));
+  const create = limit => new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, f.sidecar,
+    { posting: limit === undefined ? {} : { maxMatchedTerms: limit } });
+  const request = { ...f.request, text: 'cat', scope: 'prefix', radius: 1, activation: 'always',
+    limit: 1, scopeKey: 'matched-term-policy', signingKey: 'example-private-signing-key' };
+  for (const [firstLimit, sameLimit, changedLimit] of [[1, 1, 2], [2, 2, 1], [undefined, 20000, 1], [20000, undefined, 1]]) {
+    const firstReader = create(firstLimit), sameReader = create(sameLimit), changedReader = create(changedLimit);
+    try {
+      const first = await firstReader.searchPage(request);
+      assert(first.complete); assert.deepEqual(ids(first), ['a']); assert(first.nextCursor);
+      const next = await sameReader.searchPage({ ...request, cursor: first.nextCursor });
+      assert(next.complete); assert.deepEqual(ids(next), ['b']);
+      await assert.rejects(changedReader.searchPage({ ...request, cursor: first.nextCursor }), /CURSOR_INVALID/);
+    } finally { firstReader.clearCache(); sameReader.clearCache(); changedReader.clearCache(); }
+  }
+});
+
+test('ordinary hit ID collection preserves cancellation and callback failures before every return', async () => {
+  for (const method of ['search', 'searchPage']) {
+    const interruptAt = method === 'searchPage' ? 3 : 2;
+    const f = fixture([row('a', 'cat'), row('b', 'cat')]);
+    const request = { ...f.request, text: 'cat', activation: 'off', limit: 1, batchSize: 1,
+      scopeKey: 'ordinary-id-cancellation', signingKey: 'example-private-signing-key' };
+    try {
+      const live = await f.reader[method](request);
+      assert(live.complete); assert.deepEqual(ids(live), ['a']);
+      if (method === 'searchPage') assert(live.nextCursor);
+      for (const reason of [new Error('ordinary ID cancellation'), 0, null]) {
+        const controller = new AbortController(); let calls = 0;
+        await assert.rejects(f.reader[method]({ ...request, signal: controller.signal,
+          getId(value) { if (++calls === interruptAt) controller.abort(reason); return value.id; },
+        }), error => error === reason);
+        assert.equal(calls, interruptAt);
+      }
+      const controller = new AbortController(), failure = new Error('ordinary ID callback failed');
+      let calls = 0;
+      await assert.rejects(f.reader[method]({ ...request, signal: controller.signal,
+        getId(value) { if (++calls === interruptAt) { controller.abort('callback abort'); throw failure; } return value.id; },
+      }), error => error === failure);
+      assert.equal(calls, interruptAt);
+    } finally { f.reader.clearCache(); }
+  }
+});
+
+
+test('zero token distance skips suffix work while preserving later name priority', async () => {
+  const f = fixture([row('a', 'a b')]);
+  f.current.set('a', { id: 'a', names: [
+    { kind: 'alias', text: 'a b ' + 'x '.repeat(1000) },
+    { kind: 'title', text: 'a b ' + 'y '.repeat(1000) },
+  ] });
+  try {
+    for (const lastWordPrefix of [false, true]) {
+      const result = await f.reader.search({ ...f.request, text: 'a b', scope: 'multiword',
+        radius: 0, lastWordPrefix, maxEditCells: 64 });
+      assert(result.complete); assert.deepEqual(result.reasons, []); assert.deepEqual(ids(result), ['a']);
+      assert.equal(result.results[0].distance, 0); assert.equal(result.results[0].kind, 'title');
+      assert(result.editCells <= 64);
+    }
+  } finally { f.reader.clearCache(); }
+});
+
+test('wide empty terminal-mask scans yield on cached pages before a pending abort', { timeout: 10000 }, async () => {
+  const wideKinds = Array.from({ length: 10000 }, (_, i) => 'k' + i);
+  const rows = [row('a', 'a'.repeat(40), wideKinds[0])];
+  const native = buildPostingGeneration(rows, { generation: 'wide-empty-mask', kinds: wideKinds });
+  const fuzzy = buildFuzzyIndex(rows, native.manifest);
+  let reads = 0;
+  const reader = new FuzzyReader(native.manifest, { async readPages(_generation, kind, pages) {
+    return new Map(pages.map(page => [page, native.pages.get(kind)[page]]));
+  } }, fuzzy.manifest, { async readPages(_generation, pages) {
+    reads += pages.length; return new Map(pages.map(page => [page, fuzzy.pages[page]]));
+  } });
+  const request = { text: 'a', scope: 'prefix', radius: 0, activation: 'always',
+    getId: value => value.id, getNames: value => value.names, fetchSources: async () => rows };
+  let trie, original, immediate;
+  try {
+    const live = await reader.search(request); assert(live.complete); assert.deepEqual(ids(live), ['a']);
+    const warmReads = reads, controller = new AbortController(), reason = new Error('empty mask scan interrupt');
+    trie = reader.loaded.value; original = trie.word;
+    const masksAt = fuzzy.manifest.nodes + 1 + 2 * (fuzzy.manifest.nodes - 1);
+    let scanned = 0, empty = 0, scheduled = false;
+    // Instrument only the internal trie to schedule at the first actual mask read.
+    trie.word = function(index, signal) {
+      const value = original.call(this, index, signal);
+      if (index >= masksAt) {
+        scanned++; if (value === 0) empty++;
+        if (!scheduled) { scheduled = true; immediate = setImmediate(() => controller.abort(reason)); }
+      }
+      return value;
+    };
+    await assert.rejects(reader.search({ ...request, signal: controller.signal }), error => error === reason);
+    assert(scheduled); assert.equal(scanned, 8192); assert.equal(empty, scanned);
+    assert.equal(reads, warmReads, 'the interrupt must occur without a cold page read');
+  } finally {
+    if (trie && original) trie.word = original;
+    clearImmediate(immediate); reader.clearCache();
   }
 });

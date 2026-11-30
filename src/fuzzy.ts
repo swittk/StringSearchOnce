@@ -102,7 +102,8 @@ export class FuzzyReader {
       manifest.kinds.length !== postingManifest.kinds.length ||
       manifest.kinds.some((kind, i) => kind !== postingManifest.kinds[i]))
       throw new Error('FUZZY_GENERATION_MISMATCH');
-    if (options.maxIndexBytes !== undefined && manifest.bytes > options.maxIndexBytes) throw new Error('FUZZY_INDEX_LIMIT');
+    if (options.maxIndexBytes !== undefined && (!Number.isSafeInteger(options.maxIndexBytes) ||
+      options.maxIndexBytes < 0 || manifest.bytes > options.maxIndexBytes)) throw new Error('FUZZY_INDEX_LIMIT');
     this.posting = new PostingReader(postingManifest, {
       readPages: async (generation, kind, pages) => {
         try { return await postingStore.readPages(generation, kind, pages); }
@@ -209,7 +210,7 @@ export class FuzzyReader {
       work.check(); return filtered;
     } : undefined;
     const digest = page ? postingCursorDigest(['fuzzy-1', this.manifest.generation, this.manifest.kinds,
-      options.text.normalize('NFC'), q.scope, q.radius, q.transpose, q.caseSensitive, q.lastWordPrefix, activation, page.scopeKey]) : '';
+      this.posting.matchedTermLimit, options.text.normalize('NFC'), q.scope, q.radius, q.transpose, q.caseSensitive, q.lastWordPrefix, activation, page.scopeKey]) : '';
     let phase = 0, ordinaryCursor: string | undefined, fuzzyAfter: Boundary | undefined;
     if (page?.cursor) {
       const saved = readPostingCursor(page.cursor, page.signingKey, digest, 2); phase = saved[0];
@@ -240,6 +241,7 @@ export class FuzzyReader {
         for (const hit of ordinary.results) {
           result.results.push(hit); ordinaryIds.add(getId(hit.object));
         }
+        work.check();
         if (page && ordinary.nextCursor) {
           result.nextCursor = writePostingCursor(page.signingKey, digest, 0, ordinary.nextCursor);
           return finish();
