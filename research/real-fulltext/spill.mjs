@@ -1,13 +1,31 @@
-import { mkdirSync, openSync, closeSync, readSync, writeSync, writeFileSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, openSync, closeSync, readSync, writeSync, writeFileSync, fstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import { fields, encodePostingEntries, decodePage } from './index.mjs';
 import { defaultAnalyzer, compileAnalyzer } from './analyzer.mjs';
+import { closeOwned, finishCleanup } from './owned-resources.mjs';
 
-function writeAll(fd, bytes) { let offset = 0; while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset); }
+export function validateSpillOptions({ chunkRows = 256, fanIn = 32, pendingByteBudget = Infinity } = {}) {
+  if (!Number.isSafeInteger(chunkRows) || chunkRows < 1) throw new RangeError('chunkRows must be a positive integer');
+  if (!Number.isSafeInteger(fanIn) || fanIn < 2) throw new RangeError('fanIn must be an integer of at least two');
+  if (pendingByteBudget !== Infinity && (!Number.isSafeInteger(pendingByteBudget) || pendingByteBudget < 1))
+    throw new RangeError('pendingByteBudget must be a positive safe integer or Infinity');
+}
+function writeAll(fd, bytes) {
+  let offset = 0;
+  while (offset < bytes.length) {
+    const written = writeSync(fd, bytes, offset, bytes.length - offset);
+    if (!written) throw new Error('Spill write made no progress');
+    offset += written;
+  }
+}
 function readAt(fd, length, position) {
   const bytes = Buffer.allocUnsafe(length); let got = 0;
-  while (got < length) got += readSync(fd, bytes, got, length - got, position + got);
+  while (got < length) {
+    const received = readSync(fd, bytes, got, length - got, position + got);
+    if (!received) throw new Error('Unexpected end of spill run');
+    got += received;
+  }
   return bytes;
 }
 function writeFrame(fd, term, entries, positions, stats) {
@@ -18,8 +36,11 @@ function writeFrame(fd, term, entries, positions, stats) {
 }
 class Run {
   constructor(path, order, positions, stats) {
-    this.fd = openSync(path, 'r'); this.size = statSync(path).size; this.offset = 0; this.order = order; this.positions = positions; this.stats = stats;
-    this.advance();
+    this.fd = openSync(path, 'r');
+    try {
+      this.size = fstatSync(this.fd).size; this.offset = 0; this.order = order; this.positions = positions; this.stats = stats;
+      this.advance();
+    } catch (error) { finishCleanup([() => this.close()], true); throw error; }
   }
   advance() {
     if (this.offset === this.size) { this.term = null; return; }
@@ -31,7 +52,7 @@ class Run {
     const bytes = readAt(this.fd, this.payloadBytes, this.payloadOffset); this.stats.spillBytesRead += bytes.length;
     return decodePage(bytes, this.positions, this.stats.compressRuns).entries;
   }
-  close() { closeSync(this.fd); }
+  close() { closeOwned(this, 'fd'); }
 }
 function before(a, b) { return a.term < b.term || a.term === b.term && a.order < b.order; }
 function push(heap, value) {
@@ -48,11 +69,15 @@ function pop(heap) {
   }
   heap[at] = last; return result;
 }
-function mergeRuns(paths, positions, chunkRows, emit, stats) {
-  const runs = paths.map((path, order) => new Run(path, order, positions, stats)), heap = [];
-  stats.maxOpenRuns = Math.max(stats.maxOpenRuns, runs.length);
-  for (const run of runs) if (run.term !== null) push(heap, run);
+export function mergeRuns(paths, positions, chunkRows, emit, stats) {
+  validateSpillOptions({ chunkRows });
+  const runs = [], heap = []; let failed = false;
   try {
+    for (let order = 0; order < paths.length; order++) {
+      const run = new Run(paths[order], order, positions, stats); runs.push(run);
+      if (run.term !== null) push(heap, run);
+    }
+    stats.maxOpenRuns = Math.max(stats.maxOpenRuns, runs.length);
     while (heap.length) {
       const term = heap[0].term; let chunk = [];
       while (heap.length && heap[0].term === term) {
@@ -65,72 +90,116 @@ function mergeRuns(paths, positions, chunkRows, emit, stats) {
       }
       if (chunk.length) emit(term, chunk);
     }
-  } finally { for (const run of runs) run.close(); }
+  } catch (error) { failed = true; throw error; }
+  finally { finishCleanup(runs.map(run => () => run.close()), failed); }
 }
 
-export function buildSpillIndex(rows, { directory, positions = true, analyzer = defaultAnalyzer, preAnalyzed = false,
-  chunkRows = 256, pendingRowBudget = 250000, pendingPositionBudget = 2000000, fanIn = 32, compressRuns = true, onProgress = () => {} } = {}) {
-  const analyze = compileAnalyzer(analyzer), work = join(directory, 'spill-runs'); mkdirSync(work, { recursive: true });
-  const ids = [], lengths = [], terms = new Map(); let runs = [], totalTokens = 0, pendingRows = 0, pendingPositions = 0;
-  const stats = { builder: 'spill-merge', compressRuns, pendingRowBudget, pendingPositionBudget, maxPendingRows: 0, maxPendingPositions: 0,
-    maxSingleEntryPositions: 0, maxDocumentTokens: 0, maxDocumentTerms: 0, initialRuns: 0, mergePasses: 0, maxOpenRuns: 0, spillBytesWritten: 0, spillBytesRead: 0 };
-  function flush() {
-    if (!pendingRows) return;
-    const path = join(work, 'initial-' + stats.initialRuns++ + '.bin'), fd = openSync(path, 'w');
-    try {
-      for (const term of [...terms.keys()].sort()) {
-        const entries = terms.get(term);
-        for (let start = 0; start < entries.length; start += chunkRows) writeFrame(fd, term, entries.slice(start, start + chunkRows), positions, stats);
-      }
-    } finally { closeSync(fd); }
-    runs.push(path); terms.clear(); pendingRows = 0; pendingPositions = 0;
-    onProgress({ stage: 'spill', runs: runs.length, documents: ids.length });
-  }
-  for (const row of rows) {
-    const doc = ids.length, perDoc = new Map(); let length = 0; ids.push(row.id);
-    for (let field = 0; field < fields.length; field++) {
-      const tokens = preAnalyzed ? row[fields[field]] : analyze(row[fields[field]] ?? ''); length += tokens.length;
-      for (let position = 0; position < tokens.length; position++) {
-        const term = tokens[position]; let entry = perDoc.get(term);
-        if (!entry) { entry = { doc, fields: positions ? [[], []] : [0, 0] }; perDoc.set(term, entry); }
-        if (positions) entry.fields[field].push(position); else entry.fields[field]++;
-      }
-    }
-    lengths.push(length); totalTokens += length;
-    stats.maxDocumentTokens = Math.max(stats.maxDocumentTokens, length); stats.maxDocumentTerms = Math.max(stats.maxDocumentTerms, perDoc.size);
-    for (const [term, entry] of perDoc) {
-      let entries = terms.get(term); if (!entries) { entries = []; terms.set(term, entries); } entries.push(entry); pendingRows++;
-      const count = positions ? entry.fields[0].length + entry.fields[1].length : 0; pendingPositions += count;
-      stats.maxSingleEntryPositions = Math.max(stats.maxSingleEntryPositions, count);
-      stats.maxPendingRows = Math.max(stats.maxPendingRows, pendingRows); stats.maxPendingPositions = Math.max(stats.maxPendingPositions, pendingPositions);
-      if (pendingRows >= pendingRowBudget || pendingPositions >= pendingPositionBudget) flush();
-    }
-  }
-  flush();
-  while (runs.length > fanIn) {
-    const next = []; stats.mergePasses++;
-    for (let start = 0; start < runs.length; start += fanIn) {
-      const path = join(work, 'merge-' + stats.mergePasses + '-' + start + '.bin'), fd = openSync(path, 'w');
-      try { mergeRuns(runs.slice(start, start + fanIn), positions, chunkRows, (term, entries) => writeFrame(fd, term, entries, positions, stats), stats); }
-      finally { closeSync(fd); }
-      next.push(path);
-    }
-    runs = next; onProgress({ stage: 'merge', pass: stats.mergePasses, runs: runs.length });
-  }
-  const lexicon = new Map(), pageSizes = []; let postingBytes = 0, rawPostingBytes = 0;
-  const postingsPath = join(directory, 'postings.bin'), fd = openSync(postingsPath, 'w');
+/** Bounded run generation shared by the legacy control and the paged metadata builder. */
+export function spillPostingRuns(rows, { directory, positions = true, analyzer = defaultAnalyzer, preAnalyzed = false,
+  chunkRows = 256, pendingRowBudget = 250000, pendingPositionBudget = 2000000,
+  pendingByteBudget = Infinity, fanIn = 32, compressRuns = true, onProgress = () => {} } = {}, onDocument = () => {}) {
+  validateSpillOptions({ chunkRows, fanIn, pendingByteBudget });
+  const analyze = compileAnalyzer(analyzer); mkdirSync(directory, { recursive: true });
+  const work = mkdtempSync(join(directory, 'spill-runs-'));
+  const cleanup = () => rmSync(work, { recursive: true, force: true });
+  let complete = false, failed = false;
   try {
-    mergeRuns(runs, positions, chunkRows, (term, entries) => {
-      let info = lexicon.get(term); if (!info) { info = { df: 0, chunks: [] }; lexicon.set(term, info); }
-      const encoded = encodePostingEntries(entries, 0, entries.length, positions); info.df += entries.length; info.chunks.push(pageSizes.length);
-      pageSizes.push(encoded.page.length); postingBytes += encoded.page.length; rawPostingBytes += encoded.rawBytes; writeAll(fd, encoded.page);
-    }, stats);
-  } finally { closeSync(fd); }
-  stats.mergePasses++;
-  const metadata = { version: 1, positions, analyzer, analyzerRuntime: { unicode: process.versions.unicode, icu: process.versions.icu },
-    chunkRows, ids, lengths, totalTokens, terms: [...lexicon], pageSizes };
-  const metadataBytes = deflateRawSync(Buffer.from(JSON.stringify(metadata))); writeFileSync(join(directory, 'metadata.bin'), metadataBytes);
-  return { positions, analyzer, ids, lengths: Uint32Array.from(lengths), totalTokens, lexicon, pageSizes, metadataBytes, postingsPath,
-    stats: { ...stats, documents: ids.length, vocabulary: lexicon.size, occurrences: totalTokens, pages: pageSizes.length,
-      postingBytes, metadataBytes: metadataBytes.length, totalBytes: postingBytes + metadataBytes.length, rawPostingBytes } };
+    const terms = new Map(); let documents = 0, totalTokens = 0, pendingRows = 0, pendingPositions = 0, pendingBytes = 0;
+    let runCount = 0, runPrefix = 'initial-';
+    const stats = { builder: 'spill-merge', compressRuns, pendingRowBudget, pendingPositionBudget, pendingByteBudget,
+      maxPendingRows: 0, maxPendingPositions: 0, maxPendingEstimatedBytes: 0,
+      maxSingleEntryPositions: 0, maxDocumentTokens: 0, maxDocumentTerms: 0, initialRuns: 0, mergePasses: 0,
+      maxOpenRuns: 0, spillBytesWritten: 0, spillBytesRead: 0 };
+    function flush() {
+      if (!pendingRows) return;
+      const path = join(work, 'initial-' + stats.initialRuns++ + '.bin'), fd = openSync(path, 'wx');
+      let writeFailed = false;
+      try {
+        for (const term of [...terms.keys()].sort()) {
+          const entries = terms.get(term);
+          for (let start = 0; start < entries.length; start += chunkRows) writeFrame(fd, term, entries.slice(start, start + chunkRows), positions, stats);
+        }
+      } catch (error) { writeFailed = true; throw error; }
+      finally { finishCleanup([() => closeSync(fd)], writeFailed); }
+      runCount++; terms.clear(); pendingRows = 0; pendingPositions = 0; pendingBytes = 0;
+      onProgress({ stage: 'spill', runs: runCount, documents });
+    }
+    for (const row of rows) {
+      const doc = documents, perDoc = new Map(); let length = 0;
+      for (let field = 0; field < fields.length; field++) {
+        const tokens = preAnalyzed ? row[fields[field]] : analyze(row[fields[field]] ?? ''); length += tokens.length;
+        for (let position = 0; position < tokens.length; position++) {
+          const term = tokens[position]; let entry = perDoc.get(term);
+          if (!entry) { entry = { doc, fields: positions ? [[], []] : [0, 0] }; perDoc.set(term, entry); }
+          if (positions) entry.fields[field].push(position); else entry.fields[field]++;
+        }
+      }
+      onDocument(row.id, length, doc); documents++; totalTokens += length;
+      stats.maxDocumentTokens = Math.max(stats.maxDocumentTokens, length); stats.maxDocumentTerms = Math.max(stats.maxDocumentTerms, perDoc.size);
+      for (const [term, entry] of perDoc) {
+        let entries = terms.get(term);
+        if (!entries) {
+          entries = []; terms.set(term, entries); pendingBytes += Math.max(term.length * 2, Buffer.byteLength(term)) + 160;
+        }
+        entries.push(entry); pendingRows++;
+        const count = positions ? entry.fields[0].length + entry.fields[1].length : 0;
+        pendingPositions += count; pendingBytes += 112 + count * 16;
+        stats.maxSingleEntryPositions = Math.max(stats.maxSingleEntryPositions, count);
+        stats.maxPendingRows = Math.max(stats.maxPendingRows, pendingRows); stats.maxPendingPositions = Math.max(stats.maxPendingPositions, pendingPositions);
+        stats.maxPendingEstimatedBytes = Math.max(stats.maxPendingEstimatedBytes, pendingBytes);
+        if (pendingRows >= pendingRowBudget || pendingPositions >= pendingPositionBudget || pendingBytes >= pendingByteBudget) flush();
+      }
+    }
+    flush();
+    while (runCount > fanIn) {
+      let nextCount = 0; stats.mergePasses++;
+      const nextPrefix = 'merge-' + stats.mergePasses + '-';
+      for (let start = 0; start < runCount; start += fanIn) {
+        const paths = [];
+        for (let i = start; i < Math.min(runCount, start + fanIn); i++) paths.push(join(work, runPrefix + i + '.bin'));
+        const path = join(work, nextPrefix + nextCount++ + '.bin'), fd = openSync(path, 'wx');
+        let writeFailed = false;
+        try { mergeRuns(paths, positions, chunkRows, (term, entries) => writeFrame(fd, term, entries, positions, stats), stats); }
+        catch (error) { writeFailed = true; throw error; }
+        finally { finishCleanup([() => closeSync(fd)], writeFailed); }
+        // Retire inputs only after their replacement has been closed successfully.
+        for (const input of paths) unlinkSync(input);
+      }
+      runCount = nextCount; runPrefix = nextPrefix; onProgress({ stage: 'merge', pass: stats.mergePasses, runs: runCount });
+    }
+    const runs = [];
+    for (let i = 0; i < runCount; i++) runs.push(join(work, runPrefix + i + '.bin'));
+    complete = true;
+    return { runs, stats, documents, totalTokens, cleanup };
+  } catch (error) { failed = true; throw error; }
+  finally { if (!complete) finishCleanup([cleanup], failed); }
+}
+
+export function buildSpillIndex(rows, options = {}) {
+  const { directory, positions = true, analyzer = defaultAnalyzer, chunkRows = 256 } = options;
+  const ids = [], lengths = [];
+  const generated = spillPostingRuns(rows, options, (id, length) => { ids.push(id); lengths.push(length); });
+  const { runs, stats, totalTokens } = generated;
+  let failed = false;
+  try {
+    const lexicon = new Map(), pageSizes = []; let postingBytes = 0, rawPostingBytes = 0;
+    const postingsPath = join(directory, 'postings.bin'), fd = openSync(postingsPath, 'w');
+    let writeFailed = false;
+    try {
+      mergeRuns(runs, positions, chunkRows, (term, entries) => {
+        let info = lexicon.get(term); if (!info) { info = { df: 0, chunks: [] }; lexicon.set(term, info); }
+        const encoded = encodePostingEntries(entries, 0, entries.length, positions); info.df += entries.length; info.chunks.push(pageSizes.length);
+        pageSizes.push(encoded.page.length); postingBytes += encoded.page.length; rawPostingBytes += encoded.rawBytes; writeAll(fd, encoded.page);
+      }, stats);
+    } catch (error) { writeFailed = true; throw error; }
+    finally { finishCleanup([() => closeSync(fd)], writeFailed); }
+    stats.mergePasses++;
+    const metadata = { version: 1, positions, analyzer, analyzerRuntime: { unicode: process.versions.unicode, icu: process.versions.icu },
+      chunkRows, ids, lengths, totalTokens, terms: [...lexicon], pageSizes };
+    const metadataBytes = deflateRawSync(Buffer.from(JSON.stringify(metadata))); writeFileSync(join(directory, 'metadata.bin'), metadataBytes);
+    return { positions, analyzer, ids, lengths: Uint32Array.from(lengths), totalTokens, lexicon, pageSizes, metadataBytes, postingsPath,
+      stats: { ...stats, documents: ids.length, vocabulary: lexicon.size, occurrences: totalTokens, pages: pageSizes.length,
+        postingBytes, metadataBytes: metadataBytes.length, totalBytes: postingBytes + metadataBytes.length, rawPostingBytes } };
+  } catch (error) { failed = true; throw error; }
+  finally { finishCleanup([() => generated.cleanup()], failed); }
 }

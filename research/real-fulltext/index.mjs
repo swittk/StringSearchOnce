@@ -148,6 +148,9 @@ export function orderedWithin(lists, slop = 0) {
 export function scoreTerm(counts, weights, length, average, df, total) {
   let tf = 0;
   for (let field = 0; field < counts.length; field++) tf += counts[field] * weights[field];
+  return scoreFrequency(tf, length, average, df, total);
+}
+export function scoreFrequency(tf, length, average, df, total) {
   const idf = Math.log1p((total - df + 0.5) / (df + 0.5));
   return idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * length / (average || 1)));
 }

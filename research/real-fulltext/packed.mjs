@@ -6,26 +6,40 @@ function number(bytes, state) {
   do { next = bytes[state.at++]; value += (next & 127) * factor; factor *= 128; } while (next & 128);
   return value;
 }
-function decode(bytes, positions) {
-  const raw = inflateRawSync(bytes), state = { at: 0 }, count = number(raw, state);
-  const docs = new Uint32Array(count), counts = new Uint32Array(count * 2);
-  const offsets = positions ? new Uint32Array(count * 2 + 1) : new Uint32Array(0), values = [];
-  let doc = 0;
+export function decodePackedPage(bytes, positions, inflateOptions, scratch = {}) {
+  return decodePackedRaw(inflateRawSync(bytes, inflateOptions), positions, scratch);
+}
+export function decodePackedRaw(raw, positions, scratch = {}) {
+  const state = { at: 0 }, count = number(raw, state);
+  if (!scratch.docs || scratch.docs.length < count) {
+    scratch.docs = new Uint32Array(count); scratch.counts = new Uint32Array(count * 2);
+    scratch.offsets = new Uint32Array(positions ? count * 2 + 1 : 0);
+  }
+  scratch.points ??= new Uint32Array(0);
+  let doc = 0, used = 0;
   for (let i = 0; i < count; i++) {
-    doc += number(raw, state); docs[i] = doc;
+    doc += number(raw, state); scratch.docs[i] = doc;
     for (let field = 0; field < 2; field++) {
       const frequency = number(raw, state), at = i * 2 + field;
-      counts[at] = frequency;
+      scratch.counts[at] = frequency;
       if (positions) {
-        offsets[at] = values.length; let position = 0;
-        for (let j = 0; j < frequency; j++) { position += number(raw, state); values.push(position); }
+        scratch.offsets[at] = used;
+        if (used + frequency > scratch.points.length) {
+          let capacity = Math.max(16, scratch.points.length);
+          while (capacity < used + frequency) capacity *= 2;
+          const grown = new Uint32Array(capacity); grown.set(scratch.points); scratch.points = grown;
+        }
+        let position = 0;
+        for (let j = 0; j < frequency; j++) { position += number(raw, state); scratch.points[used++] = position; }
       }
     }
   }
-  if (positions) offsets[count * 2] = values.length;
-  const points = Uint32Array.from(values);
-  return { docs, counts, offsets, points, charge: docs.byteLength + counts.byteLength + offsets.byteLength + points.byteLength + 128 };
+  if (positions) scratch.offsets[count * 2] = used;
+  scratch.charge = scratch.docs.byteLength + scratch.counts.byteLength + scratch.offsets.byteLength + scratch.points.byteLength + 256;
+  return { docs: scratch.docs.subarray(0, count), counts: scratch.counts.subarray(0, count * 2),
+    offsets: scratch.offsets.subarray(0, positions ? count * 2 + 1 : 0), points: scratch.points.subarray(0, used), charge: scratch.charge };
 }
+
 function locate(blocks, doc, reference) {
   let low = 0, high = blocks.length;
   while (low < high) {
@@ -73,7 +87,7 @@ export class PackedTextReader extends TextReader {
     if (missing.length) {
       const pages = await this.store.readPages(missing); stats.readCalls++; stats.pages += pages.length;
       for (let i = 0; i < pages.length; i++) {
-        const block = decode(pages[i], this.index.positions), number = missing[i];
+        const block = decodePackedPage(pages[i], this.index.positions), number = missing[i];
         stats.bytes += pages[i].length; stats.decodes++; available.set(number, block);
         if (block.charge <= this.cacheBytes) {
           const previous = this.cache.get(number);

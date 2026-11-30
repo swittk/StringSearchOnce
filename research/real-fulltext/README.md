@@ -58,7 +58,9 @@ The spill builder defaults to compressed temporary runs; `TEXT_SPILL_COMPRESSION
 
 Query candidates are `packed`, `touched`, `sparse`, `wand` and `blockwand`. All default to current-source verification. The explicit `snapshot` source policy is a separate immutable-index retrieval contract, useful for comparing with SQLite/Lucene snapshot searches. It forbids a source-filter callback; it cannot silently bypass an application's eligibility policy. Snapshot phrase/proximity searches require stored positions. The default current-source contract remains appropriate when fetched records may have changed or become ineligible.
 
-`TEXT_REFERENCE_RESULTS` names a previous result JSON for exact ID/score/completeness comparisons. `TEXT_RESULT_LIMIT` selects top-k; runs below 100 report recall at the returned limit rather than claiming Recall@100. `TEXT_QUERY_COUNT` limits a screening pilot; reports disclose requested and full-profile query counts and do not label a pilot as a complete sweep. Timed runs record implementation hashes. The spill runner recomputes the token-stream hash while building and checks document/token totals against the shared export manifest.
+`TEXT_REFERENCE_RESULTS` names the `results.json` written by `run-queries.mjs`, whose `samples` field is an array of per-query records, for exact ID/score/completeness comparisons. This is the supported reference shape. A paged runner's `results.json` has a numeric sample count, and its `samples.jsonl` is a separate stream; neither is a reference input. `run-paged.mjs` rejects a JSON reference without the required `samples` array with an explicit format error.
+
+`TEXT_RESULT_LIMIT` selects top-k. Report files use `recallAtRetrievedLimit` when the configured limit is below 100; the report's `resultLimit` identifies that cutoff. Limits of at least 100 retain `recall100`, with recall computed over at most the first 100 results. The paged runner applies the same label to each `samples.jsonl` record and to aggregate `results.json` metrics. `TEXT_QUERY_COUNT` limits a screening pilot; reports disclose requested and full-profile query counts and do not label a pilot as a complete sweep. Timed runs record implementation hashes. The spill runner recomputes the token-stream hash while building and checks document/token totals against the shared export manifest.
 
 The sparse and WAND controls remain measured alternatives, not automatic routing rules. WAND retains only eligible top-k hits, but currently reads every query posting page and computes exact contribution bounds on first term use. Block-range skipping reduces scoring work without claiming reduced page I/O. Saved bound metadata is additional to the decoded posting-cache budget.
 
@@ -88,3 +90,23 @@ node research/real-fulltext/probe-generations.mjs "$OUT/profiles/mixed-10000" "$
 The probe runner balances its cohort using evaluation sidecars, then drops those labels from index records and query features. Phrase/proximity requests are derived capability tests with independent scan oracles. The natural-query quality sweeps use the original MIRACL judgments.
 
 See [FINDINGS.md](FINDINGS.md) for complete-Thai and mixed-scale results, measured negative controls, source-policy distinctions, and the resident-memory limitation. [COMPARATORS.md](COMPARATORS.md) gives exact-token external-engine reproduction; [COMPARATOR_FINDINGS.md](COMPARATOR_FINDINGS.md) records the completed SQLite/Lucene results.
+
+
+## Query decoding allocation
+
+The paged research reader now reuses one raw decoding buffer per active query. `TEXT_RAW_SCRATCH=0` retains the owned-output control. [Raw scratch research](RAW_SCRATCH.md) records the qualified ownership/default behavior, allocation reduction, mixed latency result, and unresolved memory and disk gates.
+
+
+## Paged research file contracts
+
+New paged builds store each opaque ID as UTF-8 JSON string bytes and declare `identityEncoding: "json-string-v1"` in `manifest.json`. This preserves ordinary Unicode, lone UTF-16 surrogates, quotation marks and replacement characters as distinct JavaScript strings. The reader and writer use this single current representation; IDs are decoded directly as JSON strings.
+
+The ID representation costs two quote bytes for an ordinary ID, plus any JSON escaping. A million ordinary ordinal IDs therefore add 2,000,000 identity bytes, with the marker also adding manifest bytes. The manifest records actual payload sizes; reports must include this overhead and the required manifest in storage totals. Posting bytes, scoring bounds and result order are unchanged.
+
+`run-paged-build.mjs` and `convert-paged.mjs` require a fresh or empty output directory. Rejecting nonempty converter output also prevents overwriting input through directory, symlink or hardlink aliases. The paged build runner validates `TEXT_SPILL_BYTES` as a positive safe integer before creating output; its absent-value default is 8 MiB. It verifies the token export digest and document/token totals at input exhaustion, before final merge and manifest publication. A failed fresh build may retain incomplete `documents.bin` and `identities.bin` for inspection, but publishes no manifest on an input-integrity failure and removes owned spill scratch. Retry in another empty output; preexisting files are never cleared by these CLIs.
+
+The exported direct builders `writePagedIndex` and `buildPagedSpillIndex` require all six paged payload names and `manifest.json` to be absent before starting. They reject published or incomplete generations before opening payloads or consuming input, while preserving unrelated files in the destination.
+
+Source-offset tables count original JSONL bytes, including CRLF separators and an unterminated final record, using a fixed-size scan buffer. Their receipt hashes the original bytes. The table and its `.json` receipt must both be absent: exclusive opens reject existing paths, including aliases of the input. Failure closes owned descriptors and attempts to remove only files created by that call. To rebuild successful outputs, choose fresh paths; retry a failed attempt only when both output paths are absent. A zero-limit search preserves term expansion metadata while skipping block-descriptor initialization, posting traversal and source callbacks.
+
+Focused regression sources are `verify-paged-review.mjs`, `verify-paged-cleanup.mjs`, `verify-paged-build-cli.mjs` and `verify-paged-reporting.mjs`; the CLI checks use small synthetic fixtures with per-child time and output limits. These complement the existing query, inflater and spill-resource suites.
