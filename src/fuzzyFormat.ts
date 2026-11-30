@@ -131,7 +131,7 @@ export class FuzzyTrie {
       this.counters.pagesRead += pages.size;
       const length = Math.min(blockBytes, this.manifest.bytes - number * blockBytes);
       const bytes = inflateRawSync(pages.get(number)!, {
-        maxOutputLength: length, chunkSize: Math.max(64, length),
+        maxOutputLength: length, chunkSize: Math.max(64, length + 1),
       });
       this.counters.pageDecodes++;
       const page = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
