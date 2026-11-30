@@ -31,6 +31,20 @@ const search = {
 };
 const result = await reader.search(search);
 if (result.results[0]?.object.id !== '01') throw Error('Bad consumer result');
+const {buildFuzzyIndex,FuzzyReader} = fuzzyPackage;
+const fuzzyIndex = buildFuzzyIndex(rows,built.manifest);
+const fuzzy = new FuzzyReader(built.manifest,{
+  async readPages(_generation,kind,pages) {
+    return new Map(pages.map(page=>[page,built.pages.get(kind)[page]]));
+  }
+},fuzzyIndex.manifest,{
+  async readPages(_generation,pages) {
+    return new Map(pages.map(page=>[page,fuzzyIndex.pages[page]]));
+  }
+});
+if ((await fuzzy.search({...search,text:'Ble desk',radius:1})).results[0]?.object.id !== '01')
+  throw Error('Bad optional fuzzy consumer result');
+
 const allIds = [];
 for await (const ids of reader.idBatches()) allIds.push(...ids);
 if (allIds.length !== 1 || allIds[0] !== '01') throw Error('Bad ID sequence');
@@ -56,9 +70,11 @@ const streamedReader = new PostingReader(streamedManifest,{
 if ((await streamedReader.search(search)).results[0]?.object.id !== '01')
   throw Error('Bad streamed consumer result');
 `;
-    const esm = `import {POSTING_INDEX_COMPATIBILITY_VERSION,buildPostingGenerationInWorker,buildPostingGenerationFromOrderedDocuments,PostingReader} from 'stringsearchonce';\n` + body;
+    const esm = `import * as fuzzyPackage from 'stringsearchonce/fuzzy';
+import {POSTING_INDEX_COMPATIBILITY_VERSION,buildPostingGenerationInWorker,buildPostingGenerationFromOrderedDocuments,PostingReader} from 'stringsearchonce';\n` + body;
     writeFileSync(join(dir,'esm.mjs'), esm);
-    writeFileSync(join(dir,'cjs.cjs'), `const {POSTING_INDEX_COMPATIBILITY_VERSION,buildPostingGenerationInWorker,buildPostingGenerationFromOrderedDocuments,PostingReader}=require('stringsearchonce');
+    writeFileSync(join(dir,'cjs.cjs'), `const fuzzyPackage=require('stringsearchonce/fuzzy');
+const {POSTING_INDEX_COMPATIBILITY_VERSION,buildPostingGenerationInWorker,buildPostingGenerationFromOrderedDocuments,PostingReader}=require('stringsearchonce');
 (async()=>{
 ${body}
 })().catch(e=>{console.error(e);process.exitCode=1});`);
@@ -80,6 +96,17 @@ const store: PostingPageStore = {async readPages(_generation,kind,pages) {
   return new Map(pages.map(page=>[page,built.pages.get(kind)![page]!]));
 }};
 const reader = new PostingReader(built.manifest,store);
+const fuzzyIndex = buildFuzzyIndex(rows,built.manifest);
+const fuzzyReader = new FuzzyReader(built.manifest,store,fuzzyIndex.manifest,{
+  async readPages(_generation,pages) {
+    return new Map(pages.map(page=>[page,fuzzyIndex.pages[page]!]));
+  }
+});
+const fuzzyPage: Promise<FuzzyPageResult<PostingDocument>> = fuzzyReader.searchPage({
+  text:'Dsk',fetchSources:async()=>rows,getId:row=>row.id,getNames:row=>row.names,
+  scopeKey:'catalog:revision1',signingKey:'example-server-signing-key',caseSensitive:true,
+});
+
 const batches: AsyncIterable<readonly string[]> = reader.idBatches();
 const buildOptions: BuildOrderedPostingOptions = {
   generation:'streamed',kinds:['title'],scratchDirectory:'.',runBytes:1024,mergeFanIn:2,
@@ -94,7 +121,8 @@ const page: Promise<PostingCompositePageResult<PostingDocument>> = PostingReader
   readLive:async(after,limit)=>after?.id === '01' || !limit ? [] : [{object:rows[0],stage:'exact',kind:'title'}],
 });
 `;
-    const imports = `import {POSTING_INDEX_COMPATIBILITY_VERSION,buildPostingGeneration,buildPostingGenerationFromOrderedDocuments,PostingReader,type PostingDocument,type PostingPageStore,type PostingPageSink,type PostingManifest,type BuildOrderedPostingOptions,type PostingCompositePageResult} from 'stringsearchonce';
+    const imports = `import {buildFuzzyIndex,FuzzyReader,type FuzzyPageResult} from 'stringsearchonce/fuzzy';
+import {POSTING_INDEX_COMPATIBILITY_VERSION,buildPostingGeneration,buildPostingGenerationFromOrderedDocuments,PostingReader,type PostingDocument,type PostingPageStore,type PostingPageSink,type PostingManifest,type BuildOrderedPostingOptions,type PostingCompositePageResult} from 'stringsearchonce';
 `;
     writeFileSync(join(dir,'typed.mts'), imports + typed);
     writeFileSync(join(dir,'typed.cts'), imports + typed);

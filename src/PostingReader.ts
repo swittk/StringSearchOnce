@@ -1,3 +1,6 @@
+import { SharedRead } from './sharedRead';
+import { ByteCache, CacheBudget } from './searchCache';
+import { addAbortListener } from 'node:events';
 import { compactPostingChunk, copyPostingChunkRange, countPostingChunkRange, postingChunkOrdinal, postingChunkOrdinals, seekPostingChunk, type PostingChunkValues } from './postingChunkValues';
 import { decodePostingObjectIds, postingObjectIdAt, type PostingObjectIdPage } from './postingObjectIds';
 import {
@@ -188,6 +191,17 @@ export type PostingSearchResult<T> = {
   sourceRows: number;
   cursorSteps: number;
 };
+export type PostingTermOptions = {
+  minimumGroups?: number;
+  onProgress?: (cursorSteps: number) => void;
+  /** Positive safe-integer output batch size. */
+  batchSize?: number;
+  /** Nonnegative safe-integer work ceiling; zero permits no cursor advancement. */
+  maxCursorSteps?: number;
+  signal?: AbortSignal;
+};
+export type PostingTermStats = { cursorSteps: number; complete: boolean };
+
 /** Cache budgets count retained buffers plus conservative string-array estimates, not total V8 RSS. */
 export type PostingReaderOptions = {
   pageCacheBytes?: number;
@@ -235,93 +249,11 @@ function mergePostingPrefixes<T>(
   return results;
 }
 
-/** Each value belongs to one typed cache and one shared recency budget. */
-interface CacheLink {
-  key: string | number;
-  bytes: number;
-  owner: { evict(key: string | number, bytes: number): void };
-  older: CacheLink | undefined;
-  newer: CacheLink | undefined;
-}
-interface CacheEntry<T> extends CacheLink {
-  value: T;
-}
-
-/** One byte limit and recency order, optionally shared by several cache kinds. */
-class CacheBudget {
-  private oldest: CacheLink | undefined;
-  private newest: CacheLink | undefined;
-  bytes = 0;
-  constructor(public limit: number) {}
-  private unlink(entry: CacheLink): void {
-    if (entry.older) entry.older.newer = entry.newer;
-    else this.oldest = entry.newer;
-    if (entry.newer) entry.newer.older = entry.older;
-    else this.newest = entry.older;
-  }
-  private append(entry: CacheLink): void {
-    entry.older = this.newest;
-    entry.newer = undefined;
-    if (this.newest) this.newest.newer = entry;
-    else this.oldest = entry;
-    this.newest = entry;
-  }
-  resize(limit: number): void {
-    this.limit = limit;
-    while (this.bytes > limit) this.remove(this.oldest!);
-  }
-  touch(entry: CacheLink): void {
-    if (entry !== this.newest) {
-      this.unlink(entry);
-      this.append(entry);
-    }
-  }
-  remove(entry: CacheLink): void {
-    this.unlink(entry);
-    this.bytes -= entry.bytes;
-    entry.owner.evict(entry.key, entry.bytes);
-  }
-  add(entry: CacheLink): void {
-    while (this.bytes + entry.bytes > this.limit) this.remove(this.oldest!);
-    this.append(entry);
-    this.bytes += entry.bytes;
-  }
-}
-
 type PostingCachedPage = Uint8Array | PostingObjectIdPage;
 function postingCachedPageBytes(page: PostingCachedPage): Uint8Array {
   if (page instanceof Uint8Array) return page;
   const { bytes } = page;
   return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-}
-
-/** Byte-bounded generation data; cache hits update links without reinserting Map keys. */
-class ByteCache<T> {
-  private entries = new Map<string | number, CacheEntry<T>>();
-  bytes = 0;
-  constructor(readonly limit: number, private budget = new CacheBudget(limit)) {}
-  has(key: string | number): boolean {
-    return this.entries.has(key);
-  }
-  get(key: string | number): T | undefined {
-    const found = this.entries.get(key);
-    if (!found) return undefined;
-    this.budget.touch(found);
-    return found.value;
-  }
-  evict(key: string | number, bytes: number): void {
-    this.entries.delete(key);
-    this.bytes -= bytes;
-  }
-  put(key: string | number, value: T, bytes: number): void {
-    if (bytes > this.limit || bytes > this.budget.limit) return;
-    const previous = this.entries.get(key);
-    if (previous) this.budget.remove(previous);
-    const entry: CacheEntry<T> = { key, value, bytes, owner: this, older: undefined, newer: undefined };
-    this.entries.set(key, entry);
-    this.bytes += bytes;
-    this.budget.add(entry);
-  }
 }
 
 /** A cursor yields ordinals in increasing order; Infinity means there are no more. */
@@ -571,6 +503,48 @@ class UnionCursor implements Cursor {
   }
 }
 
+type ThresholdEntry = { cursor: Cursor; ordinal: number; order: number };
+
+/** Optional threshold queries keep idle groups out of each ordinal's scan. */
+class ThresholdHeap {
+  constructor(private entries: ThresholdEntry[]) {
+    for (let index = (entries.length >>> 1) - 1; index >= 0; index--) this.down(index);
+  }
+  get size(): number { return this.entries.length; }
+  first(): ThresholdEntry | undefined { return this.entries[0]; }
+  private before(left: ThresholdEntry, right: ThresholdEntry): boolean {
+    return left.ordinal < right.ordinal || left.ordinal === right.ordinal && left.order < right.order;
+  }
+  private down(start: number): void {
+    const entries = this.entries, entry = entries[start]!;
+    let index = start;
+    for (;;) {
+      let child = index * 2 + 1;
+      if (child >= entries.length) break;
+      if (child + 1 < entries.length && this.before(entries[child + 1]!, entries[child]!)) child++;
+      if (!this.before(entries[child]!, entry)) break;
+      entries[index] = entries[child]!; index = child;
+    }
+    entries[index] = entry;
+  }
+  pop(): ThresholdEntry {
+    const first = this.entries[0]!, last = this.entries.pop()!;
+    if (this.entries.length) { this.entries[0] = last; this.down(0); }
+    return first;
+  }
+  push(entry: ThresholdEntry): void {
+    const entries = this.entries;
+    let index = entries.length;
+    entries.push(entry);
+    while (index > 0) {
+      const parent = (index - 1) >>> 1;
+      if (!this.before(entry, entries[parent]!)) break;
+      entries[index] = entries[parent]!; index = parent;
+    }
+    entries[index] = entry;
+  }
+}
+
 /** Seek sorted intersections rather than creating a complete array of matching documents. */
 class IntersectionCursor implements Cursor {
   private current = -1;
@@ -733,15 +707,30 @@ class LocalMembershipIntersectionCursor implements Cursor {
   }
 }
 
+type DirectoryWaiter = {
+  subscription: Disposable;
+  resolve: () => void; reject: (error: unknown) => void;
+};
+type DirectoryLoad = { promise: Promise<void>; waiters?: Set<DirectoryWaiter> };
+// Each lookup variant retains at most two call-local physical directory ranges.
+type DirectoryBatchRange = {
+  entries: readonly DirectoryEntry[]; lower: string | undefined; lowerOrdinal: number | undefined; upper: string;
+};
+type LexiconPageFences = { lower: string | undefined; upper: string };
+type DirectoryBatchMemo = { current?: DirectoryBatchRange; previous?: DirectoryBatchRange };
+
 /**
  * Read one immutable generation. The lexicon contains terms and page offsets,
  * not source objects. Live write/delete capture is deliberately not claimed here.
  */
 export class PostingReader {
   private directory: DirectoryEntry[] = [];
+  private readonly directoryCache?: ByteCache<readonly DirectoryEntry[]>;
+  private readonly pendingDirectory = new Map<number, SharedRead<readonly DirectoryEntry[]>>();
   private lexiconCache: ByteCache<readonly PostingTerm[]>;
   private readonly pendingLexicon = new Map<number, Promise<readonly PostingTerm[]>>();
-  private opened?: Promise<void>;
+  private optionalReadWaits?: WeakMap<Promise<unknown>, SharedRead<unknown>>;
+  private opened?: DirectoryLoad;
   private readonly pageCache: ByteCache<PostingCachedPage>;
   private readonly chunkCache: ByteCache<PostingChunkValues>;
   private readonly idCache: ByteCache<PostingObjectIdBlock>;
@@ -764,7 +753,8 @@ export class PostingReader {
   constructor(
     readonly manifest: PostingManifest,
     private store: PostingPageStore,
-    private options: PostingReaderOptions = {}
+    private options: PostingReaderOptions = {},
+    private sharedCache?: CacheBudget
   ) {
     const m = manifest;
     const lexiconLimit = options.maxLexiconBytes ?? 32 * 1048576;
@@ -804,6 +794,15 @@ export class PostingReader {
     ];
     if (budgets.some((value) => !Number.isSafeInteger(value) || value < 0))
       throw new Error('POSTING_CACHE_LIMIT_INVALID');
+    if (sharedCache) {
+      this.cacheLimit = sharedCache.limit;
+      this.pageCache = new ByteCache(options.pageCacheBytes ?? sharedCache.limit, sharedCache);
+      this.chunkCache = new ByteCache(options.chunkCacheBytes ?? sharedCache.limit, sharedCache);
+      this.idCache = new ByteCache(options.idCacheBytes ?? sharedCache.limit, sharedCache);
+      this.lexiconCache = new ByteCache(Math.min(lexiconLimit, sharedCache.limit), sharedCache);
+      this.directoryCache = new ByteCache(Math.min(lexiconLimit, sharedCache.limit), sharedCache);
+      return;
+    }
     this.cacheLimit = budgets[0]! + budgets[1]! + budgets[2]! + lexiconLimit;
     const shared = options.pageCacheBytes === undefined &&
       options.chunkCacheBytes === undefined && options.idCacheBytes === undefined &&
@@ -815,28 +814,82 @@ export class PostingReader {
     this.idCache = new ByteCache(budgets[2]!);
     this.lexiconCache = new ByteCache(shared?.limit ?? lexiconLimit, shared);
   }
+  /** Effective expansion ceiling for optional continuation-policy binding. */
+  get matchedTermLimit(): number { return this.options.maxMatchedTerms ?? 20000; }
   /** Counters make cold loads and repeated Base64 decoding visible in benchmarks. */
   cacheUsage(): { pages: number; chunks: number; ids: number; directory: number; lexicon: number; limit: number } {
     return {
       pages: this.pageCache.bytes,
       chunks: this.chunkCache.bytes,
       ids: this.idCache.bytes,
-      directory: this.counters.directoryEstimatedBytes,
+      directory: this.directoryCache?.bytes ?? this.counters.directoryEstimatedBytes,
       lexicon: this.lexiconCache.bytes,
       limit: this.cacheLimit,
     };
   }
-  /** Load only the sparse block directory; terms and chunk descriptors remain paged. */
+  /** Evict this reader's caches after active work settles.
+   * Ordinary readers retain their opened directory fences; paged directory entries are evicted.
+   */
+  clearCache(): void {
+    this.pageCache.clear(); this.chunkCache.clear(); this.idCache.clear(); this.lexiconCache.clear();
+    this.directoryCache?.clear();
+  }
+  /** Load the directory; optional shared-cache readers keep even its fences paged. */
   async open(): Promise<void> {
-    if (!this.opened)
-      this.opened = this.loadDirectory().catch((error) => {
+    await this.directoryLoad().promise;
+  }
+  private directoryLoad(): DirectoryLoad {
+    if (this.opened) return this.opened;
+    // The immutable directory fill belongs to the reader. Install its state
+    // before storage can synchronously reenter open().
+    const load: DirectoryLoad = {
+      promise: Promise.resolve().then(() => this.loadDirectory()),
+      waiters: new Set(),
+    };
+    this.opened = load;
+    void load.promise.then(() => {
+      const waiters = load.waiters!;
+      load.waiters = undefined;
+      for (const waiter of waiters) {
+        waiter.subscription[Symbol.dispose]();
+        waiter.resolve();
+      }
+      waiters.clear();
+    }, (error: unknown) => {
+      if (this.opened === load) {
         this.opened = undefined;
         this.directory = [];
-        throw error;
-      });
-    await this.opened;
+      }
+      const waiters = load.waiters!;
+      load.waiters = undefined;
+      for (const waiter of waiters) {
+        waiter.subscription[Symbol.dispose]();
+        waiter.reject(error);
+      }
+      waiters.clear();
+      // Observe failure even after every optional waiter has cancelled.
+    });
+    return load;
+  }
+  private waitForDirectory(signal?: AbortSignal): Promise<void> {
+    if (!signal) return this.open();
+    signal.throwIfAborted();
+    const load = this.directoryLoad(), waiters = load.waiters;
+    if (!waiters) return load.promise;
+    return new Promise<void>((resolve, reject) => {
+      const waiter: DirectoryWaiter = { resolve, reject, subscription: addAbortListener(signal, () => {
+        waiters.delete(waiter);
+        waiter.subscription[Symbol.dispose]();
+        reject(signal.reason);
+      }) };
+      waiters.add(waiter);
+    });
   }
   private async loadDirectory(): Promise<void> {
+    if (this.sharedCache) {
+      if (this.manifest.directoryPages) await this.readDirectoryPage(0);
+      return;
+    }
     const entries: DirectoryEntry[] = [];
     const maximum = this.options.maxLexiconBytes ?? 32 * 1048576;
     let retained = 0, decodedBytes = 0, previous = '';
@@ -877,6 +930,94 @@ export class PostingReader {
     this.counters.directoryEstimatedBytes = retained;
     this.counters.lexiconEstimatedBytes = retained;
   }
+  private async readDirectoryPage(number: number, signal?: AbortSignal): Promise<readonly DirectoryEntry[]> {
+    signal?.throwIfAborted();
+    const cached = this.directoryCache!.get(number);
+    if (cached) return cached;
+    let pending = this.pendingDirectory.get(number);
+    if (!pending) {
+      pending = new SharedRead<readonly DirectoryEntry[]>(async () => {
+        const bytes = await this.readPage('directory', number);
+        this.counters.directoryBytes += bytes.byteLength;
+        const raw: unknown = JSON.parse(new TextDecoder().decode(bytes));
+        if (!Array.isArray(raw) || !raw.length) throw new Error('POSTING_DIRECTORY_INVALID');
+        let previous = '', ordinal = -1, retained = 64;
+        for (const entry of raw) {
+          if (!isDirectoryEntry(entry) || entry[0] <= previous ||
+              !Number.isSafeInteger(entry[1]) || entry[1] < 0 ||
+              entry[1] >= this.manifest.lexiconPages || ordinal >= 0 && entry[1] !== ordinal + 1)
+            throw new Error('POSTING_DIRECTORY_INVALID');
+          previous = entry[0]; ordinal = entry[1];
+          retained += 160 + 2 * entry[0].length;
+        }
+        const entries = raw as DirectoryEntry[];
+        if (number === 0 && entries[0]![1] !== 0 ||
+            number === this.manifest.directoryPages - 1 && ordinal !== this.manifest.lexiconPages - 1)
+          throw new Error('POSTING_DIRECTORY_COUNT_MISMATCH');
+        this.directoryCache!.put(number, entries, retained);
+        return entries;
+      });
+      this.pendingDirectory.set(number, pending);
+      void pending.promise.then(() => this.pendingDirectory.delete(number),
+        () => this.pendingDirectory.delete(number));
+    }
+    return pending.wait(signal);
+  }
+  /** Search physical directory pages; no resident array grows with the vocabulary. */
+  private async pagedDirectoryLowerBound(term: string, signal?: AbortSignal,
+    memo?: DirectoryBatchMemo): Promise<number | undefined> {
+    signal?.throwIfAborted();
+    let remembered = memo?.current;
+    if (memo?.previous && (memo.previous.lower === undefined || term > memo.previous.lower) &&
+        term <= memo.previous.upper) {
+      remembered = memo.previous;
+      memo.previous = memo.current; memo.current = remembered;
+    }
+    let entries: readonly DirectoryEntry[];
+    if (remembered && (remembered.lower === undefined || term > remembered.lower) && term <= remembered.upper) {
+      entries = remembered.entries;
+    } else {
+      let lo = 0, hi = this.manifest.directoryPages;
+      let selected: readonly DirectoryEntry[] | undefined, lower: string | undefined, lowerOrdinal: number | undefined;
+      while (lo < hi) {
+        signal?.throwIfAborted();
+        const mid = lo + Math.floor((hi - lo) / 2), page = await this.readDirectoryPage(mid, signal);
+        signal?.throwIfAborted();
+        const last = page[page.length - 1]![0];
+        if (last < term) { lo = mid + 1; lower = last; lowerOrdinal = page[page.length - 1]![1]; }
+        else { hi = mid; selected = page; }
+      }
+      if (lo === this.manifest.directoryPages) return undefined;
+      entries = selected!;
+      // At convergence the last failed page is the exact predecessor; page zero has none.
+      if (memo) {
+        memo.previous = memo.current;
+        memo.current = { entries, lower, lowerOrdinal, upper: entries[entries.length - 1]![0] };
+      }
+    }
+    let lo = 0, hi = entries.length;
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      if (entries[mid]![0] < term) lo = mid + 1;
+      else hi = mid;
+    }
+    return entries[lo]?.[1];
+  }
+  private async pagedDirectoryEntry(number: number, signal?: AbortSignal): Promise<DirectoryEntry | undefined> {
+    if (number < 0 || number >= this.manifest.lexiconPages) return undefined;
+    let lo = 0, hi = this.manifest.directoryPages;
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2), page = await this.readDirectoryPage(mid, signal);
+      if (number < page[0]![1]) hi = mid;
+      else if (number > page[page.length - 1]![1]) lo = mid + 1;
+      else return page[number - page[0]![1]];
+    }
+    throw new Error('POSTING_DIRECTORY_COUNT_MISMATCH');
+  }
+  private async pagedCaseSensitiveKeys(signal?: AbortSignal): Promise<boolean> {
+    const last = await this.pagedDirectoryEntry(this.manifest.lexiconPages - 1, signal);
+    return Boolean(last?.[0].startsWith(caseSensitivePostingPrefix));
+  }
   private directoryLowerBound(term: string): number {
     let lo = 0, hi = this.directory.length;
     while (lo < hi) {
@@ -890,7 +1031,8 @@ export class PostingReader {
     const entry = this.directory[this.directoryLowerBound(term)];
     return entry?.[1];
   }
-  private async readLexiconPage(number: number): Promise<readonly PostingTerm[]> {
+  private async readLexiconPage(number: number, signal?: AbortSignal,
+    fences?: LexiconPageFences): Promise<readonly PostingTerm[]> {
     const cached = this.lexiconCache.get(String(number));
     if (cached) return cached;
     let pending = this.pendingLexicon.get(number);
@@ -915,45 +1057,67 @@ export class PostingReader {
           const value = entry;
           terms.push(value);
           previous = value[0];
-          retained += (value.length === 2 ? 64 : 96) + 2 * value[0].length;
+          retained += (this.sharedCache ? 256 : value.length === 2 ? 64 : 96) + 2 * value[0].length;
         }
-        const fence = this.directory[number];
-        if (!fence || terms.at(-1)?.[0] !== fence[0] ||
-            (number > 0 && terms[0]![0] <= this.directory[number - 1]![0]))
+        let upper = fences?.upper, lower = fences?.lower;
+        if (!fences) {
+          const fence = this.sharedCache ? await this.pagedDirectoryEntry(number) : this.directory[number];
+          const previousFence = number > 0
+            ? this.sharedCache ? await this.pagedDirectoryEntry(number - 1) : this.directory[number - 1]
+            : undefined;
+          upper = fence?.[0]; lower = previousFence?.[0];
+        }
+        if (upper === undefined || terms.at(-1)?.[0] !== upper ||
+            (lower !== undefined && terms[0]![0] <= lower))
           throw new Error('POSTING_DIRECTORY_FENCE_MISMATCH');
         this.lexiconCache.put(String(number), terms, retained);
         return terms;
       })().finally(() => this.pendingLexicon.delete(number));
       this.pendingLexicon.set(number, pending);
     }
-    return pending;
+    if (!signal) return pending;
+    return this.waitForOptionalRead(pending, signal);
   }
-  private readDescriptor(index: number): PostingChunk | Promise<PostingChunk> {
+  private waitForOptionalRead<T>(fill: Promise<T>, signal: AbortSignal): Promise<T> {
+    // Observe reader-owned fills before wait() can reject an already-aborted caller.
+    const waits = this.optionalReadWaits ??= new WeakMap<Promise<unknown>, SharedRead<unknown>>();
+    let shared = waits.get(fill);
+    if (!shared) {
+      shared = new SharedRead<unknown>(() => fill);
+      waits.set(fill, shared);
+    }
+    // The value type follows the identical promise used as the weak-map key.
+    return shared.wait(signal) as Promise<T>;
+  }
+  private readDescriptor(index: number, signal?: AbortSignal): PostingChunk | Promise<PostingChunk> {
     const page = Math.floor(index / this.manifest.descriptorsPerPage);
     const position = index % this.manifest.descriptorsPerPage;
     const cached = this.pageCache.get('descriptors:' + page);
     if (cached) return descriptorAt(postingCachedPageBytes(cached), position);
-    return this.readDescriptorPage(page, position);
+    return this.readDescriptorPage(page, position, signal);
   }
-  private async readDescriptorPage(page: number, position: number): Promise<PostingChunk> {
-    return descriptorAt(await this.readPage('descriptors', page), position);
+  private async readDescriptorPage(page: number, position: number, signal?: AbortSignal): Promise<PostingChunk> {
+    return descriptorAt(await this.readPage('descriptors', page, signal), position);
   }
-  private async readPage(kind: PostingPageKind, page: number): Promise<Uint8Array> {
+  private async readPage(kind: PostingPageKind, page: number, signal?: AbortSignal): Promise<Uint8Array> {
     const key = kind + ':' + page;
     const hit = this.pageCache.get(key);
     if (hit) return postingCachedPageBytes(hit);
-    const pending = this.pendingPages.get(key);
-    if (pending) return pending;
-    this.startPageReads(kind, [page]);
-    return this.pendingPages.get(key)!;
+    let pending = this.pendingPages.get(key);
+    if (!pending) {
+      this.startPageReads(kind, [page]);
+      pending = this.pendingPages.get(key)!;
+    }
+    return signal ? this.waitForOptionalRead(pending, signal) : pending;
   }
   private startPageReads(kind: PostingPageKind, numbers: readonly number[]): void {
-    const read = (async () => {
+    // Register every pending page before storage can synchronously reenter the reader.
+    const read = Promise.resolve().then(async () => {
       this.counters.storeReads++;
       const pages = await this.store.readPages(this.manifest.generation, kind, numbers);
       this.counters.pagesRead += pages.size;
       return pages;
-    })();
+    });
     // Each printable ASCII ID has one length byte and at most 128 payload bytes.
     const maxBytes = kind === 'ids' ? this.manifest.idsPerPage * 129
       : kind === 'lexicon' || kind === 'directory' ? 262144 : 131072;
@@ -970,7 +1134,7 @@ export class PostingReader {
       this.pendingPages.set(key, pending);
     }
   }
-  private readChunk(chunk: PostingChunk): PostingChunkValues | Promise<PostingChunkValues> {
+  private readChunk(chunk: PostingChunk, signal?: AbortSignal): PostingChunkValues | Promise<PostingChunkValues> {
     // Native bounds: <1M pages, <128 KiB offset and at most 4096 five-byte IDs.
     // The complete page/offset/length identity fits exactly below 2^52.
     const key = (chunk[0] * 131072 + chunk[1]) * 32768 + chunk[2];
@@ -981,7 +1145,7 @@ export class PostingReader {
       pending = this.loadChunk(chunk, key);
       this.pendingChunks.set(key, pending);
     }
-    return pending;
+    return signal ? this.waitForOptionalRead(pending, signal) : pending;
   }
   private async loadChunk(chunk: PostingChunk, key: number): Promise<PostingChunkValues> {
     try {
@@ -1011,32 +1175,93 @@ export class PostingReader {
     }
     return lo;
   }
-  /** Coalesce a multi-gram lookup into bounded reads of distinct lexicon blocks. */
-  private async exactMany(terms: readonly string[], includeCaseSensitiveKeys = false): Promise<readonly PostingTerm[][]> {
-    const keys = terms.flatMap((term) => includeCaseSensitiveKeys ? [term, caseSensitivePostingPrefix + term] : [term]);
-    const pages = [...new Set(keys.map((key) => this.exactPage(key)).filter((number): number is number => number !== undefined))];
+  /** Resolve exact keys from each bounded decoded batch; cache retention is optional. */
+  private async exactMany(terms: readonly string[], includeCaseSensitiveKeys = false,
+    signal?: AbortSignal, readerOwned = false): Promise<readonly PostingTerm[][]> {
+    const variants = includeCaseSensitiveKeys ? 2 : 1;
+    const matches = new Array<PostingTerm | undefined>(terms.length * variants);
+    const requests = new Map<number, { keys: { key: string; slot: number }[]; fences?: LexiconPageFences }>();
+    const directoryMemo: DirectoryBatchMemo | undefined = this.sharedCache ? {} : undefined;
+    const caseDirectoryMemo: DirectoryBatchMemo | undefined = this.sharedCache && variants === 2 ? {} : undefined;
+    for (let index = 0; index < terms.length; index++) {
+      for (let variant = 0; variant < variants; variant++) {
+        const key = variant ? caseSensitivePostingPrefix + terms[index]! : terms[index]!;
+        const memo = variant ? caseDirectoryMemo : directoryMemo;
+        const number = this.sharedCache
+          ? await this.pagedDirectoryLowerBound(key, signal, memo)
+          : this.exactPage(key);
+        if (number === undefined) continue;
+        let group = requests.get(number);
+        if (!group) {
+          group = { keys: [] }; requests.set(number, group);
+          if (memo) {
+            const range = memo.current!, at = number - range.entries[0]![1];
+            // Retain only this routed page's two fences across decoded batches.
+            // If the physical predecessor is not ordinal-adjacent, keep the cold validation path.
+            if (at > 0 || range.lowerOrdinal === (number === 0 ? undefined : number - 1))
+              group.fences = { upper: range.entries[at]![0],
+                lower: at > 0 ? range.entries[at - 1]![0] : range.lower };
+          }
+        }
+        group.keys.push({ key, slot: index * variants + variant });
+      }
+    }
+    const pages = [...requests.keys()];
     for (let offset = 0; offset < pages.length; offset += 4) {
+      signal?.throwIfAborted();
       const batch = pages.slice(offset, offset + 4);
       const missing = batch.filter((number) => !this.lexiconCache.has(String(number)) &&
-        !this.pageCache.has('lexicon:' + number) && !this.pendingPages.has('lexicon:' + number));
+        !this.pageCache.has('lexicon:' + number) && !this.pendingPages.has('lexicon:' + number) &&
+        !this.pendingLexicon.has(number));
       if (missing.length) this.startPageReads('lexicon', missing);
-      await completeReads(batch.map((number) => this.readLexiconPage(number)));
+      const reads = batch.map((number) => this.readLexiconPage(number, signal, requests.get(number)!.fences));
+      const decoded = await (readerOwned ? Promise.all(reads) : completeReads(reads));
+      signal?.throwIfAborted();
+      for (let index = 0; index < batch.length; index++) {
+        const page = decoded[index]!;
+        for (const { key, slot } of requests.get(batch[index]!)!.keys) {
+          const found = page[this.termLowerBound(page, key)];
+          if (found?.[0] === key) matches[slot] = found;
+        }
+      }
     }
-    return completeReads(terms.map((term) => this.exact(term, includeCaseSensitiveKeys)));
+    const result: PostingTerm[][] = [];
+    for (let index = 0; index < terms.length; index++) {
+      const entries: PostingTerm[] = [];
+      for (let variant = 0; variant < variants; variant++) {
+        const found = matches[index * variants + variant];
+        if (found) entries.push(found);
+      }
+      result.push(entries);
+    }
+    return result;
   }
-  private async exact(term: string, includeCaseSensitiveKeys = false): Promise<PostingTerm[]> {
+  private async exact(term: string, includeCaseSensitiveKeys = false, signal?: AbortSignal): Promise<PostingTerm[]> {
     const entries: PostingTerm[] = [];
     for (const key of includeCaseSensitiveKeys ? [term, caseSensitivePostingPrefix + term] : [term]) {
-      const number = this.exactPage(key);
+      const number = this.sharedCache ? await this.pagedDirectoryLowerBound(key, signal) : this.exactPage(key);
       if (number === undefined) continue;
-      const page = await this.readLexiconPage(number);
+      signal?.throwIfAborted();
+      const page = await this.readLexiconPage(number, signal);
       const found = page[this.termLowerBound(page, key)];
       if (found?.[0] === key) entries.push(found);
     }
     return entries;
   }
-  private async prefixMany(words: readonly string[], includeCaseSensitiveKeys: boolean): Promise<PostingTerm[][]> {
-    const reads = words.map((word) => this.prefix('w|' + word, includeCaseSensitiveKeys));
+  private async prefixMany(words: readonly string[], includeCaseSensitiveKeys: boolean,
+    signal?: AbortSignal, readerOwned = false): Promise<PostingTerm[][]> {
+    const reads = words.map((word) => this.prefix('w|' + word, includeCaseSensitiveKeys, signal));
+    if (readerOwned) {
+      // Only term-limit overflow can recover; any other owned failure is terminal.
+      const settled = await Promise.all(reads.map(read => read.catch((error: unknown) => {
+        if (!this.matchedTermLimitError || error !== this.matchedTermLimitError) throw error;
+        return undefined;
+      })));
+      const complete: PostingTerm[][] = [];
+      for (const result of settled) if (result !== undefined) complete.push(result);
+      if (complete.length || !reads.length) return complete;
+      throw this.matchedTermLimitError;
+    }
     return Promise.all(reads).catch(async (error: unknown) => {
       const settled = await Promise.allSettled(reads);
       const complete: PostingTerm[][] = [];
@@ -1052,18 +1277,22 @@ export class PostingReader {
       throw error;
     });
   }
-  private async prefix(term: string, includeCaseSensitiveKeys = false): Promise<PostingTerm[]> {
+  private async prefix(term: string, includeCaseSensitiveKeys = false, signal?: AbortSignal): Promise<PostingTerm[]> {
     const limit = this.options.maxMatchedTerms ?? 20000;
     const entries: PostingTerm[] = [];
-    await this.appendMatchingTerms(entries, term, limit);
+    await this.appendMatchingTerms(entries, term, limit, signal);
     if (includeCaseSensitiveKeys)
-      await this.appendMatchingTerms(entries, caseSensitivePostingPrefix + term, limit);
+      await this.appendMatchingTerms(entries, caseSensitivePostingPrefix + term, limit, signal);
     return entries;
   }
-  private async appendMatchingTerms(entries: PostingTerm[], term: string, limit: number): Promise<void> {
-    for (let index = this.directoryLowerBound(term); index < this.directory.length; index++) {
-      const fence = this.directory[index]!;
-      const page = await this.readLexiconPage(fence[1]);
+  private async appendMatchingTerms(entries: PostingTerm[], term: string, limit: number,
+    signal?: AbortSignal): Promise<void> {
+    const first = this.sharedCache ? await this.pagedDirectoryLowerBound(term, signal) : this.directoryLowerBound(term);
+    if (first === undefined) return;
+    for (let index = first; index < this.manifest.lexiconPages; index++) {
+      signal?.throwIfAborted();
+      const page = await this.readLexiconPage(index, signal);
+      signal?.throwIfAborted();
       for (let at = this.termLowerBound(page, term); at < page.length; at++) {
         const entry = page[at]!;
         if (!entry[0].startsWith(term)) return;
@@ -1116,7 +1345,7 @@ export class PostingReader {
     if (block && block !== previous) this.idCache.put(key, block, postingObjectIdBlockBytes(block));
   }
 
-  private async objectIds(ordinals: readonly number[]): Promise<string[]> {
+  private async objectIds(ordinals: readonly number[], signal?: AbortSignal, failFast = false): Promise<string[]> {
     const result = new Array<string>(ordinals.length);
     let pages: Map<number, PostingObjectIdPage | undefined> | undefined;
     let blockNumber = -1;
@@ -1140,16 +1369,20 @@ export class PostingReader {
     if (!pages) return result;
     const missing = [...pages.keys()];
     if (missing.length === 1) {
+      signal?.throwIfAborted();
       const number = missing[0]!;
-      pages.set(number, await this.readIdPage(number));
+      pages.set(number, await this.readIdPage(number, signal));
     } else {
       // Keep the existing four-page cold-response bound and only call-local decoded pages.
       for (let start = 0; start < missing.length; start += 4) {
+        signal?.throwIfAborted();
         const batch = missing.slice(start, start + 4);
         this.prefetchIdPages(batch);
-        await completeReads(batch.map(async (number) => {
-          pages!.set(number, await this.readIdPage(number));
-        }));
+        const reads = batch.map(async (number) => {
+          pages!.set(number, await this.readIdPage(number, signal));
+        });
+        // Ordinary requests retain their store-callback lifetime; optional reads may fail early.
+        await (failFast ? Promise.all(reads) : completeReads(reads));
       }
     }
     for (let index = 0; index < ordinals.length; index++) {
@@ -1175,13 +1408,13 @@ export class PostingReader {
     if (unread.length > 1) this.startPageReads('ids', unread);
   }
 
-  private async readIdPage(number: number): Promise<PostingObjectIdPage> {
+  private async readIdPage(number: number, signal?: AbortSignal): Promise<PostingObjectIdPage> {
     const key = 'ids:' + number;
     const cached = this.pageCache.get(key);
     if (cached && !(cached instanceof Uint8Array)) return cached;
     let bytes = cached;
     if (!bytes) {
-      bytes = await this.readPage('ids', number);
+      bytes = await this.readPage('ids', number, signal);
       // A concurrent consumer may already have parsed the shared raw response.
       const shared = this.pageCache.get(key);
       if (shared && !(shared instanceof Uint8Array)) return shared;
@@ -1195,6 +1428,229 @@ export class PostingReader {
     this.pageCache.put(key, page, bytes.byteLength + page.offsets.byteLength + 704);
     return page;
   }
+  /** Optional cursors cooperate inside empty intersections and wide unions. */
+  private async cooperativeCursor(
+    entries: readonly PostingTerm[], tick: () => void,
+    checkpoint: () => Promise<void> | undefined, pause: () => Promise<void>, signal?: AbortSignal
+  ): Promise<{ size: number; cursor: Cursor }> {
+    let cursors: Cursor[] = [], leaves: Cursor[] = [], size = 0;
+    for (const entry of entries) {
+      const firstDescriptor = entry.length === 2 ? 0 : entry[2];
+      // A descriptor await can resume into another descriptor or chunk access.
+      // Guard the optional cursor's accesses without cancelling shared reads.
+      const leaf = new ListCursor(entry,
+        (index) => { signal?.throwIfAborted(); return this.readDescriptor(firstDescriptor + index, signal); },
+        (chunk) => { signal?.throwIfAborted(); return this.readChunk(chunk, signal); }, tick);
+      size += entry.length === 2 ? 1 : entry[1];
+      leaves.push({ peek: () => leaf.peek(), seek: async (target) => {
+        const pending = checkpoint(); if (pending) await pending;
+        return leaf.seek(target);
+      } });
+      if (leaves.length === 256) {
+        cursors.push(new UnionCursor(leaves, tick)); leaves = []; await pause();
+      }
+    }
+    if (leaves.length) cursors.push(leaves.length === 1 ? leaves[0]! : new UnionCursor(leaves, tick));
+    while (cursors.length > 256) {
+      const parents: Cursor[] = [];
+      for (let start = 0; start < cursors.length; start += 256) {
+        parents.push(new UnionCursor(cursors.slice(start, start + 256), tick)); await pause();
+      }
+      cursors = parents;
+    }
+    return { size, cursor: !cursors.length ? emptyCursor() : cursors.length === 1 ? cursors[0]! : new UnionCursor(cursors, tick) };
+  }
+
+  /**
+   * Source-free snapshot membership at an ordinary query's current numeric rank.
+   * The checker owns stateful request-local cursors: await each probe before the
+   * next, and create independent checkers for concurrent consumers. Backward IDs
+   * are supported. Discard the checker after a rejection; a new request creates
+   * a fresh checker rather than retrying its failed state.
+   */
+  async rankCoverage(options: Pick<PostingSearchOptions<unknown>, 'text' | 'caseSensitive'> &
+    Pick<PostingTermOptions, 'maxCursorSteps' | 'signal' | 'onProgress'>
+  ): Promise<(id: string, tier: number) => Promise<boolean>> {
+    checkPostingQueryLength(options.text);
+    const { signal, maxCursorSteps = 1000000 } = options;
+    signal?.throwIfAborted(); await this.waitForDirectory(signal); signal?.throwIfAborted();
+    const phrase = options.caseSensitive ? options.text.normalize('NFC').trim() : foldPostingText(options.text);
+    const lookup = options.caseSensitive ? lowercasePostingText(phrase) : phrase;
+    const words = lookup.split(/\s+/u).filter(Boolean), matchingWords = phrase.split(/\s+/u).filter(Boolean);
+    if (words.length > 32) throw new Error('POSTING_QUERY_TOO_LONG');
+    const gramTerms = new Set<string>();
+    for (const word of words) {
+      const length = Array.from(word).length;
+      if (length >= 2) for (const gram of postingGrams(word, Math.min(3, length))) gramTerms.add(gram);
+      else if (/^\p{S}$/u.test(word)) gramTerms.add('g1|' + word);
+    }
+    if (words.length > 1 && (!gramTerms.size || options.caseSensitive && matchingWords.every(word => ordinaryPostingCharacter.test(word))))
+      throw new Error('POSTING_QUERY_TOO_SHORT');
+    const extra = Boolean(options.caseSensitive && (this.sharedCache ? await this.pagedCaseSensitiveKeys(signal) : this.directory.at(-1)?.[0].startsWith(caseSensitivePostingPrefix)));
+    signal?.throwIfAborted();
+    const tiers = createPostingTiers(this.manifest.kinds, ordinaryPostingCharacter.test(phrase));
+    let steps = 0, lastYield = 0;
+    const ceiling = new Error('POSTING_CURSOR_LIMIT');
+    const tick = () => {
+      signal?.throwIfAborted(); if (steps >= maxCursorSteps) throw ceiling;
+      options.onProgress?.(steps + 1); steps++;
+    };
+    const pause = async () => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      signal?.throwIfAborted(); lastYield = steps;
+    };
+    const checkpoint = () => {
+      signal?.throwIfAborted(); if (steps - lastYield >= 256) return pause();
+    };
+    const compose = async (groups: readonly (readonly PostingTerm[])[]) => {
+      if (!groups.length || groups.some(group => !group.length)) return emptyCursor();
+      const streams: { size: number; cursor: Cursor }[] = [];
+      for (const group of groups) streams.push(await this.cooperativeCursor(group, tick, checkpoint, pause, signal));
+      streams.sort((a, b) => a.size - b.size);
+      return streams.length === 1 ? streams[0]!.cursor : new IntersectionCursor(streams.map(({ cursor }) => cursor), tick);
+    };
+    let wordGroups: Promise<PostingTerm[][]> | undefined;
+    const prefixes = () => wordGroups ??= this.prefixMany([...new Set(words)], extra, signal, true);
+    type Plan = { groups: readonly (readonly PostingTerm[])[]; cursor: Cursor; last: number };
+    const plans = new Map<number, Promise<Plan>>();
+    const planFor = async (number: number): Promise<Plan> => {
+      const tier = tiers[number]!;
+      let groups: readonly (readonly PostingTerm[])[];
+      if (tier.stage === 'exact') groups = [await this.exact(postingNameKey(tier.kind, lookup), extra, signal)];
+      else if (tier.stage === 'prefix') {
+        try { groups = [await this.prefix(postingNameKey(tier.kind, lookup), extra, signal)]; }
+        catch (error) {
+          if (!this.matchedTermLimitError || error !== this.matchedTermLimitError) throw error;
+          groups = await prefixes();
+        }
+      } else if (tier.stage === 'word-prefix') groups = await prefixes();
+      else groups = await this.exactMany([...gramTerms], extra, signal, true);
+      return { groups, cursor: await compose(groups), last: -1 };
+    };
+    return async (id, tier) => {
+      signal?.throwIfAborted();
+      if (!phrase || !tiers[tier]) return false;
+      const { ordinal } = await this.rankPosition(tier, id, signal);
+      signal?.throwIfAborted();
+      if (ordinal < 0) return false;
+      const actual = await this.objectIds([ordinal], signal, true); signal?.throwIfAborted();
+      if (actual[0] !== id) return false;
+      let pending = plans.get(tier);
+      if (!pending) { pending = planFor(tier); plans.set(tier, pending); }
+      const plan = await pending;
+      // Source callbacks may reorder a requested batch. Never interpret a
+      // monotone cursor already beyond a backward target as proof of absence.
+      if (ordinal < plan.last) plan.cursor = await compose(plan.groups);
+      plan.last = ordinal;
+      const found = await plan.cursor.seek(ordinal); signal?.throwIfAborted();
+      return found === ordinal;
+    };
+  }
+
+  /**
+   * Exact-key unions within groups, minimum overlap across groups (default: all).
+   * Native candidate IDs require caller-owned current-source admission.
+   * The generator's final value reports work-budget exhaustion.
+   */
+  async *termIdBatches(
+    keys: readonly (readonly string[])[], options: PostingTermOptions = {}
+  ): AsyncGenerator<readonly string[], PostingTermStats> {
+    const { batchSize = 64, maxCursorSteps = 1000000, minimumGroups = keys.length, signal } = options;
+    const stats = { cursorSteps: 0, complete: true };
+    signal?.throwIfAborted();
+    if (!keys.length) return stats;
+    const ceiling = new Error('POSTING_CURSOR_LIMIT');
+    const tick = () => {
+      signal?.throwIfAborted();
+      if (stats.cursorSteps >= maxCursorSteps) throw ceiling;
+      options.onProgress?.(stats.cursorSteps + 1);
+      stats.cursorSteps++;
+    };
+    await this.waitForDirectory(signal); signal?.throwIfAborted();
+    const groups: PostingTerm[][] = [];
+    for (const group of keys) {
+      const entries: PostingTerm[] = [];
+      for (let at = 0; at < group.length; at += 256) {
+        signal?.throwIfAborted();
+        for (const found of await this.exactMany(group.slice(at, at + 256), false, signal, true)) entries.push(...found);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      groups.push(entries);
+    }
+    let lastYield = 0;
+    const pause = async () => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      signal?.throwIfAborted(); lastYield = stats.cursorSteps;
+    };
+    const checkpoint = () => {
+      signal?.throwIfAborted();
+      if (stats.cursorSteps - lastYield >= 256) return pause();
+    };
+    let batch: number[] = [];
+    try {
+      const streams: { size: number; cursor: Cursor }[] = [];
+      for (const group of groups) streams.push(await this.cooperativeCursor(group, tick, checkpoint, pause, signal));
+      if (minimumGroups === groups.length) {
+        streams.sort((a, b) => a.size - b.size);
+        const cursor = streams.length === 1 ? streams[0]!.cursor : new IntersectionCursor(streams.map(({ cursor }) => cursor), tick);
+        let ordinal = groups.some(group => !group.length) ? Infinity : await cursor.seek(0);
+        while (ordinal !== Infinity) {
+          batch.push(ordinal);
+          if (batch.length === batchSize) {
+            signal?.throwIfAborted();
+            options.onProgress?.(stats.cursorSteps);
+            const ids = await this.objectIds(batch, signal, true); signal?.throwIfAborted();
+            yield ids; batch = [];
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+          ordinal = await cursor.seek(ordinal + 1);
+        }
+      } else {
+        const entries: ThresholdEntry[] = [];
+        for (let order = 0; order < streams.length; order++) {
+          const cursor = streams[order]!.cursor, ordinal = await cursor.seek(0);
+          if (ordinal !== Infinity) entries.push({ cursor, ordinal, order });
+        }
+        const heap = new ThresholdHeap(entries), matching: ThresholdEntry[] = [];
+        let advances = 0;
+        for (; heap.size >= minimumGroups;) {
+          const ordinal = heap.first()?.ordinal;
+          if (ordinal === undefined) break;
+          matching.length = 0;
+          while (heap.first()?.ordinal === ordinal) matching.push(heap.pop());
+          if (matching.length >= minimumGroups) {
+            batch.push(ordinal);
+            if (batch.length === batchSize) {
+              signal?.throwIfAborted();
+              options.onProgress?.(stats.cursorSteps);
+              const ids = await this.objectIds(batch, signal, true); signal?.throwIfAborted();
+              yield ids; batch = [];
+            }
+          }
+          let active = heap.size + matching.length;
+          // Ties retain original group order, including work-cap and exhaustion behavior.
+          for (const entry of matching) {
+            const next = await entry.cursor.seek(ordinal + 1);
+            if (next === Infinity) {
+              if (--active < minimumGroups) break;
+            } else { entry.ordinal = next; heap.push(entry); }
+          }
+          if (++advances % 256 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+      }
+    } catch (error) {
+      if (error !== ceiling) throw error;
+      stats.complete = false;
+    }
+    signal?.throwIfAborted();
+    options.onProgress?.(stats.cursorSteps);
+    if (batch.length) {
+      const ids = await this.objectIds(batch, signal, true); signal?.throwIfAborted(); yield ids;
+    }
+    signal?.throwIfAborted();
+    return stats;
+  }
+
   /** Enumerate immutable, ascending IDs in batches using only ID pages. */
   async *idBatches(): AsyncGenerator<readonly string[]> {
     const readSize = 8;
@@ -1354,8 +1810,8 @@ export class PostingReader {
     if (!options.text.trim()) return (await this.searchRun(options)).result;
     return (await this.searchRun(options, await this.rankPosition(tier, last.id))).result;
   }
-  private async rankPosition(tier: number, lastId: string): Promise<{ tier: number; ordinal: number }> {
-    await this.open();
+  private async rankPosition(tier: number, lastId: string, signal?: AbortSignal): Promise<{ tier: number; ordinal: number }> {
+    await this.waitForDirectory(signal); signal?.throwIfAborted();
     // The boundary may not exist in this generation. Cache only examined midpoint IDs.
     const { idsPerPage } = this.manifest;
     let loadedPage = -1;
@@ -1369,7 +1825,8 @@ export class PostingReader {
       if (id === undefined) {
         const page = Math.floor(mid / idsPerPage);
         if (page !== loadedPage) {
-          ids = await this.readIdPage(page);
+          signal?.throwIfAborted();
+          ids = await this.readIdPage(page, signal);
           loadedPage = page;
         }
         id = postingObjectIdAt(ids!, mid % idsPerPage);
@@ -1412,7 +1869,7 @@ export class PostingReader {
     if (words.length > 32) throw new Error('POSTING_QUERY_TOO_LONG');
     await this.open();
     const includeCaseSensitiveKeys =
-      options.caseSensitive && this.directory.at(-1)?.[0].startsWith(caseSensitivePostingPrefix);
+      options.caseSensitive && (this.sharedCache ? await this.pagedCaseSensitiveKeys() : this.directory.at(-1)?.[0].startsWith(caseSensitivePostingPrefix));
     const matchingWords = options.caseSensitive ? matchingPhrase.split(/\s+/u) : words;
     let cursorLimitError: Error | undefined;
     const tick = () => {
