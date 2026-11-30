@@ -27,6 +27,17 @@ export class FuzzyLimit extends Error {
 }
 export class FuzzyWork {
   states = 0; editCells = 0; termKeys = 0; lastYieldCells = 0; calls = 0;
+  private scoringRows?: [Uint32Array, Uint32Array, Uint32Array];
+  private scoringPoints?: string[];
+  // Source scoring is serial within one query; concurrent queries own separate work.
+  distanceRows(size: number): [Uint32Array, Uint32Array, Uint32Array] {
+    if (!this.scoringRows || this.scoringRows[0].length < size)
+      this.scoringRows = [new Uint32Array(size), new Uint32Array(size), new Uint32Array(size)];
+    return this.scoringRows;
+  }
+  distancePoints(): string[] {
+    const points = this.scoringPoints ??= []; points.length = 0; return points;
+  }
   constructor(readonly maxStates: number, readonly maxEditCells: number, readonly maxTermKeys: number,
     readonly signal?: AbortSignal) {}
   check(): void { this.signal?.throwIfAborted(); }
@@ -41,9 +52,10 @@ export class FuzzyWork {
 }
 function nextRow(q: PreparedFuzzy, point: string, depth: number, previous: Uint32Array,
   older: Uint32Array | undefined, previousPoint: string | undefined, work: FuzzyWork,
-  row: Uint32Array = new Uint32Array(q.points.length + 1)): { row: Uint32Array; minimum: number } {
+  row: Uint32Array = new Uint32Array(q.points.length + 1),
+  scope: FuzzyScope = q.scope): { row: Uint32Array; minimum: number } {
   work.cells(q.points.length + 1);
-  row[0] = q.scope === 'infix' ? 0 : depth;
+  row[0] = scope === 'infix' ? 0 : depth;
   let minimum = row[0]!;
   for (let j = 1; j <= q.points.length; j++) {
     let value = Math.min(previous[j]! + 1, row[j - 1]! + 1,
@@ -59,23 +71,28 @@ async function distance(q: PreparedFuzzy, text: string, scope: 'whole' | 'prefix
   if (++work.calls >= 64 || work.editCells - work.lastYieldCells >= 8192) await work.yield();
   const length = q.points.length;
   if (scope !== 'whole' && length === 0) return 0;
-  let target: Iterable<string> = text;
+  let target: string | readonly string[] = text;
   if (scope === 'whole') {
-    const bounded: string[] = [];
-    for (const point of text) {
+    const bounded = work.distancePoints();
+    for (let offset = 0; offset < text.length;) {
       if (bounded.length === length + q.radius) return q.radius + 1;
-      bounded.push(point);
+      const point = String.fromCodePoint(text.codePointAt(offset)!);
+      bounded.push(point); offset += point.length;
     }
     if (length - bounded.length > q.radius) return q.radius + 1;
     target = bounded;
   }
-  const query = { ...q, scope };
-  let previous: Uint32Array = Uint32Array.from({ length: length + 1 }, (_, i) => i);
-  let older: Uint32Array | undefined, buffer: Uint32Array = new Uint32Array(length + 1), priorPoint: string | undefined;
+  let [previous, buffer, spare] = work.distanceRows(length + 1);
+  for (let i = 0; i <= length; i++) previous[i] = i;
+  let older: Uint32Array | undefined, priorPoint: string | undefined;
   let best = length, depth = 0;
-  for (const point of target) {
-    const result = nextRow(query, point, ++depth, previous, older, priorPoint, work, buffer);
-    buffer = older ?? new Uint32Array(length + 1); older = previous; previous = result.row; priorPoint = point;
+  for (let offset = 0; offset < target.length;) {
+    let point: string;
+    if (typeof target === 'string') {
+      point = String.fromCodePoint(target.codePointAt(offset)!); offset += point.length;
+    } else point = target[offset++]!;
+    const result = nextRow(q, point, ++depth, previous, older, priorPoint, work, buffer, scope);
+    buffer = older ?? spare; older = previous; previous = result.row; priorPoint = point;
     best = Math.min(best, previous[length]!);
     if (scope === 'whole' && result.minimum > q.radius) return q.radius + 1;
     if (scope !== 'whole' && best === 0) return 0;
