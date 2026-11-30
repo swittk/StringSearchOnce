@@ -1,4 +1,4 @@
-import { DocumentWriter, PagedIndexWriter, lengthFile } from './paged-build.mjs';
+import { DocumentWriter, PagedIndexWriter, lengthFile, assertUnpublishedOutput } from './paged-build.mjs';
 import { spillPostingRuns, mergeRuns, validateSpillOptions } from './spill.mjs';
 import { defaultAnalyzer } from './analyzer.mjs';
 import { cleanupAll, finishCleanup } from './owned-resources.mjs';
@@ -8,6 +8,7 @@ export function buildPagedSpillIndex(rows, options = {}) {
   const { directory, positions = true, analyzer = defaultAnalyzer, chunkRows = 256,
     pendingByteBudget = 8 * 1024 * 1024, provenance = {}, onProgress = () => {} } = options;
   validateSpillOptions(options);
+  assertUnpublishedOutput(directory);
   const documents = new DocumentWriter(directory);
   let generated, lengths, cleanupRuns, writer, failed = false;
   function closeInputs() {

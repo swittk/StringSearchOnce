@@ -5,12 +5,13 @@ import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { restoreIndex, decodePage } from './index.mjs';
 import { readAt } from './paged-storage.mjs';
-import { DocumentWriter, PagedIndexWriter } from './paged-build.mjs';
+import { DocumentWriter, PagedIndexWriter, assertUnpublishedOutput } from './paged-build.mjs';
 import { closeOwned, finishCleanup, emptyOutput } from './owned-resources.mjs';
 export { pagedFiles } from './paged-build.mjs';
 
 /** Offline conversion oracle. Its legacy input metadata is deliberately not memory bounded. */
 export function writePagedIndex(index, readPage, directory, provenance = {}, onProgress = () => {}) {
+  assertUnpublishedOutput(directory);
   const documents = new DocumentWriter(directory);
   let writer, failed = false;
   try {

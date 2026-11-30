@@ -245,7 +245,9 @@ try {
   for (const kind of ['missing', 'invalid']) await check('converter ' + kind + ' report opens no postings', async () => {
     if (kind === 'invalid') fs.writeFileSync(join(legacy, 'build.json'), '{');
     const watched = watch(), target = join(directory, 'converter-' + kind);
-    await withFs(watched.methods, () => assert.throws(() => convertLegacy(legacy, target)));
+    const expected = kind === 'missing'
+      ? { code: 'ENOENT', path: join(legacy, 'build.json') } : SyntaxError;
+    await withFs(watched.methods, () => assert.throws(() => convertLegacy(legacy, target), expected));
     assert(!watched.records.some(record => basename(record.path) === 'postings.bin'));
     assert.equal(watched.live.size, 0);
   });

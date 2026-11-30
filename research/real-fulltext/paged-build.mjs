@@ -1,4 +1,4 @@
-import { openSync, mkdirSync, statSync, fstatSync, renameSync, unlinkSync } from 'node:fs';
+import { openSync, mkdirSync, statSync, lstatSync, fstatSync, renameSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { encodePostingEntries, decodePage, scoreTerm } from './index.mjs';
@@ -6,6 +6,15 @@ import { LexiconWriter, PAGE_BYTES, DOCUMENT_BYTES, BLOCK_BYTES, writeAll, readA
 import { closeOwned, cleanupAll, finishCleanup } from './owned-resources.mjs';
 
 export const pagedFiles = ['lexicon.bin', 'terms.bin', 'documents.bin', 'identities.bin', 'blocks.bin', 'postings.bin'];
+
+/** A build owns new paged files; unrelated files may share its destination. */
+export function assertUnpublishedOutput(directory) {
+  for (const name of [...pagedFiles, 'manifest.json']) {
+    try { lstatSync(join(directory, name)); }
+    catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    throw new Error('Output already contains paged index file: ' + name);
+  }
+}
 export class DocumentWriter {
   constructor(directory) {
     mkdirSync(directory, { recursive: true });

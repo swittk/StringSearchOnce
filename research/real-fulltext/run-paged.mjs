@@ -19,8 +19,18 @@ for (const query of allQueries) {
 }
 const resultLimit = Number(process.env.TEXT_RESULT_LIMIT ?? 100), repetitions = Number(process.env.TEXT_REPETITIONS ?? 1);
 const sourcePolicy = process.env.TEXT_SOURCE_POLICY ?? 'current';
-const reference = process.env.TEXT_REFERENCE_RESULTS
-  ? new Map(JSON.parse(readFileSync(process.env.TEXT_REFERENCE_RESULTS)).samples.map(sample => [sample.id, sample])) : null;
+let reference = null;
+if (process.env.TEXT_REFERENCE_RESULTS) {
+  const report = JSON.parse(readFileSync(process.env.TEXT_REFERENCE_RESULTS));
+  if (!Array.isArray(report?.samples))
+    throw new Error('TEXT_REFERENCE_RESULTS requires run-queries.mjs results.json with a samples array');
+  reference = new Map(report.samples.map(sample => [sample.id, sample]));
+}
+function reportedMetrics(value) {
+  if (resultLimit >= 100) return value;
+  const { recall100, ...rest } = value;
+  return { ...rest, recallAtRetrievedLimit: recall100 };
+}
 const implementation = {};
 for (const name of ['paged.mjs', 'paged-storage.mjs', 'query-inflater.mjs', 'packed.mjs', 'index.mjs', 'analyzer.mjs', 'run-paged.mjs', 'owned-resources.mjs'])
   implementation[name] = createHash('sha256').update(readFileSync(new URL(name, import.meta.url))).digest('hex');
@@ -63,7 +73,7 @@ try {
     }
     maxActive = Math.max(maxActive, found.stats.activeBlockBytes);
     const sample = { id: query.id, language: query.language, repetition, elapsedMs, cpu,
-      ids, scores, complete: found.complete, metrics: quality, stats: found.stats, memory: process.memoryUsage(),
+      ids, scores, complete: found.complete, metrics: reportedMetrics(quality), stats: found.stats, memory: process.memoryUsage(),
       sourceReads: source ? source.stats.reads - ioBefore.reads : 0, sourceBytes: source ? source.stats.bytes - ioBefore.bytes : 0 };
     writeAll(output, Buffer.from(JSON.stringify(sample) + '\n')); times.push(elapsedMs); completed++;
     if (completed % 10 === 0) console.log(JSON.stringify({ completed, planned: queries.length * repetitions, lastMs: elapsedMs }));
@@ -78,7 +88,7 @@ try {
     samples: completed, allQueries: allQueries.length, referenceCompared: reference ? completed : 0,
     latency: { p50: times[Math.ceil(times.length * 0.5) - 1], p95: times[Math.ceil(times.length * 0.95) - 1],
       max: times.at(-1), state: process.env.TEXT_COLD_READER === '1' ? 'evicted reader per query; OS cache uncontrolled' : 'shared reader sequence; OS cache uncontrolled' },
-    metrics, statsSum, maxActiveBlockBytes: maxActive, cacheBytes, memory: { before, opened, idle, after, settled, evicted },
+    metrics: reportedMetrics(metrics), statsSum, maxActiveBlockBytes: maxActive, cacheBytes, memory: { before, opened, idle, after, settled, evicted },
     native: { before: nativeBefore, after: nativeAfter, evicted: nativeEvicted },
     peakRssKiB: process.resourceUsage().maxRSS, totalMs: performance.now() - start, cpu: process.cpuUsage(cpuStart),
     manifest, corpus, limitations: ['Reference result/query fixtures are harness-owned and loaded before baseline.',
