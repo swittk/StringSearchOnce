@@ -110,10 +110,11 @@ export function buildFuzzyIndex(input: readonly PostingDocument[], posting: Post
 export class FuzzyTrie {
   private readonly cache = new ByteCache<DataView>(optionalSearchCache.limit, optionalSearchCache);
   private readonly pending = new Map<number, SharedRead<DataView>>();
+  private cacheGeneration = 0;
   readonly counters = { storeReads: 0, pagesRead: 0, pageDecodes: 0 };
   constructor(private manifest: FuzzyManifest, private store: FuzzyPageStore) {}
   cacheBytes(): number { return this.cache.bytes; }
-  clearCache(): void { this.cache.clear(); }
+  clearCache(): void { this.cacheGeneration++; this.cache.clear(); }
   /** All words are little-endian uint32 values, including on big-endian hosts. */
   word(index: number, signal?: AbortSignal): number | Promise<number> {
     signal?.throwIfAborted();
@@ -125,6 +126,7 @@ export class FuzzyTrie {
   private loadPage(number: number): SharedRead<DataView> {
     const pending = this.pending.get(number);
     if (pending) return pending;
+    const generation = this.cacheGeneration;
     const load = new SharedRead(async () => {
       this.counters.storeReads++;
       const pages = await this.store.readPages(this.manifest.generation, [number]);
@@ -135,7 +137,8 @@ export class FuzzyTrie {
       });
       this.counters.pageDecodes++;
       const page = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      this.cache.put(number, page, bytes.buffer.byteLength);
+      // A cleared fill can still serve its waiters without retaining a new entry.
+      if (generation === this.cacheGeneration) this.cache.put(number, page, bytes.buffer.byteLength);
       return page;
     });
     this.pending.set(number, load);

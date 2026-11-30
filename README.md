@@ -360,8 +360,12 @@ constructor options can further restrict individual native caches.
 `maxIndexBytes`, when supplied, limits the logical on-disk sidecar size;
 there is no default whole-index allocation or size limit.
 `await reader.open()` warms only the root page. `reader.cacheUsage()` reports
-this reader's caches and the shared accounting total. After active requests
-settle, `reader.clearCache()` releases this reader's retained cache entries.
+this reader's caches and the shared accounting total. After active requests and
+reader-owned fills settle, `reader.clearCache()` releases this reader's retained
+cache entries. An aborted request can leave shared native posting fills running;
+an earlier clear does not prevent those fills from caching their results. Fuzzy
+trie fills started before a clear still serve their waiters, but do not retain
+their completed pages.
 An ordinary `PostingReader` keeps its opened directory fences when
 `clearCache()` evicts its other caches.
 

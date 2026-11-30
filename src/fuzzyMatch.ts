@@ -156,7 +156,9 @@ export async function scoreFuzzy(names: readonly PostingName[], q: PreparedFuzzy
       cost === best[0] && (scope < best[1] || scope === best[1] && kind < best[2]))) best = [cost, scope, kind];
   };
   for (const name of prepared) {
-    accept(await distance(q, name.text, 'whole', work), 0, name.kind);
+    const whole = await distance(q, name.text, 'whole', work);
+    if (whole === 0 && name.kind === 0) { work.check(); return [0, 0, 0]; }
+    accept(whole, 0, name.kind);
     accept(await tokenDistance(q, name.text, 'whole', work), 1, name.kind);
     if (q.scope === 'prefix') {
       accept(await distance(q, name.text, 'prefix', work), 2, name.kind);

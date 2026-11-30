@@ -70,7 +70,8 @@ type TrieWaiter = {
   subscription: Disposable;
   resolve: (trie: FuzzyTrie) => void; reject: (error: unknown) => void;
 };
-type TrieLoad = { promise: Promise<FuzzyTrie>; value?: FuzzyTrie; waiters?: Set<TrieWaiter> };
+type TrieLoad = { promise: Promise<FuzzyTrie>; value?: FuzzyTrie; waiters?: Set<TrieWaiter>;
+  clearBeforeReady?: boolean };
 
 // The immutable cache fill belongs to the reader. Cancelled requests detach
 // without retaining their signals or cancelling another request's shared load.
@@ -125,7 +126,9 @@ export class FuzzyReader {
   }
   /** Evict this reader's cache entries after active work has settled. */
   clearCache(): void {
-    this.loaded?.value?.clearCache();
+    const load = this.loaded;
+    if (load?.value) load.value.clearCache();
+    else if (load) load.clearBeforeReady = true;
     this.posting.clearCache();
   }
   /** Warm the optional root page; ordinary-only searches do not call it. */
@@ -142,6 +145,7 @@ export class FuzzyReader {
     };
     this.loaded = load;
     void load.promise.then((trie) => {
+      if (load.clearBeforeReady) { trie.clearCache(); load.clearBeforeReady = false; }
       load.value = trie;
       const waiters = load.waiters!;
       load.waiters = undefined;
@@ -282,8 +286,10 @@ export class FuzzyReader {
         if (q.scope === 'multiword') {
           for (let i = 0; i < q.words.length; i++) {
             const word = q.words[i]!;
-            groups.push(await fuzzyKeys(trie, this.manifest, { ...q, text: word, points: Array.from(word),
-              scope: q.lastWordPrefix && i === q.words.length - 1 ? 'prefix' : 'whole' }, work, true));
+            const keys = await fuzzyKeys(trie, this.manifest, { ...q, text: word, points: Array.from(word),
+              scope: q.lastWordPrefix && i === q.words.length - 1 ? 'prefix' : 'whole' }, work, true);
+            if (!keys.length) { work.check(); return finish(); }
+            groups.push(keys);
           }
         } else groups.push(await fuzzyKeys(trie, this.manifest, q, work));
         plan = { groups, minimum: groups.length };
@@ -340,10 +346,12 @@ export class FuzzyReader {
       }
     } catch (error) {
       if (options.signal?.aborted && error === options.signal.reason) throw error;
-      if (error instanceof FuzzyLimit) incomplete(error.reason);
-      else if (error instanceof Error && error.message === 'POSTING_CURSOR_LIMIT') incomplete('cursorSteps');
-      else if (error instanceof Error && error.message === 'POSTING_MATCHED_TERM_LIMIT') incomplete('ordinaryTerms');
-      else throw error;
+      const reason = error instanceof FuzzyLimit ? error.reason :
+        error instanceof Error && error.message === 'POSTING_CURSOR_LIMIT' ? 'cursorSteps' :
+        error instanceof Error && error.message === 'POSTING_MATCHED_TERM_LIMIT' ? 'ordinaryTerms' : undefined;
+      if (reason === undefined) throw error;
+      work.check();
+      incomplete(reason);
     } finally {
       if (iterator) await iterator.return({ cursorSteps: 0, complete: false });
     }

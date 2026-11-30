@@ -503,6 +503,48 @@ class UnionCursor implements Cursor {
   }
 }
 
+type ThresholdEntry = { cursor: Cursor; ordinal: number; order: number };
+
+/** Optional threshold queries keep idle groups out of each ordinal's scan. */
+class ThresholdHeap {
+  constructor(private entries: ThresholdEntry[]) {
+    for (let index = (entries.length >>> 1) - 1; index >= 0; index--) this.down(index);
+  }
+  get size(): number { return this.entries.length; }
+  first(): ThresholdEntry | undefined { return this.entries[0]; }
+  private before(left: ThresholdEntry, right: ThresholdEntry): boolean {
+    return left.ordinal < right.ordinal || left.ordinal === right.ordinal && left.order < right.order;
+  }
+  private down(start: number): void {
+    const entries = this.entries, entry = entries[start]!;
+    let index = start;
+    for (;;) {
+      let child = index * 2 + 1;
+      if (child >= entries.length) break;
+      if (child + 1 < entries.length && this.before(entries[child + 1]!, entries[child]!)) child++;
+      if (!this.before(entries[child]!, entry)) break;
+      entries[index] = entries[child]!; index = child;
+    }
+    entries[index] = entry;
+  }
+  pop(): ThresholdEntry {
+    const first = this.entries[0]!, last = this.entries.pop()!;
+    if (this.entries.length) { this.entries[0] = last; this.down(0); }
+    return first;
+  }
+  push(entry: ThresholdEntry): void {
+    const entries = this.entries;
+    let index = entries.length;
+    entries.push(entry);
+    while (index > 0) {
+      const parent = (index - 1) >>> 1;
+      if (!this.before(entry, entries[parent]!)) break;
+      entries[index] = entries[parent]!; index = parent;
+    }
+    entries[index] = entry;
+  }
+}
+
 /** Seek sorted intersections rather than creating a complete array of matching documents. */
 class IntersectionCursor implements Cursor {
   private current = -1;
@@ -1291,7 +1333,7 @@ export class PostingReader {
     if (block && block !== previous) this.idCache.put(key, block, postingObjectIdBlockBytes(block));
   }
 
-  private async objectIds(ordinals: readonly number[], signal?: AbortSignal): Promise<string[]> {
+  private async objectIds(ordinals: readonly number[], signal?: AbortSignal, failFast = false): Promise<string[]> {
     const result = new Array<string>(ordinals.length);
     let pages: Map<number, PostingObjectIdPage | undefined> | undefined;
     let blockNumber = -1;
@@ -1324,9 +1366,11 @@ export class PostingReader {
         signal?.throwIfAborted();
         const batch = missing.slice(start, start + 4);
         this.prefetchIdPages(batch);
-        await completeReads(batch.map(async (number) => {
+        const reads = batch.map(async (number) => {
           pages!.set(number, await this.readIdPage(number, signal));
-        }));
+        });
+        // Ordinary requests retain their store-callback lifetime; optional reads may fail early.
+        await (failFast ? Promise.all(reads) : completeReads(reads));
       }
     }
     for (let index = 0; index < ordinals.length; index++) {
@@ -1477,7 +1521,7 @@ export class PostingReader {
       const { ordinal } = await this.rankPosition(tier, id, signal);
       signal?.throwIfAborted();
       if (ordinal < 0) return false;
-      const actual = await this.objectIds([ordinal], signal); signal?.throwIfAborted();
+      const actual = await this.objectIds([ordinal], signal, true); signal?.throwIfAborted();
       if (actual[0] !== id) return false;
       let pending = plans.get(tier);
       if (!pending) { pending = planFor(tier); plans.set(tier, pending); }
@@ -1543,41 +1587,42 @@ export class PostingReader {
           if (batch.length === batchSize) {
             signal?.throwIfAborted();
             options.onProgress?.(stats.cursorSteps);
-            const ids = await this.objectIds(batch, signal); signal?.throwIfAborted();
+            const ids = await this.objectIds(batch, signal, true); signal?.throwIfAborted();
             yield ids; batch = [];
             await new Promise<void>((resolve) => setImmediate(resolve));
           }
           ordinal = await cursor.seek(ordinal + 1);
         }
       } else {
-        const cursors: Cursor[] = [];
-        for (const { cursor } of streams) if (await cursor.seek(0) !== Infinity) cursors.push(cursor);
+        const entries: ThresholdEntry[] = [];
+        for (let order = 0; order < streams.length; order++) {
+          const cursor = streams[order]!.cursor, ordinal = await cursor.seek(0);
+          if (ordinal !== Infinity) entries.push({ cursor, ordinal, order });
+        }
+        const heap = new ThresholdHeap(entries), matching: ThresholdEntry[] = [];
         let advances = 0;
-        for (; cursors.length >= minimumGroups;) {
-          let ordinal = Infinity, overlap = 0;
-          for (const cursor of cursors) {
-            const value = cursor.peek();
-            if (value < ordinal) { ordinal = value; overlap = 1; }
-            else if (value === ordinal) overlap++;
-          }
-          if (ordinal === Infinity) break;
-          if (overlap >= minimumGroups) {
+        for (; heap.size >= minimumGroups;) {
+          const ordinal = heap.first()?.ordinal;
+          if (ordinal === undefined) break;
+          matching.length = 0;
+          while (heap.first()?.ordinal === ordinal) matching.push(heap.pop());
+          if (matching.length >= minimumGroups) {
             batch.push(ordinal);
             if (batch.length === batchSize) {
               signal?.throwIfAborted();
               options.onProgress?.(stats.cursorSteps);
-              const ids = await this.objectIds(batch, signal); signal?.throwIfAborted();
+              const ids = await this.objectIds(batch, signal, true); signal?.throwIfAborted();
               yield ids; batch = [];
             }
           }
-          let active = cursors.length, kept = 0;
-          // Compact in place, preserving advancement order and work-cap behavior.
-          for (const cursor of cursors) {
-            if (cursor.peek() === ordinal && await cursor.seek(ordinal + 1) === Infinity) {
+          let active = heap.size + matching.length;
+          // Ties retain original group order, including work-cap and exhaustion behavior.
+          for (const entry of matching) {
+            const next = await entry.cursor.seek(ordinal + 1);
+            if (next === Infinity) {
               if (--active < minimumGroups) break;
-            } else cursors[kept++] = cursor;
+            } else { entry.ordinal = next; heap.push(entry); }
           }
-          cursors.length = kept;
           if (++advances % 256 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
         }
       }
@@ -1588,7 +1633,7 @@ export class PostingReader {
     signal?.throwIfAborted();
     options.onProgress?.(stats.cursorSteps);
     if (batch.length) {
-      const ids = await this.objectIds(batch, signal); signal?.throwIfAborted(); yield ids;
+      const ids = await this.objectIds(batch, signal, true); signal?.throwIfAborted(); yield ids;
     }
     signal?.throwIfAborted();
     return stats;

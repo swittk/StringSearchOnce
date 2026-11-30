@@ -25,6 +25,19 @@ function fixture(rows, current = new Map(rows.map(value => [value.id, value])), 
 }
 const ids = result => result.results.map(hit => hit.object.id);
 
+function observeColdWaiter(promise) {
+  const state = { settled: false, rejected: false, value: undefined, error: undefined };
+  state.done = promise.then(value => { state.settled = true; state.value = value; }, error => {
+    state.settled = true; state.rejected = true; state.error = error;
+  });
+  return state;
+}
+const coldTurn = () => new Promise(resolve => setImmediate(resolve));
+async function coldObservation(predicate) {
+  for (let turn = 0; turn < 32 && !predicate(); turn++) await coldTurn();
+  return predicate();
+}
+
 test('case-preserving edit nomination survives lowercase expansion and native-key collisions', async () => {
   const f = fixture([row('a', 'a'), row('i', 'İ'), row('lower', 'i̇'), row('other', 'b')]);
   const result = await f.reader.search({ ...f.request, text: 'İ', radius: 1, caseSensitive: true, activation: 'always' });
@@ -125,22 +138,28 @@ test('deep names and mask boundaries retain matching without recursive traversal
   assert(result.complete); assert.deepEqual(ids(result), ['deep']); assert.equal(result.results[0].kind, 'kind0');
 });
 
-test('aborting a cold-load waiter does not cancel another query sharing that load', async () => {
+test('aborting a cold-load waiter does not cancel another query sharing that load', { timeout: 10000 }, async () => {
   const f = fixture([row('a', 'coffee')]);
-  let release, started;
+  let release, entered = false;
   const gate = new Promise(resolve => { release = resolve; });
-  const entered = new Promise(resolve => { started = resolve; });
   const reader = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, {
-    async readPages(generation, pages) { started(); await gate; return f.sidecar.readPages(generation, pages); },
+    async readPages(generation, pages) { entered = true; await gate; return f.sidecar.readPages(generation, pages); },
   });
   const controller = new AbortController();
-  const first = reader.search({ ...f.request, text: 'cofee', signal: controller.signal });
-  await entered;
-  const second = reader.search({ ...f.request, text: 'cofee' });
-  controller.abort();
-  await assert.rejects(first, error => error.name === 'AbortError');
-  release();
-  assert.deepEqual(ids(await second), ['a']);
+  const first = observeColdWaiter(reader.search({ ...f.request, text: 'cofee', signal: controller.signal }));
+  let second;
+  try {
+    const started = await coldObservation(() => entered);
+    second = observeColdWaiter(reader.search({ ...f.request, text: 'cofee' }));
+    controller.abort();
+    const cancelledWhileBlocked = await coldObservation(() => first.settled);
+    release(); await Promise.all([first.done, second.done]);
+    assert(started, 'the cold storage read must start');
+    assert(cancelledWhileBlocked, 'cancellation must settle before the shared storage read');
+    assert(first.rejected); assert.equal(first.error, controller.signal.reason);
+    assert.equal(first.error.name, 'AbortError'); assert.equal(second.rejected, false);
+    assert.deepEqual(ids(second.value), ['a']);
+  } finally { release(); await Promise.all([first.done, second?.done]); reader.clearCache(); }
 });
 
 test('exact native candidate groups intersect or meet a distinct-group threshold', async () => {
@@ -562,67 +581,78 @@ test('independent coverage checkers support concurrent requests and fresh state 
   assert.equal(await fresh('a', 4), true);
 });
 
-test('cancelled cold-load waiters detach while a survivor and warm reuse share one fill', async () => {
+test('cancelled cold-load waiters detach while a survivor and warm reuse share one fill', { timeout: 10000 }, async () => {
   const f = fixture([row('a', 'coffee')]);
-  let release, started, loads = 0;
+  let release, entered = false, loads = 0;
   const gate = new Promise(resolve => { release = resolve; });
-  const entered = new Promise(resolve => { started = resolve; });
   const reader = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, {
     async readPages(generation, pages) {
-      loads++; started(); await gate;
+      loads++; entered = true; await gate;
       return f.sidecar.readPages(generation, pages);
     },
   });
   const controllers = Array.from({ length: 16 }, () => new AbortController());
   const reasons = controllers.map((_, i) => new Error('cancelled waiter ' + i));
-  const cancelled = controllers.map((controller, i) =>
-    assert.rejects(reader.search({ ...f.request, text: 'cofee', signal: controller.signal }),
-      error => error === reasons[i]));
-  await entered;
-  let survivorSettled = false;
-  const survivor = reader.search({ ...f.request, text: 'cofee', signal: new AbortController().signal })
-    .then(result => { survivorSettled = true; return result; });
-  await new Promise(resolve => setImmediate(resolve));
-  for (let i = 0; i < controllers.length; i++) controllers[i].abort(reasons[i]);
-  await Promise.all(cancelled);
-  assert.equal(survivorSettled, false);
-  assert.equal(loads, 1);
-  release();
-  assert.deepEqual(ids(await survivor), ['a']);
-  await reader.open();
-  assert.deepEqual(ids(await reader.search({ ...f.request, text: 'cofee',
-    signal: new AbortController().signal })), ['a']);
-  assert.equal(loads, 1);
+  const cancelled = controllers.map(controller =>
+    observeColdWaiter(reader.search({ ...f.request, text: 'cofee', signal: controller.signal })));
+  let survivor;
+  try {
+    const started = await coldObservation(() => entered);
+    survivor = observeColdWaiter(reader.search({ ...f.request, text: 'cofee', signal: new AbortController().signal }));
+    await coldTurn();
+    for (let i = 0; i < controllers.length; i++) controllers[i].abort(reasons[i]);
+    const detachedWhileBlocked = await coldObservation(() => cancelled.every(waiter => waiter.settled));
+    const survivorWasPending = !survivor.settled, coldLoads = loads;
+    release(); await Promise.all([...cancelled.map(waiter => waiter.done), survivor.done]);
+    assert(started); assert(detachedWhileBlocked, 'all cancelled waiters must detach while storage is blocked');
+    for (let i = 0; i < cancelled.length; i++) {
+      assert(cancelled[i].rejected); assert.equal(cancelled[i].error, reasons[i]);
+    }
+    assert(survivorWasPending); assert.equal(coldLoads, 1); assert.equal(survivor.rejected, false);
+    assert.deepEqual(ids(survivor.value), ['a']);
+    await reader.open();
+    assert.deepEqual(ids(await reader.search({ ...f.request, text: 'cofee',
+      signal: new AbortController().signal })), ['a']);
+    assert.equal(loads, 1);
+  } finally {
+    release(); await Promise.all([...cancelled.map(waiter => waiter.done), survivor?.done]); reader.clearCache();
+  }
 });
 
-test('a failed shared load is observed after every waiter cancels and a new request retries', async () => {
+test('a failed shared load is observed after every waiter cancels and a new request retries', { timeout: 10000 }, async () => {
   const f = fixture([row('a', 'coffee')]);
-  let fail, started, loads = 0;
-  const gate = new Promise((_, reject) => { fail = reject; });
-  const entered = new Promise(resolve => { started = resolve; });
+  let fail, release, entered = false, loads = 0;
+  const gate = new Promise((resolve, reject) => { release = resolve; fail = reject; });
   const failure = new Error('sidecar unavailable after cancellation');
   const reader = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, {
     async readPages(generation, pages) {
-      if (++loads === 1) { started(); await gate; }
+      if (++loads === 1) { entered = true; await gate; }
       return f.sidecar.readPages(generation, pages);
     },
   });
   const controllers = [new AbortController(), new AbortController()];
   const reasons = controllers.map((_, i) => new Error('cancelled waiter ' + i));
-  const cancelled = controllers.map((controller, i) =>
-    assert.rejects(reader.search({ ...f.request, text: 'cofee', signal: controller.signal }),
-      error => error === reasons[i]));
-  await entered;
-  await new Promise(resolve => setImmediate(resolve));
-  for (let i = 0; i < controllers.length; i++) controllers[i].abort(reasons[i]);
-  await Promise.all(cancelled);
-  fail(failure);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(ids(await reader.search({ ...f.request, text: 'cofee' })), ['a']);
-  assert.equal(loads, 2);
+  const cancelled = controllers.map(controller =>
+    observeColdWaiter(reader.search({ ...f.request, text: 'cofee', signal: controller.signal })));
+  try {
+    const started = await coldObservation(() => entered); await coldTurn();
+    for (let i = 0; i < controllers.length; i++) controllers[i].abort(reasons[i]);
+    const detachedWhileBlocked = await coldObservation(() => cancelled.every(waiter => waiter.settled));
+    if (entered) fail(failure); else release();
+    await Promise.all(cancelled.map(waiter => waiter.done)); await coldTurn();
+    assert(started); assert(detachedWhileBlocked, 'cancellation must settle before the late store failure');
+    for (let i = 0; i < cancelled.length; i++) {
+      assert(cancelled[i].rejected); assert.equal(cancelled[i].error, reasons[i]);
+    }
+    assert.deepEqual(ids(await reader.search({ ...f.request, text: 'cofee' })), ['a']);
+    assert.equal(loads, 2);
+  } finally {
+    if (entered) fail(failure); else release();
+    await Promise.all(cancelled.map(waiter => waiter.done)); await coldTurn(); reader.clearCache();
+  }
 });
 
-test('a synchronous store abort can reenter open without starting another shared fill', async () => {
+test('a synchronous store abort can reenter open without starting another shared fill', { timeout: 10000 }, async () => {
   const f = fixture([row('a', 'coffee')]), controller = new AbortController();
   const reason = new Error('cancelled while opening');
   let release, reentrantOpen, loads = 0;
@@ -635,17 +665,19 @@ test('a synchronous store abort can reenter open without starting another shared
       return f.sidecar.readPages(generation, pages);
     },
   });
-  controller.signal.addEventListener('abort', () => { reentrantOpen = reader.open(); }, { once: true });
-  await assert.rejects(reader.search({ ...f.request, text: 'cofee', signal: controller.signal }),
-    error => error === reason);
-  assert(reentrantOpen);
-  const coldLoads = loads;
-  release();
-  await reentrantOpen;
-  assert.equal(coldLoads, 1);
-  await reader.open();
-  assert.deepEqual(ids(await reader.search({ ...f.request, text: 'cofee' })), ['a']);
-  assert.equal(loads, 1);
+  controller.signal.addEventListener('abort', () => { reentrantOpen = observeColdWaiter(reader.open()); }, { once: true });
+  const first = observeColdWaiter(reader.search({ ...f.request, text: 'cofee', signal: controller.signal }));
+  try {
+    const detachedWhileBlocked = await coldObservation(() => first.settled);
+    const reentered = Boolean(reentrantOpen), coldLoads = loads;
+    release(); await Promise.all([first.done, reentrantOpen?.done]);
+    assert(detachedWhileBlocked, 'synchronous cancellation must detach before the shared store read');
+    assert(first.rejected); assert.equal(first.error, reason); assert(reentered);
+    assert.equal(reentrantOpen.rejected, false); assert.equal(coldLoads, 1);
+    await reader.open();
+    assert.deepEqual(ids(await reader.search({ ...f.request, text: 'cofee' })), ['a']);
+    assert.equal(loads, 1);
+  } finally { release(); await Promise.all([first.done, reentrantOpen?.done]); reader.clearCache(); }
 });
 
 test('cold-load cancellation survives an earlier listener stopping abort propagation', async () => {
