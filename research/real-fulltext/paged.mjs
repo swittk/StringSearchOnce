@@ -5,8 +5,8 @@ import { decodePackedRaw } from './packed.mjs';
 import { QueryInflater } from './query-inflater.mjs';
 
 class Cursor {
-  constructor(reader, term, stats, inflater, signal) {
-    this.inflater = inflater; this.signal = signal;
+  constructor(reader, term, stats, inflater, signal, rawScratch) {
+    this.inflater = inflater; this.signal = signal; this.rawScratch = rawScratch;
     this.reader = reader; this.term = term; this.stats = stats; this.at = 0; this.row = 0; this.doc = Infinity; this.scratch = {};
   }
   async initialize() {
@@ -16,10 +16,20 @@ class Cursor {
   async load() {
     if (this.block) return;
     const bytes = await this.reader.bytes.range('postings.bin', this.meta.offset, this.meta.bytes, this.stats);
-    const raw = await this.inflater.decode(bytes, this.meta.rawBytes, { signal: this.signal });
+    let raw;
+    if (this.rawScratch) {
+      if (!this.rawScratch.bytes || this.rawScratch.bytes.byteLength < this.meta.rawBytes) {
+        this.rawScratch.bytes = Buffer.allocUnsafeSlow(this.meta.rawBytes);
+        this.stats.rawScratchAllocations++; this.stats.rawScratchAllocatedBytes += this.meta.rawBytes;
+        this.stats.rawScratchPeakBytes = this.meta.rawBytes;
+      }
+      raw = await this.inflater.decodeInto(bytes, this.rawScratch.bytes.subarray(0, this.meta.rawBytes), { signal: this.signal });
+    } else raw = await this.inflater.decode(bytes, this.meta.rawBytes, { signal: this.signal });
+    // Parse synchronously before another cursor can reuse this query's raw view.
     this.block = decodePackedRaw(raw, this.reader.manifest.positions, this.scratch); this.row = 0;
     this.stats.pages++; this.stats.decodes++; this.stats.postings += this.block.docs.length;
-    this.stats.postingBytes += this.meta.bytes;
+    this.stats.postingBytes += this.meta.bytes; this.stats.rawBytes += raw.byteLength;
+    this.stats.maxRawBytes = Math.max(this.stats.maxRawBytes, raw.byteLength);
   }
   next() {
     if (this.block && ++this.row < this.block.docs.length) { this.doc = this.block.docs[this.row]; return; }
@@ -89,13 +99,14 @@ function retain(heap, item, limit) {
 function newStats() {
   return { readCalls: 0, pages: 0, metadataPages: 0, bytes: 0, postingBytes: 0, cacheHits: 0, decodes: 0,
     postings: 0, nominated: 0, positionalRejected: 0, sourceCalls: 0, sourceCandidates: 0,
-    verified: 0, skippedPages: 0, scoreEvaluations: 0, steps: 0, sourcePeakBatch: 0, activeBlockBytes: 0 };
+    verified: 0, skippedPages: 0, scoreEvaluations: 0, steps: 0, sourcePeakBatch: 0, activeBlockBytes: 0,
+    rawBytes: 0, maxRawBytes: 0, rawScratchAllocations: 0, rawScratchAllocatedBytes: 0, rawScratchPeakBytes: 0 };
 }
 
 /** Experimental exact-token reader: no resident vocabulary, identity table or document-sized scratch. */
 export class PagedTextReader {
-  constructor(manifest, store, { cache = sharedPageCache, analyze } = {}) {
-    this.manifest = manifest; this.bytes = new PagedBytes(store, cache);
+  constructor(manifest, store, { cache = sharedPageCache, analyze, reuseRawBuffer = true } = {}) {
+    this.manifest = manifest; this.bytes = new PagedBytes(store, cache); this.reuseRawBuffer = reuseRawBuffer;
     this.metadata = new DiskMetadata(manifest, this.bytes); this.analyze = analyze ?? compileAnalyzer(manifest.analyzer);
   }
   clear() { this.bytes.clear(); }
@@ -114,6 +125,7 @@ export class PagedTextReader {
     // Block descriptors encode raw and compressed lengths as uint32.
     // Query traversal awaits each posting decode; concurrent searches own separate handles.
     const inflater = new QueryInflater({ maxRawBytes: 0xffffffff, maxCompressedBytes: 0xffffffff });
+    const rawScratch = this.reuseRawBuffer ? { bytes: undefined } : undefined;
     try {
       const stats = newStats(), tokens = this.analyze(text), groups = [], byTerm = new Map(), cursors = [];
       const expansion = { tokens, groups, truncated: [] };
@@ -121,7 +133,7 @@ export class PagedTextReader {
         let cursor = byTerm.get(token);
         if (!byTerm.has(token)) {
           const term = await this.metadata.term(token, stats); check();
-          if (term) { cursor = new Cursor(this, term, stats, inflater, signal); await cursor.initialize(); cursors.push(cursor); }
+          if (term) { cursor = new Cursor(this, term, stats, inflater, signal, rawScratch); await cursor.initialize(); cursors.push(cursor); }
           byTerm.set(token, cursor);
         }
         groups.push(cursor ? [{ term: token, edits: 0, df: cursor.term.df }] : []);
@@ -240,6 +252,9 @@ export class PagedTextReader {
       if (sourcePolicy !== 'snapshot') await flush(); check();
       heap.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       return { results: heap, stats, complete: true, expansion };
-    } finally { await inflater.close(); }
+    } finally {
+      try { await inflater.close(); }
+      finally { if (rawScratch) rawScratch.bytes = undefined; }
+    }
   }
 }

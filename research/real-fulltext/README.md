@@ -88,3 +88,8 @@ node research/real-fulltext/probe-generations.mjs "$OUT/profiles/mixed-10000" "$
 The probe runner balances its cohort using evaluation sidecars, then drops those labels from index records and query features. Phrase/proximity requests are derived capability tests with independent scan oracles. The natural-query quality sweeps use the original MIRACL judgments.
 
 See [FINDINGS.md](FINDINGS.md) for complete-Thai and mixed-scale results, measured negative controls, source-policy distinctions, and the resident-memory limitation. [COMPARATORS.md](COMPARATORS.md) gives exact-token external-engine reproduction; [COMPARATOR_FINDINGS.md](COMPARATOR_FINDINGS.md) records the completed SQLite/Lucene results.
+
+
+## Query decoding allocation
+
+The paged research reader now reuses one raw decoding buffer per active query. `TEXT_RAW_SCRATCH=0` retains the owned-output control. [Raw scratch research](RAW_SCRATCH.md) records the qualified ownership/default behavior, allocation reduction, mixed latency result, and unresolved memory and disk gates.

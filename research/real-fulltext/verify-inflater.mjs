@@ -66,6 +66,84 @@ await test('earlier abort listener cannot suppress cancellation',async()=>{
  const pending=inflater.decode(deflateRawSync(raw),raw.length,{signal:controller.signal});
  controller.abort(reason);assert.strictEqual(await rejected(pending),reason);await guard(inflater.close());
 });
+await test('decodeInto uses only its caller-owned view and preserves owned decode output', async () => {
+  const inflater = make(), storage = Buffer.alloc(80, 0xa5), output = storage.subarray(9, 74);
+  const first = data(65, 99);
+  try {
+    const held = await guard(inflater.decode(deflateRawSync(first), first.length));
+    for (const seed of [1, 2, 3]) {
+      const raw = data(output.length, seed);
+      assert.strictEqual(await guard(inflater.decodeInto(deflateRawSync(raw), output)), output);
+      assert.deepEqual(output, raw);
+      assert(storage.subarray(0, 9).every(byte => byte === 0xa5));
+      assert(storage.subarray(74).every(byte => byte === 0xa5));
+      assert.deepEqual(held, first);
+    }
+  } finally { await guard(inflater.close()); }
+});
+await test('decode and decodeInto share one serial owner', async () => {
+  for (const intoFirst of [false, true]) {
+    const inflater = make(), raw = data(65536), packed = deflateRawSync(raw), output = Buffer.alloc(raw.length);
+    try {
+      const active = intoFirst ? inflater.decodeInto(packed, output) : inflater.decode(packed, raw.length);
+      const overlap = intoFirst ? inflater.decode(packed, raw.length) : inflater.decodeInto(packed, output);
+      await rejected(overlap, 'ERR_PAGED_INFLATE_BUSY');
+      assert.deepEqual(await guard(active), raw);
+    } finally { await guard(inflater.close()); }
+  }
+});
+await test('decodeInto length mismatch fails closed', async () => {
+  const raw = data(65), packed = deflateRawSync(raw);
+  for (const length of [64, 66]) {
+    const inflater = make();
+    try {
+      const error = await rejected(inflater.decodeInto(packed, Buffer.alloc(length)), 'ERR_PAGED_INFLATE_LENGTH');
+      assert.strictEqual(await rejected(inflater.decode(packed, raw.length)), error);
+    } finally { await guard(inflater.close()); }
+  }
+});
+await test('decodeInto cancellation and close release pending ownership', async () => {
+  const raw = data(262144), packed = deflateRawSync(raw);
+  {
+    const inflater = make(), controller = new AbortController(), reason = new Error('decodeInto-abort');
+    try {
+      const active = inflater.decodeInto(packed, Buffer.alloc(raw.length), { signal: controller.signal });
+      controller.abort(reason);
+      assert.strictEqual(await rejected(active), reason);
+    } finally { await guard(inflater.close()); }
+  }
+  {
+    const inflater = make();
+    const active = inflater.decodeInto(packed, Buffer.alloc(raw.length)), closing = inflater.close();
+    await rejected(active, 'ERR_PAGED_INFLATE_CLOSED'); await guard(closing);
+  }
+});
+await test('decodeInto rejects truncated and trailing compressed input', async () => {
+  const raw = data(65), packed = deflateRawSync(raw);
+  for (const input of [packed.subarray(0, packed.length - 1), Buffer.concat([packed, Buffer.from([0])])]) {
+    const inflater = make();
+    try {
+      const error = await rejected(inflater.decodeInto(input, Buffer.alloc(raw.length)));
+      assert.strictEqual(await rejected(inflater.decodeInto(packed, Buffer.alloc(raw.length))), error);
+    } finally { await guard(inflater.close()); }
+  }
+});
+await test('decodeInto preserves a falsy pre-abort reason and stops writing after close', async () => {
+  const raw = data(65536), packed = deflateRawSync(raw);
+  {
+    const inflater = make(), controller = new AbortController(); controller.abort(0);
+    try { assert.strictEqual(await rejected(inflater.decodeInto(packed, Buffer.alloc(raw.length), { signal: controller.signal })), 0); }
+    finally { await guard(inflater.close()); }
+  }
+  {
+    const inflater = make(), output = Buffer.alloc(raw.length, 0x5a);
+    const active = inflater.decodeInto(packed, output), closing = inflater.close();
+    await rejected(active, 'ERR_PAGED_INFLATE_CLOSED'); await guard(closing);
+    const afterClose = Buffer.from(output);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(output, afterClose);
+  }
+});
 const source=await readFile(new URL('./query-inflater.mjs',import.meta.url));
 const receipt={scope:'Inflater semantics, bounded output and ownership checks',node:process.version,sourceSha256:createHash('sha256').update(source).digest('hex'),completed:new Date().toISOString(),cases,limitations:['Raw deflate has no checksum; bit changes that remain a valid stream require format checks or a checksum.','Native allocation and corpus latency are not measured by this semantics suite.']};
 console.log(JSON.stringify(receipt,null,2));

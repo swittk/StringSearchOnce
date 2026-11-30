@@ -11,6 +11,7 @@ import { fileByteStore, PageCache } from './paged-storage.mjs';
 
 const directory = mkdtempSync(join(tmpdir(), 'paged-fts-test-')), rows = [];
 let comparisons = 0, lifecycleChecks = 0;
+const reuseRawBuffer = process.env.TEXT_RAW_SCRATCH !== '0';
 for (let i = 0; i < 800; i++) rows.push({ id: i % 2 ? 'id-' + (1000 - i) : 'ชื่อ-' + i,
   title: ['alpha beta', 'beta gamma', 'ตรวจ OCT', '日本 語', '한국어', 'مرحبا العالم'][i % 6] + ' unique' + i,
   body: i % 7 ? 'alpha beta gamma alpha delta' : 'rare omega ' + 'delta '.repeat(i % 31) });
@@ -25,7 +26,7 @@ try {
     assert(built.stats.mergePasses > 1);
     for (const file of pagedFiles) assert.deepEqual(readFileSync(join(spilled, file)), readFileSync(join(output, file)), 'Spill/legacy byte parity: ' + file);
     const store = fileByteStore(output, pagedFiles), cache = new PageCache(32768);
-    const reader = new PagedTextReader(manifest, store, { cache }), reference = new PackedTextReader(index, memoryStore(index.pages));
+    const reader = new PagedTextReader(manifest, store, { cache, reuseRawBuffer }), reference = new PackedTextReader(index, memoryStore(index.pages));
     const sources = new Map();
     for (let i = 0; i < rows.length; i++) if (i % 17) sources.set(rows[i].id, i % 23 ? rows[i] : { ...rows[i], title: 'removed', body: 'edited' });
     const fetchSources = async ids => { const result = []; for (let i = ids.length - 1; i >= 0; i--) { const row = sources.get(ids[i]); if (row) result.push(row); } return result; };
@@ -38,7 +39,11 @@ try {
           for (const algorithm of ['exhaustive', 'wand', 'blockmax']) {
             const found = await reader.search({ ...options, algorithm });
             assert.deepEqual(found.results, expected.results, JSON.stringify({ text: text.slice(0, 30), mode, weights, sourcePolicy, algorithm, positions }));
-            assert.equal(found.complete, expected.complete); assert(cache.retained <= cache.maxBytes); comparisons++;
+            assert.equal(found.complete, expected.complete); assert(cache.retained <= cache.maxBytes);
+            assert.equal(found.stats.rawScratchPeakBytes, reuseRawBuffer ? found.stats.maxRawBytes : 0);
+            assert(found.stats.rawScratchAllocations <= found.stats.decodes);
+            if (!reuseRawBuffer) assert.equal(found.stats.rawScratchAllocatedBytes, 0);
+            comparisons++;
           }
         }
       }
@@ -53,7 +58,7 @@ try {
       const bytes = await store.read(file, offset, length);
       if (file === 'postings.bin') duringRead.abort(duringReason);
       return bytes;
-    } }, { cache: new PageCache(32768) });
+    } }, { cache: new PageCache(32768), reuseRawBuffer });
     await assert.rejects(abortReader.search({ ...concurrent, signal: duringRead.signal }), error => error === duringReason);
     abortReader.clear(); lifecycleChecks++;
     const callbackReason = new Error('source callback failed');
@@ -63,5 +68,5 @@ try {
     await assert.rejects(reader.search({ text: 'alpha', signal: controller.signal, fetchSources }), error => error === reason);
     reader.clear(); assert.equal(cache.retained, 0); store.close();
   }
-  console.log(JSON.stringify({ comparisons, lifecycleChecks, status: 'passed' }));
+  console.log(JSON.stringify({ comparisons, lifecycleChecks, reuseRawBuffer, status: 'passed' }));
 } finally { rmSync(directory, { recursive: true, force: true }); }

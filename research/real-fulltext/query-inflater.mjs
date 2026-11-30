@@ -17,7 +17,8 @@ function positiveLimit(value, label) {
  * One serial owner per active query. Uses public Node stream/zlib APIs only.
  * The caller sets hard input/output limits and provides each page's exact size.
  * A malformed page or cancellation terminates this instance; it is never reset
- * after a stream failure. Returned output buffers remain immutable across calls.
+ * after a stream failure. decode() output remains immutable across calls.
+ * decodeInto() writes an exact caller-owned view; the caller controls its reuse.
  */
 export class QueryInflater {
   constructor({ maxRawBytes, maxCompressedBytes, chunkSize = 8192 }) {
@@ -73,6 +74,15 @@ export class QueryInflater {
   }
 
   async decode(bytes, expectedRawBytes, { signal } = {}) {
+    return this.#decode(bytes, expectedRawBytes, undefined, signal);
+  }
+
+  async decodeInto(bytes, output, { signal } = {}) {
+    if (!(output instanceof Uint8Array)) throw new TypeError('Page output must be bytes');
+    return this.#decode(bytes, output.byteLength, output, signal);
+  }
+
+  #decode(bytes, expectedRawBytes, output, signal) {
     if (this.closed) throw failure('ERR_PAGED_INFLATE_CLOSED', 'Inflater is closed');
     if (this.failed) throw this.failure;
     if (this.pending) throw failure('ERR_PAGED_INFLATE_BUSY', 'Inflater already has an active page');
@@ -90,7 +100,7 @@ export class QueryInflater {
     const stream = this.open();
     stream.reset();
     const before = stream.bytesWritten;
-    const output = Buffer.allocUnsafeSlow(expectedRawBytes);
+    output ??= Buffer.allocUnsafeSlow(expectedRawBytes);
     return new Promise((resolve, reject) => {
       const pending = { output, written: 0, resolve, reject, signal };
       this.pending = pending;
