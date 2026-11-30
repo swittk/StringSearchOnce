@@ -684,33 +684,36 @@ test('cold-load cancellation survives an earlier listener stopping abort propaga
   const f = fixture([row('a', 'coffee')]), controller = new AbortController();
   const reason = new Error('cancelled shared waiter');
   controller.signal.addEventListener('abort', event => event.stopImmediatePropagation(), { once: true });
-  let release, started, loads = 0, settled = false, rejected = false, cancellationError;
+  let release, entered = false, loads = 0;
   const gate = new Promise(resolve => { release = resolve; });
-  const entered = new Promise(resolve => { started = resolve; });
   const reader = new FuzzyReader(f.native.manifest, f.store, f.fuzzy.manifest, {
     async readPages(generation, pages) {
-      loads++; started(); await gate;
+      loads++; entered = true; await gate;
       return f.sidecar.readPages(generation, pages);
     },
   });
-  const first = reader.search({ ...f.request, text: 'cofee', signal: controller.signal })
-    .then(() => { settled = true; }, error => {
-      settled = true; rejected = true; cancellationError = error;
-    });
-  await entered;
-  const survivor = reader.search({ ...f.request, text: 'cofee', signal: new AbortController().signal });
-  controller.abort(reason);
-  await new Promise(resolve => setImmediate(resolve));
-  const cancelledWhileLoading = settled && rejected;
-  release();
-  const [, result] = await Promise.all([first, survivor]);
-  assert.equal(cancellationError, reason);
-  assert.equal(cancelledWhileLoading, true, 'cancellation must settle before the shared storage read');
-  assert.deepEqual(ids(result), ['a']);
-  await reader.open();
-  assert.deepEqual(ids(await reader.search({ ...f.request, text: 'cofee',
-    signal: new AbortController().signal })), ['a']);
-  assert.equal(loads, 1);
+  const first = observeColdWaiter(reader.search({ ...f.request, text: 'cofee', signal: controller.signal }));
+  let survivor;
+  try {
+    const started = await coldObservation(() => entered);
+    if (started) survivor = observeColdWaiter(reader.search({ ...f.request, text: 'cofee',
+      signal: new AbortController().signal }));
+    controller.abort(reason);
+    await coldTurn();
+    const cancelledWhileLoading = first.settled && first.rejected;
+    release(); await Promise.all([first.done, survivor?.done]);
+    assert(started, 'the cold sidecar read must start');
+    assert.equal(first.error, reason);
+    assert.equal(cancelledWhileLoading, true, 'cancellation must settle before the shared storage read');
+    assert.equal(survivor.rejected, false);
+    assert.deepEqual(ids(survivor.value), ['a']);
+    await reader.open();
+    assert.deepEqual(ids(await reader.search({ ...f.request, text: 'cofee',
+      signal: new AbortController().signal })), ['a']);
+    assert.equal(loads, 1);
+  } finally {
+    release(); await Promise.all([first.done, survivor?.done]); reader.clearCache();
+  }
 });
 
 

@@ -89,32 +89,42 @@ test('cancellation detaches from a later directory page while a survivor finishe
       names: [{ kind: 'title', text: 'a b token' + i.toString(36).padStart(4, '0') }] });
   const f = fixture(rows, { metadataPageBytes: 128 });
   assert(f.native.manifest.directoryPages > 4);
-  let enter, release, blocked = false;
-  const entered = new Promise(resolve => { enter = resolve; });
+  let release, blocked = false;
   const gate = new Promise(resolve => { release = resolve; });
   const reader = new FuzzyReader(f.native.manifest, { async readPages(g, kind, pages) {
     if (kind === 'directory' && pages.some(page => page > 0) && !blocked) {
-      blocked = true; enter(); await gate;
+      blocked = true; await gate;
     }
     return f.store.readPages(g, kind, pages);
   } }, f.fuzzy.manifest, f.sidecar);
   const controller = new AbortController(), reason = { cancelled: true };
   const request = { ...access(rows), text: 'a b', scope: 'multiword', radius: 0, activation: 'always' };
-  let observed;
-  const cancelled = reader.search({ ...request, signal: controller.signal })
-    .then(() => assert.fail('cancelled search completed'), error => { observed = error; });
-  await entered;
-  const survivor = reader.search(request);
-  controller.abort(reason);
+  let observed, survivor;
+  const cancelled = reader.search({ ...request, signal: controller.signal }).then(
+    value => { observed = { rejected: false, value }; },
+    error => { observed = { rejected: true, error }; });
   try {
+    for (let turn = 0; turn < 32 && !blocked; turn++)
+      await new Promise(resolve => setImmediate(resolve));
+    const started = blocked;
+    if (started) survivor = reader.search(request).then(
+      value => ({ rejected: false, value }),
+      error => ({ rejected: true, error }));
+    controller.abort(reason);
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(observed, reason);
-  } finally { release(); }
-  await cancelled;
-  const result = await survivor;
-  assert(result.complete);
-  assert.equal(result.results.length, 10);
-  reader.clearCache();
+    const detachedWhileBlocked = observed;
+    release();
+    const [, result] = await Promise.all([cancelled, survivor]);
+    assert(started, 'the later directory page read must start');
+    assert(detachedWhileBlocked, 'cancellation must settle while the directory read is blocked');
+    assert.equal(detachedWhileBlocked.rejected, true);
+    assert.equal(detachedWhileBlocked.error, reason);
+    assert.equal(result.rejected, false);
+    assert(result.value.complete);
+    assert.equal(result.value.results.length, 10);
+  } finally {
+    release(); await Promise.all([cancelled, survivor]); reader.clearCache();
+  }
 });
 
 test('an abort at a terminal-mask page precedes later key-limit handling', async () => {

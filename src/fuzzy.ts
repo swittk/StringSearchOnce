@@ -291,7 +291,11 @@ export class FuzzyReader {
             if (!keys.length) { work.check(); return finish(); }
             groups.push(keys);
           }
-        } else groups.push(await fuzzyKeys(trie, this.manifest, q, work));
+        } else {
+          const keys = await fuzzyKeys(trie, this.manifest, q, work);
+          if (!keys.length) { work.check(); return finish(); }
+          groups.push(keys);
+        }
         plan = { groups, minimum: groups.length };
       }
       iterator = this.posting.termIdBatches(plan.groups, { batchSize, minimumGroups: plan.minimum,

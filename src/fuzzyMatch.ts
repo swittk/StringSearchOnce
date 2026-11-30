@@ -104,7 +104,7 @@ async function distance(q: PreparedFuzzy, text: string, scope: 'whole' | 'prefix
 const tokenWhitespace = /\s/u;
 /** Scan one normalized name without retaining its full token list. */
 async function tokenDistance(q: PreparedFuzzy, text: string, scope: 'whole' | 'prefix',
-  work: FuzzyWork): Promise<number> {
+  work: FuzzyWork, fullNameCost?: number): Promise<number> {
   work.check();
   let offset = 0, scanned = 0, best = q.radius + 1;
   while (offset < text.length) {
@@ -113,7 +113,10 @@ async function tokenDistance(q: PreparedFuzzy, text: string, scope: 'whole' | 'p
       offset++;
       if (++scanned === 8192) { await work.yield(); scanned = 0; }
     }
-    best = Math.min(best, await distance(q, text.slice(start, offset), scope, work));
+    // One token spanning the name has the exact cost already computed for that name.
+    const value = start === 0 && offset === text.length && fullNameCost !== undefined
+      ? fullNameCost : await distance(q, text.slice(start, offset), scope, work);
+    best = Math.min(best, value);
     if (best === 0) return 0;
     while (offset < text.length && tokenWhitespace.test(text[offset]!)) {
       offset++;
@@ -159,10 +162,11 @@ export async function scoreFuzzy(names: readonly PostingName[], q: PreparedFuzzy
     const whole = await distance(q, name.text, 'whole', work);
     if (whole === 0 && name.kind === 0) { work.check(); return [0, 0, 0]; }
     accept(whole, 0, name.kind);
-    accept(await tokenDistance(q, name.text, 'whole', work), 1, name.kind);
+    accept(await tokenDistance(q, name.text, 'whole', work, whole), 1, name.kind);
     if (q.scope === 'prefix') {
-      accept(await distance(q, name.text, 'prefix', work), 2, name.kind);
-      accept(await tokenDistance(q, name.text, 'prefix', work), 2, name.kind);
+      const prefix = await distance(q, name.text, 'prefix', work);
+      accept(prefix, 2, name.kind);
+      accept(await tokenDistance(q, name.text, 'prefix', work, prefix), 2, name.kind);
     }
     if (q.scope === 'infix') accept(await distance(q, name.text, 'infix', work), 3, name.kind);
   }
@@ -179,8 +183,9 @@ export function gramPlan(q: PreparedFuzzy): { groups: string[][]; minimum: numbe
   }
   return selected;
 }
-type Frame = { at: number; edge: number; end: number; all: boolean; previous?: Uint32Array;
-  older?: Uint32Array; previousPoint?: string; best: number };
+type EditRow = { values: Uint32Array; references: number };
+type Frame = { at: number; edge: number; end: number; all: boolean; previous?: EditRow;
+  older?: EditRow; previousPoint?: string; best: number };
 
 /** Explicit frames retain deep-name correctness and permit cooperative cancellation. */
 export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: PreparedFuzzy,
@@ -192,11 +197,23 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
   const firstWord = Math.floor(bank / 32), lastWord = Math.floor((bank + rootCount - 1) / 32);
   const firstMask = -1 << (bank & 31), lastMask = -1 >>> (31 - ((bank + rootCount - 1) & 31));
   const tokenMask = 1 << (bank & 31);
-  const initial = Uint32Array.from({ length: length + 1 }, (_, i) => i);
-  // Depth-first traversal reuses the child row after its subtree is finished.
-  // Parent and grandparent rows stay distinct for transposition scoring.
-  const rows: Uint32Array[] = [initial];
-  const stack: Frame[] = [{ at: 0, edge: -1, end: 0, all: false, previous: initial, best: length }];
+  const freeRows: EditRow[] = [];
+  const takeRow = (): EditRow => {
+    const row = freeRows.pop() ?? { values: new Uint32Array(length + 1), references: 0 };
+    row.references = 1; return row;
+  };
+  const holdRow = (row: EditRow): EditRow => { row.references++; return row; };
+  const releaseRow = (row: EditRow | undefined) => {
+    if (row && --row.references === 0 && freeRows.length < 3) freeRows.push(row);
+  };
+  const releaseFrame = (frame: Frame) => {
+    releaseRow(frame.previous); releaseRow(frame.older);
+    frame.previous = undefined; frame.older = undefined;
+  };
+  // Pending siblings keep their parent/grandparent rows. Exhausted frames need
+  // only their path bookkeeping, so a linear tail can rotate three edit rows.
+  const stack: Frame[] = [{ at: 0, edge: -1, end: 0, all: false,
+    previous: { values: Uint32Array.from({ length: length + 1 }, (_, i) => i), references: 1 }, best: length }];
   let maskWords = 0;
   while (stack.length) {
     const frame = stack[stack.length - 1]!;
@@ -206,10 +223,11 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
       // An accepted prefix/window remains a candidate throughout its subtree.
       // Current-source scoring still computes the final distance.
       if (!frame.all && (
-        (q.scope === 'prefix' && frame.previous![length]! <= q.radius) ||
+        (q.scope === 'prefix' && frame.previous!.values[length]! <= q.radius) ||
         (q.scope === 'infix' && frame.best <= q.radius)
       )) frame.all = true;
-      if (frame.all || (q.scope === 'infix' ? frame.best : frame.previous![length]!) <= q.radius) {
+      if (frame.all) releaseFrame(frame);
+      if (frame.all || (q.scope === 'infix' ? frame.best : frame.previous!.values[length]!) <= q.radius) {
         const base = frame.at * manifest.maskWords;
         if (tokensOnly) {
           const loaded = trie.word(masksAt + base + firstWord, work.signal);
@@ -253,7 +271,7 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
       if (work.states % 1024 === 0 || work.editCells - work.lastYieldCells >= 8192) await work.yield();
     }
     if (frame.edge >= frame.end) {
-      stack.pop(); if (stack.length) path.pop(); continue;
+      releaseFrame(frame); stack.pop(); if (stack.length) path.pop(); continue;
     }
     const edge = frame.edge++, loadedPoint = trie.word(pointsAt + edge, work.signal);
     const point = String.fromCodePoint(typeof loadedPoint === 'number' ? loadedPoint : await loadedPoint);
@@ -267,18 +285,20 @@ export async function fuzzyKeys(trie: FuzzyTrie, manifest: FuzzyManifest, q: Pre
         edge: -1, end: 0, all: true, best: 0 }); continue;
     }
     const depth = path.length + 1;
-    const buffer = rows[depth] ?? (rows[depth] = new Uint32Array(length + 1));
-    const { row, minimum } = nextRow(q, point, depth, frame.previous!, frame.older, frame.previousPoint, work, buffer);
+    const ownedRow = takeRow();
+    const { row, minimum } = nextRow(q, point, depth, frame.previous!.values,
+      frame.older?.values, frame.previousPoint, work, ownedRow.values);
     if (work.editCells - work.lastYieldCells >= 8192) await work.yield();
     if (q.scope === 'infix' || minimum <= q.radius) {
       const target = trie.word(targetsAt + edge, work.signal);
       const at = typeof target === 'number' ? target : await target;
       work.check();
-      path.push(point);
-      stack.push({ at,
-        edge: -1, end: 0, all: false, previous: row, older: frame.previous,
-        previousPoint: point, best: Math.min(frame.best, row[length]!) });
-    }
+      const child: Frame = { at, edge: -1, end: 0, all: false, previous: ownedRow,
+        older: holdRow(frame.previous!), previousPoint: point, best: Math.min(frame.best, row[length]!) };
+      // Establish the child's references before an exhausted parent releases them.
+      if (frame.edge === frame.end) releaseFrame(frame);
+      path.push(point); stack.push(child);
+    } else releaseRow(ownedRow);
   }
   return [...keys];
 }

@@ -1177,7 +1177,7 @@ export class PostingReader {
   }
   /** Resolve exact keys from each bounded decoded batch; cache retention is optional. */
   private async exactMany(terms: readonly string[], includeCaseSensitiveKeys = false,
-    signal?: AbortSignal): Promise<readonly PostingTerm[][]> {
+    signal?: AbortSignal, readerOwned = false): Promise<readonly PostingTerm[][]> {
     const variants = includeCaseSensitiveKeys ? 2 : 1;
     const matches = new Array<PostingTerm | undefined>(terms.length * variants);
     const requests = new Map<number, { keys: { key: string; slot: number }[]; fences?: LexiconPageFences }>();
@@ -1214,7 +1214,8 @@ export class PostingReader {
         !this.pageCache.has('lexicon:' + number) && !this.pendingPages.has('lexicon:' + number) &&
         !this.pendingLexicon.has(number));
       if (missing.length) this.startPageReads('lexicon', missing);
-      const decoded = await completeReads(batch.map((number) => this.readLexiconPage(number, signal, requests.get(number)!.fences)));
+      const reads = batch.map((number) => this.readLexiconPage(number, signal, requests.get(number)!.fences));
+      const decoded = await (readerOwned ? Promise.all(reads) : completeReads(reads));
       signal?.throwIfAborted();
       for (let index = 0; index < batch.length; index++) {
         const page = decoded[index]!;
@@ -1248,8 +1249,19 @@ export class PostingReader {
     return entries;
   }
   private async prefixMany(words: readonly string[], includeCaseSensitiveKeys: boolean,
-    signal?: AbortSignal): Promise<PostingTerm[][]> {
+    signal?: AbortSignal, readerOwned = false): Promise<PostingTerm[][]> {
     const reads = words.map((word) => this.prefix('w|' + word, includeCaseSensitiveKeys, signal));
+    if (readerOwned) {
+      // Only term-limit overflow can recover; any other owned failure is terminal.
+      const settled = await Promise.all(reads.map(read => read.catch((error: unknown) => {
+        if (!this.matchedTermLimitError || error !== this.matchedTermLimitError) throw error;
+        return undefined;
+      })));
+      const complete: PostingTerm[][] = [];
+      for (const result of settled) if (result !== undefined) complete.push(result);
+      if (complete.length || !reads.length) return complete;
+      throw this.matchedTermLimitError;
+    }
     return Promise.all(reads).catch(async (error: unknown) => {
       const settled = await Promise.allSettled(reads);
       const complete: PostingTerm[][] = [];
@@ -1498,7 +1510,7 @@ export class PostingReader {
       return streams.length === 1 ? streams[0]!.cursor : new IntersectionCursor(streams.map(({ cursor }) => cursor), tick);
     };
     let wordGroups: Promise<PostingTerm[][]> | undefined;
-    const prefixes = () => wordGroups ??= this.prefixMany([...new Set(words)], extra, signal);
+    const prefixes = () => wordGroups ??= this.prefixMany([...new Set(words)], extra, signal, true);
     type Plan = { groups: readonly (readonly PostingTerm[])[]; cursor: Cursor; last: number };
     const plans = new Map<number, Promise<Plan>>();
     const planFor = async (number: number): Promise<Plan> => {
@@ -1512,7 +1524,7 @@ export class PostingReader {
           groups = await prefixes();
         }
       } else if (tier.stage === 'word-prefix') groups = await prefixes();
-      else groups = await this.exactMany([...gramTerms], extra, signal);
+      else groups = await this.exactMany([...gramTerms], extra, signal, true);
       return { groups, cursor: await compose(groups), last: -1 };
     };
     return async (id, tier) => {
@@ -1560,7 +1572,7 @@ export class PostingReader {
       const entries: PostingTerm[] = [];
       for (let at = 0; at < group.length; at += 256) {
         signal?.throwIfAborted();
-        for (const found of await this.exactMany(group.slice(at, at + 256), false, signal)) entries.push(...found);
+        for (const found of await this.exactMany(group.slice(at, at + 256), false, signal, true)) entries.push(...found);
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
       groups.push(entries);
