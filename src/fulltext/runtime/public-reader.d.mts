@@ -1,0 +1,57 @@
+import type { Buffer } from 'node:buffer';
+import type {
+  FullTextAnalyzer, FullTextLayoutManifest, FullTextSearchOptions,
+  FullTextSearchStats, FullTextSourceManifest,
+} from '../../fulltext';
+
+export function analyzerProfile(
+  kind?: FullTextAnalyzer['kind'], requestedLocale?: string
+): FullTextAnalyzer;
+
+export class PageCache {
+  constructor(maxBytes?: number);
+  readonly maxBytes: number;
+  readonly retained: number;
+}
+
+export type InternalByteStore = {
+  sizes: Readonly<Record<string, number>>;
+  read(stream: string, offset: number, length: number): Promise<Buffer>;
+};
+
+export type DenseDocumentLengthOwner = {
+  readonly cache: PageCache;
+  readonly enabled: boolean;
+  readonly retained: number;
+  close(): void;
+};
+
+export function prepareDocumentGroupLengths(options: {
+  manifest: FullTextSourceManifest;
+  compactManifest: FullTextLayoutManifest;
+  store: InternalByteStore;
+  budgetBytes: number;
+  signal?: AbortSignal;
+  generationIdentity?: {
+    generation?: string;
+    sourceManifestSha256?: string;
+    compactManifestSha256?: string;
+  };
+}): Promise<DenseDocumentLengthOwner>;
+
+export class DocumentGroupTextReader {
+  constructor(
+    source: FullTextSourceManifest, store: InternalByteStore,
+    options: {
+      compactManifest: FullTextLayoutManifest;
+      cache: PageCache;
+      denseLengths?: DenseDocumentLengthOwner;
+    }
+  );
+  clear(): void;
+  search<T>(options: FullTextSearchOptions<T> & { retainObjects: true }): Promise<{
+    results: Array<{ id: string; score: number; object: T }>;
+    complete: true;
+    stats: FullTextSearchStats;
+  }>;
+}

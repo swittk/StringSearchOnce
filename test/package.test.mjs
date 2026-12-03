@@ -8,13 +8,14 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
-test('packed artifact works outside the checkout, with ESM/CJS workers and declarations', () => {
+test('packed artifact works outside the checkout, with ESM/CJS workers, full-text search and declarations', () => {
   const dir = mkdtempSync(join(tmpdir(), 'stringsearchonce-consumer-'));
   const run = (file, args, cwd = dir) => execFileSync(file, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   try {
     const [packed] = JSON.parse(run('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', dir], root));
     assert(packed.files.some(file => file.path === 'dist/stringSearchBuilderWorker.js'));
-    assert(packed.files.every(file => file.path.startsWith('dist/') || ['package.json','README.md','LICENSE'].includes(file.path)));
+    assert(packed.files.some(file => file.path === 'FULLTEXT.md'));
+    assert(packed.files.every(file => file.path.startsWith('dist/') || ['package.json','README.md','FULLTEXT.md','LICENSE'].includes(file.path)));
     writeFileSync(join(dir,'package.json'), '{"name":"consumer-test","private":true,"type":"module"}');
     run('npm', ['install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund', join(dir,packed.filename)]);
     const body = `
@@ -72,6 +73,71 @@ ${body}
       cwd: dir, env: { ...process.env, NODE_OPTIONS: '--input-type=module' },
       input: esm, stdio: ['pipe', 'pipe', 'pipe'],
     });
+    const fulltext = `
+for (const name of ['buildFullTextIndex','FullTextReader','createFullTextAnalyzer'])
+  if (name in rootExports) throw Error('Full-text export leaked into root');
+const articles = [
+  {key:'blue',fields:['Blue desk','Small office'],revision:7},
+  {key:'red',fields:['Red chair','Large office'],revision:4},
+];
+const getId = article => article.key;
+const getFields = article => article.fields;
+const streams = new Map();
+const manifest = await buildFullTextIndex(
+  (async function* () { yield* articles; })(),
+  {generation:'fulltext-consumer',scratchDirectory:'.',getId,getFields,
+   analyzer:createFullTextAnalyzer(),persistDocumentLengths:true},
+  {async write(generation,name,offset,bytes) {
+    if (generation !== 'fulltext-consumer') throw Error('Bad sink generation');
+    let stream = streams.get(name);
+    if (!stream) { stream = {parts:[],length:0}; streams.set(name,stream); }
+    if (offset !== stream.length) throw Error('Bad sink offset');
+    stream.parts.push(Buffer.from(bytes)); stream.length += bytes.length;
+  }}
+);
+const files = new Map([...streams].map(([name,stream])=>[name,Buffer.concat(stream.parts)]));
+const plane = files.get('document-lengths.u16');
+if (manifest.layout.documentLengths?.encoding !== 'uint16-le-65535-overflow' ||
+    manifest.layout.documentLengths.file.bytes !== 4 || !plane ||
+    plane.toString('hex') !== '04000400' ||
+    manifest.layout.documentLengths.file.sha256 !==
+      (await import('node:crypto')).createHash('sha256').update(plane).digest('hex'))
+  throw Error('Bad persisted document-length output');
+const openingReads = [];
+const reader = await FullTextReader.open(manifest,{
+  async read(generation,name,offset,length) {
+    if (generation !== manifest.generation) throw Error('Bad reader generation');
+    openingReads.push({name,length});
+    const bytes = files.get(name).subarray(offset,offset+length);
+    if (bytes.length !== length) throw Error('Bad reader extent');
+    return bytes;
+  }
+});
+if (openingReads.length !== 1 || openingReads[0].name !== 'document-lengths.u16' ||
+    openingReads[0].length !== 4) throw Error('Packed reader did not use persisted lengths');
+try {
+  const page = await reader.search({
+    text:'blue desk',mode:'phrase',getId,getFields,
+    fetchSources:async ids=>articles.filter(article=>ids.includes(article.key)),
+  });
+  if (page.generation !== 'fulltext-consumer' || page.complete !== true ||
+      page.results.length !== 1 || page.results[0].object !== articles[0] ||
+      !Number.isFinite(page.results[0].score)) throw Error('Bad full-text consumer result');
+} finally { reader.clear(); }
+`;
+    writeFileSync(join(dir,'fulltext-esm.mjs'), `
+import * as rootExports from 'stringsearchonce';
+import {buildFullTextIndex,FullTextReader,createFullTextAnalyzer} from 'stringsearchonce/fulltext';
+` + fulltext);
+    writeFileSync(join(dir,'fulltext-cjs.cjs'), `
+const rootExports=require('stringsearchonce');
+const {buildFullTextIndex,FullTextReader,createFullTextAnalyzer}=require('stringsearchonce/fulltext');
+(async()=>{
+` + fulltext + `
+})().catch(e=>{console.error(e);process.exitCode=1});
+`);
+    run(process.execPath, ['fulltext-esm.mjs']);
+    run(process.execPath, ['fulltext-cjs.cjs']);
     const typed = `
 const indexCompatibility: 1 = POSTING_INDEX_COMPATIBILITY_VERSION;
 const rows: PostingDocument[] = [{id:'01',names:[{kind:'title',text:'Desk'}]}];
@@ -96,8 +162,54 @@ const page: Promise<PostingCompositePageResult<PostingDocument>> = PostingReader
 `;
     const imports = `import {POSTING_INDEX_COMPATIBILITY_VERSION,buildPostingGeneration,buildPostingGenerationFromOrderedDocuments,PostingReader,type PostingDocument,type PostingPageStore,type PostingPageSink,type PostingManifest,type BuildOrderedPostingOptions,type PostingCompositePageResult} from 'stringsearchonce';
 `;
-    writeFileSync(join(dir,'typed.mts'), imports + typed);
-    writeFileSync(join(dir,'typed.cts'), imports + typed);
+    const fulltextImports = `
+import {
+  buildFullTextIndex,FullTextReader,createFullTextAnalyzer,
+  type BuildFullTextOptions,type FullTextAnalyzer,type FullTextByteSink,type FullTextByteStore,
+  type FullTextManifest,type FullTextReaderOptions,type FullTextOpenOptions,type FullTextSearchOptions,
+  type FullTextSearchResult,type FullTextHit,type FullTextDocumentLengths,
+} from 'stringsearchonce/fulltext';
+`;
+    const typedFulltext = `
+type Article = {key:string;fields:readonly [string,string];revision:number};
+const articles: Article[] = [{key:'blue',fields:['Blue desk','Small office'],revision:7}];
+const getId = (article:Article) => article.key;
+const getFields = (article:Article) => article.fields;
+const analyzer: FullTextAnalyzer = createFullTextAnalyzer();
+const fulltextOptions: BuildFullTextOptions<Article> = {
+  generation:'fulltext-consumer',scratchDirectory:'.',getId,getFields,analyzer,persistDocumentLengths:true,
+};
+const fulltextSink: FullTextByteSink = {async write(_generation,_stream,_offset,_bytes) {}};
+const fulltextStore: FullTextByteStore = {
+  async read(_generation,_stream,_offset,length) { return new Uint8Array(length); },
+};
+const fulltextManifest: Promise<FullTextManifest> = buildFullTextIndex(
+  (async function* () { yield* articles; })(),fulltextOptions,fulltextSink
+);
+async function consumeFulltext() {
+  const options: FullTextReaderOptions = {pageCacheBytes:1024*1024};
+  const opening: FullTextOpenOptions = {...options,signal:new AbortController().signal};
+  const generation = await fulltextManifest;
+  const persistedLengths: FullTextDocumentLengths | undefined = generation.layout.documentLengths;
+  const lengthEncoding: 'uint16-le-65535-overflow' | undefined = generation.layout.documentLengths?.encoding;
+  const lengthBytes: number | undefined = generation.layout.documentLengths?.file.bytes;
+  const lengthHash: string | undefined = generation.layout.documentLengths?.file.sha256;
+  const fulltextReader = await FullTextReader.open(generation,fulltextStore,opening);
+  const query: FullTextSearchOptions<Article> = {
+    text:'blue desk',mode:'phrase',getId,getFields,
+    fetchSources:async ids=>articles.filter(article=>ids.includes(article.key)),
+  };
+  const page: FullTextSearchResult<Article> = await fulltextReader.search(query);
+  const hit: FullTextHit<Article> | undefined = page.results[0];
+  const revision: number | undefined = hit?.object.revision;
+  // @ts-expect-error The inferred hit retains Article rather than an untyped object.
+  const missing = (await fulltextReader.search(query)).results[0]?.object.missing;
+  const usage: {bytes:number;limit:number} = fulltextReader.cacheUsage();
+  fulltextReader.clear();
+}
+`;
+    writeFileSync(join(dir,'typed.mts'), imports + fulltextImports + typed + typedFulltext);
+    writeFileSync(join(dir,'typed.cts'), imports + fulltextImports + typed + typedFulltext);
     run(process.execPath, [resolve(root,'node_modules/typescript/bin/tsc'),'--noEmit','--strict','--module','NodeNext','--moduleResolution','NodeNext','--target','ES2022','--skipLibCheck','typed.mts','typed.cts']);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
