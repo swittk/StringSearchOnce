@@ -236,14 +236,23 @@ test('persisted empty streams and exact budget boundaries retain no-read legacy 
 });
 
 test('persisted sentinel queries read exact original lengths at and above 65535', async t => {
+  // One title bigram plus length - 1 body bigrams preserves the exact field counts
+  // and positions without using a large repeated-word segmentation fixture.
   const parent = await scratch(t), values = [65534, 65535, 65536].map((length, ordinal) => ({
-    key: 'long-' + ordinal, lines: ['alpha', 'beta '.repeat(length - 1)], detail: { length },
+    key: 'long-' + ordinal, lines: ['aa', 'b'.repeat(length)], detail: { length },
   }));
-  const data = await build(parent, values, { persistDocumentLengths: true });
+  const data = await build(parent, values, {
+    persistDocumentLengths: true, analyzer: createFullTextAnalyzer('character-bigram'),
+  });
+  assert.equal(data.manifest.source.totalTokens, 196605);
+  const plane = data.files.get(PLANE);
+  assert.equal(plane.length, values.length * 2);
+  assert.deepEqual(values.map((_, ordinal) => plane.readUInt16LE(ordinal * 2)), [65534, 65535, 65535]);
   const reader = await FullTextReader.open(data.manifest, byteStore(data));
   const paged = new FullTextReader(withoutPlane(data).manifest, byteStore(data));
   t.after(() => { reader.clear(); paged.clear(); });
-  const actual = await reader.search(request(values)), expected = await paged.search(request(values));
+  const query = request(values, { text: 'aa bb' });
+  const actual = await reader.search(query), expected = await paged.search(query);
   assert.equal(actual.results.length, values.length); assert.deepEqual(bits(actual.results), bits(expected.results));
   assert.equal(actual.stats.denseLengthOverflowReads, 2);
   for (const hit of actual.results) assert.strictEqual(hit.object, values.find(row => row.key === hit.object.key));
