@@ -11,19 +11,23 @@ const PLANE_ELEMENT_BYTES = 2;
 /**
  * Private uint16 length owner; 65535 means read the original uint32 record.
  * Preparation follows the measurement baseline and visits each source page once.
- * The caller pins both manifest byte hashes and keeps the generation immutable.
+ * The owner binds the same immutable source, layout and store objects.
+ * Optional generation/hash fields describe provenance without reserializing them.
  * Readers share this explicit owner; there is no global registry. Close only
  * after their searches settle. Page-cache clear deliberately retains the plane.
  */
 export async function prepareDenseDocumentLengths({
-  manifest, compactManifest, store, budgetBytes, generationIdentity, Bytes = CompactBytes,
+  manifest, compactManifest, store, budgetBytes, generationIdentity = {}, signal, Bytes = CompactBytes,
 }) {
+  const check = () => { if (signal?.aborted) throw signal.reason; };
+  check();
   const documents = manifest.documents, requestedPlaneBytes = documents * PLANE_ELEMENT_BYTES;
   const fits = Number.isSafeInteger(requestedPlaneBytes) &&
     requestedPlaneBytes + OWNER_BOOKKEEPING_BYTES <= budgetBytes;
   const reserved = fits ? requestedPlaneBytes + OWNER_BOOKKEEPING_BYTES : 0;
   const cache = new PageCache(budgetBytes - reserved);
   const identity = Object.freeze({
+    generation: generationIdentity.generation,
     sourceManifestSha256: generationIdentity.sourceManifestSha256,
     compactManifestSha256: generationIdentity.compactManifestSha256,
     documents, planeEncoding: 'uint16-le-65535-overflow',
@@ -45,7 +49,9 @@ export async function prepareDenseDocumentLengths({
       temporary = new Bytes(store, compactManifest, cache);
       const pageCount = Math.ceil(documents * DOCUMENT_BYTES / PAGE_BYTES);
       for (let number = 0; number < pageCount; number++) {
+        check();
         const page = await temporary.documentPage(number, stats);
+        check();
         const rows = Math.min(PAGE_BYTES / DOCUMENT_BYTES, documents - preparedRows);
         temporary.assertDocumentRows(page, rows);
         maximumBorrowedPageBackingBytes = Math.max(maximumBorrowedPageBackingBytes, temporary.documentPageBackingBytes(page));
@@ -67,10 +73,14 @@ export async function prepareDenseDocumentLengths({
       }
       planeSha256 = planeHash.digest('hex');
     }
-  } finally {
-    // The reader uses a different scope. Do not retain inaccessible preparation
-    // pages or give the query sequence an unreported warmed metadata cache.
+    // Do not retain preparation pages or warm the later query cache.
     temporary?.clear();
+  } catch (error) {
+    // The awaited page read has settled; no owner escapes a failed opening.
+    plane = undefined;
+    try { temporary?.clear(); } catch {}
+    try { cache.clear(); } catch {}
+    throw error;
   }
   const preparation = Object.freeze({
     mode: fits ? 'dense' : 'paged', generationIdentity: identity,

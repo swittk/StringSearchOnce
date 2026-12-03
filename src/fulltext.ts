@@ -1,5 +1,8 @@
 import { Buffer } from 'node:buffer';
-import { DocumentGroupTextReader, PageCache, analyzerProfile } from './fulltext/runtime/public-reader.mjs';
+import {
+  DocumentGroupTextReader, PageCache, analyzerProfile, prepareDocumentGroupLengths,
+  type DenseDocumentLengthOwner, type InternalByteStore,
+} from './fulltext/runtime/public-reader.mjs';
 
 /** Analyzer identity is part of an immutable generation, including ICU/Unicode. */
 export type FullTextAnalyzer = Readonly<{
@@ -81,8 +84,13 @@ export interface FullTextByteStore {
 }
 
 export type FullTextReaderOptions = Readonly<{
-  /** Charged cache budget, including owned decoder/dictionary reservations. */
+  /** Total charged budget, including prepared lengths and decoder/dictionary reservations. */
   pageCacheBytes?: number;
+}>;
+
+export type FullTextOpenOptions = FullTextReaderOptions & Readonly<{
+  /** Cancels opening after any outstanding caller byte read settles. */
+  signal?: AbortSignal;
 }>;
 
 export type FullTextMode = 'or' | 'and' | 'phrase' | 'near';
@@ -163,9 +171,13 @@ function streamSizes(layout: FullTextLayoutManifest): Record<string, number> {
  */
 export class FullTextReader {
   readonly generation: string;
-  private readonly cache: PageCache;
-  private readonly reader: DocumentGroupTextReader;
+  private readonly storeAdapter: InternalByteStore;
+  private readonly totalCacheBytes: number;
+  private cache: PageCache;
+  private reader: DocumentGroupTextReader;
+  private lengths: DenseDocumentLengthOwner | undefined;
 
+  /** Construct a paged reader without performing storage reads. */
   constructor(
     manifest: FullTextManifest, store: FullTextByteStore,
     { pageCacheBytes = 4 * 1024 * 1024 }: FullTextReaderOptions = {}
@@ -173,24 +185,70 @@ export class FullTextReader {
     const generation = manifest.generation;
     this.generation = generation;
     this.cache = new PageCache(pageCacheBytes);
-    this.reader = new DocumentGroupTextReader(manifest.source, {
+    this.totalCacheBytes = this.cache.maxBytes;
+    this.storeAdapter = {
       sizes: streamSizes(manifest.layout),
       async read(stream, offset, length) {
         const bytes = await store.read(generation, stream, offset, length);
         return Buffer.isBuffer(bytes) ? bytes :
           Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       },
-    }, { compactManifest: manifest.layout, cache: this.cache });
+    };
+    this.reader = new DocumentGroupTextReader(manifest.source, this.storeAdapter, {
+      compactManifest: manifest.layout, cache: this.cache,
+    });
   }
 
-  /** Retire cached state without closing the caller store or canceling queries. */
+  /**
+   * Prepare immutable document lengths inside the total cache budget.
+   * When they do not fit, return a paged reader without reading storage.
+   */
+  static async open(
+    manifest: FullTextManifest, store: FullTextByteStore,
+    { pageCacheBytes = 4 * 1024 * 1024, signal }: FullTextOpenOptions = {}
+  ): Promise<FullTextReader> {
+    if (signal?.aborted) throw signal.reason;
+    const result = new FullTextReader(manifest, store, { pageCacheBytes });
+    let lengths: DenseDocumentLengthOwner | undefined;
+    try {
+      lengths = await prepareDocumentGroupLengths({
+        manifest: manifest.source, compactManifest: manifest.layout,
+        store: result.storeAdapter, budgetBytes: result.totalCacheBytes, signal,
+        generationIdentity: {
+          generation: manifest.generation,
+          sourceManifestSha256: manifest.layout.sourceManifestSha256,
+        },
+      });
+      if (signal?.aborted) throw signal.reason;
+      if (lengths.enabled) {
+        const prepared = new DocumentGroupTextReader(manifest.source, result.storeAdapter, {
+          compactManifest: manifest.layout, cache: lengths.cache, denseLengths: lengths,
+        });
+        result.reader.clear();
+        result.cache = lengths.cache;
+        result.reader = prepared;
+        result.lengths = lengths;
+      } else lengths.close();
+      return result;
+    } catch (error) {
+      // Opening has not published the reader and no query can own this state.
+      try { lengths?.close(); } catch {}
+      try { result.reader.clear(); } catch {}
+      throw error;
+    }
+  }
+
+  /**
+   * Retire page/dictionary state without canceling queries or closing the store.
+   * Readers returned by open retain their immutable prepared length plane.
+   */
   clear(): void {
     this.reader.clear();
   }
 
-  /** Pending owners retain their charge until the corresponding read settles. */
+  /** Includes prepared lengths; pending cache owners remain charged until settlement. */
   cacheUsage(): { bytes: number; limit: number } {
-    return { bytes: this.cache.retained, limit: this.cache.maxBytes };
+    return { bytes: this.lengths?.retained ?? this.cache.retained, limit: this.totalCacheBytes };
   }
 
   async search<T>(options: FullTextSearchOptions<T>): Promise<FullTextSearchResult<T>> {

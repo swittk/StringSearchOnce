@@ -96,7 +96,7 @@ const manifest = await buildFullTextIndex(
   }}
 );
 const files = new Map([...streams].map(([name,stream])=>[name,Buffer.concat(stream.parts)]));
-const reader = new FullTextReader(manifest,{
+const reader = await FullTextReader.open(manifest,{
   async read(generation,name,offset,length) {
     if (generation !== manifest.generation) throw Error('Bad reader generation');
     const bytes = files.get(name).subarray(offset,offset+length);
@@ -155,7 +155,7 @@ const page: Promise<PostingCompositePageResult<PostingDocument>> = PostingReader
 import {
   buildFullTextIndex,FullTextReader,createFullTextAnalyzer,
   type BuildFullTextOptions,type FullTextAnalyzer,type FullTextByteSink,type FullTextByteStore,
-  type FullTextManifest,type FullTextReaderOptions,type FullTextSearchOptions,
+  type FullTextManifest,type FullTextReaderOptions,type FullTextOpenOptions,type FullTextSearchOptions,
   type FullTextSearchResult,type FullTextHit,
 } from 'stringsearchonce/fulltext';
 `;
@@ -177,7 +177,8 @@ const fulltextManifest: Promise<FullTextManifest> = buildFullTextIndex(
 );
 async function consumeFulltext() {
   const options: FullTextReaderOptions = {pageCacheBytes:1024*1024};
-  const fulltextReader = new FullTextReader(await fulltextManifest,fulltextStore,options);
+  const opening: FullTextOpenOptions = {...options,signal:new AbortController().signal};
+  const fulltextReader = await FullTextReader.open(await fulltextManifest,fulltextStore,opening);
   const query: FullTextSearchOptions<Article> = {
     text:'blue desk',mode:'phrase',getId,getFields,
     fetchSources:async ids=>articles.filter(article=>ids.includes(article.key)),

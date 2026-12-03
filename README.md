@@ -100,8 +100,9 @@ or a `.cjs` CommonJS bundle with `stringSearchBuilderWorker.cjs`.
 
 The optional `stringsearchonce/fulltext` entry adds exact ranked token, phrase,
 and ordered-proximity retrieval with generic source callbacks and streamed
-generation construction. See [the full-text API](FULLTEXT.md) for storage,
-analyzer, lifecycle, and resource contracts.
+generation construction. Use `await FullTextReader.open(...)` to prepare bounded
+document lengths before searching. See [the full-text API](FULLTEXT.md) for
+storage, analyzer, lifecycle, and resource contracts.
 
 ## Index and storage
 

@@ -14,15 +14,39 @@ export class PageCache {
   readonly retained: number;
 }
 
-type InternalByteStore = {
+export type InternalByteStore = {
   sizes: Readonly<Record<string, number>>;
   read(stream: string, offset: number, length: number): Promise<Buffer>;
 };
 
+export type DenseDocumentLengthOwner = {
+  readonly cache: PageCache;
+  readonly enabled: boolean;
+  readonly retained: number;
+  close(): void;
+};
+
+export function prepareDocumentGroupLengths(options: {
+  manifest: FullTextSourceManifest;
+  compactManifest: FullTextLayoutManifest;
+  store: InternalByteStore;
+  budgetBytes: number;
+  signal?: AbortSignal;
+  generationIdentity?: {
+    generation?: string;
+    sourceManifestSha256?: string;
+    compactManifestSha256?: string;
+  };
+}): Promise<DenseDocumentLengthOwner>;
+
 export class DocumentGroupTextReader {
   constructor(
     source: FullTextSourceManifest, store: InternalByteStore,
-    options: { compactManifest: FullTextLayoutManifest; cache: PageCache }
+    options: {
+      compactManifest: FullTextLayoutManifest;
+      cache: PageCache;
+      denseLengths?: DenseDocumentLengthOwner;
+    }
   );
   clear(): void;
   search<T>(options: FullTextSearchOptions<T> & { retainObjects: true }): Promise<{

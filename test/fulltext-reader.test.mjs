@@ -257,3 +257,148 @@ test('source rejection and cancellation keep exact caller reasons', { timeout: 5
   await rejectsSame(pending, reason);
   reader.clear();
 });
+
+test('prepared opening keeps exact ranking and caller objects within the total cache budget', async () => {
+  const data = await fixture(rows), current = sources(rows);
+  current.objects.delete('c');
+  current.objects.set('d', { key: 'd', text: ['no match', 'changed'], detail: { keepIdentity: true } });
+  const store = byteStore(data), budget = 65536, opening = new AbortController();
+  const prepared = await FullTextReader.open(data.manifest, store, { pageCacheBytes: budget, signal: opening.signal });
+  opening.abort(Symbol('opening already completed'));
+  const paged = new FullTextReader(data.manifest, byteStore(data), { pageCacheBytes: budget });
+  const planeCharge = data.manifest.source.documents * 2 + 256;
+  assert(store.calls.length > 0);
+  assert.deepEqual(prepared.cacheUsage(), { bytes: planeCharge, limit: budget });
+  let denseReads = 0;
+  try {
+    for (const mode of ['or', 'and', 'phrase', 'near']) for (const weights of [[3, 1], [1, 1], [2, 4]]) {
+      const options = query(current, { mode, weights, slop: 1 });
+      const expected = await paged.search(options), actual = await prepared.search(options);
+      assert.equal(actual.complete, true);
+      assert.deepEqual(actual.results.map(hit => [hit.object.key, hit.score]),
+        expected.results.map(hit => [hit.object.key, hit.score]));
+      for (const hit of actual.results) assert.strictEqual(hit.object, current.objects.get(hit.object.key));
+      denseReads += actual.stats.denseLengthReads;
+      assert(prepared.cacheUsage().bytes <= budget);
+    }
+    assert(denseReads > 0);
+    prepared.clear();
+    assert.deepEqual(prepared.cacheUsage(), { bytes: planeCharge, limit: budget });
+    const afterClear = await prepared.search(query(current, { mode: 'or' }));
+    assert(afterClear.stats.denseLengthReads > 0);
+  } finally { prepared.clear(); paged.clear(); }
+});
+
+test('prepared opening uses the paged path without storage reads when lengths do not fit', async () => {
+  const data = await fixture(rows), store = byteStore(data), current = sources(rows);
+  const budget = data.manifest.source.documents * 2 + 255;
+  const reader = await FullTextReader.open(data.manifest, store, { pageCacheBytes: budget });
+  const reference = new FullTextReader(data.manifest, byteStore(data), { pageCacheBytes: budget });
+  assert.equal(store.calls.length, 0);
+  assert.deepEqual(reader.cacheUsage(), { bytes: 0, limit: budget });
+  try {
+    const actual = await reader.search(query(current, { mode: 'or' }));
+    const expected = await reference.search(query(current, { mode: 'or' }));
+    assert.deepEqual(actual.results, expected.results);
+    assert.equal(actual.stats.denseLengthReads, 0);
+  } finally { reader.clear(); reference.clear(); }
+});
+
+test('opening cancellation waits for the caller read and preserves its exact reason', { timeout: 5000 }, async () => {
+  const data = await fixture(rows), cancelled = new AbortController(), before = Symbol('before open');
+  cancelled.abort(before);
+  const untouched = byteStore(data);
+  await rejectsSame(FullTextReader.open(data.manifest, untouched, { signal: cancelled.signal }), before);
+  assert.equal(untouched.calls.length, 0);
+  const entered = deferred(), release = deferred(), controller = new AbortController();
+  let paused = false, closed = 0, completed = false;
+  const store = byteStore(data, async () => {
+    if (!paused) { paused = true; entered.resolve(); await release.promise; }
+  });
+  store.close = () => { closed++; };
+  const pending = FullTextReader.open(data.manifest, store, { signal: controller.signal });
+  pending.then(() => { completed = true; }, () => { completed = true; });
+  await entered.promise;
+  const reason = Symbol('opening cancellation');
+  controller.abort(reason);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(completed, false, 'The caller still owns an outstanding read');
+  release.resolve();
+  await rejectsSame(pending, reason);
+  assert.equal(closed, 0);
+  const calls = store.calls.length;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.calls.length, calls, 'Rejected opening leaves no further reads');
+  const reader = await FullTextReader.open(data.manifest, store);
+  try {
+    assert((await reader.search(query(sources(rows), { mode: 'or' }))).results.length > 0);
+  } finally { reader.clear(); }
+});
+
+test('opening read errors leave the caller store available for another reader', async () => {
+  const data = await fixture(rows), failure = Symbol('opening read failed');
+  let fail = true, closed = 0;
+  const store = byteStore(data, () => { if (fail) { fail = false; throw failure; } });
+  store.close = () => { closed++; };
+  await rejectsSame(FullTextReader.open(data.manifest, store), failure);
+  assert.equal(closed, 0);
+  const reader = await FullTextReader.open(data.manifest, store);
+  try {
+    assert((await reader.search(query(sources(rows), { mode: 'phrase' }))).results.length > 0);
+    assert(reader.cacheUsage().bytes <= reader.cacheUsage().limit);
+  } finally { reader.clear(); }
+});
+
+test('prepared queries may overlap and clear keeps their immutable length plane', { timeout: 5000 }, async () => {
+  const data = await fixture(rows), current = sources(rows), reader = await FullTextReader.open(data.manifest, byteStore(data));
+  const entered = deferred(), release = deferred(), planeCharge = rows.length * 2 + 256;
+  let paused = false;
+  const options = query(current, { mode: 'or', sourceBatch: 1, limit: 3 });
+  const pending = reader.search({ ...options, fetchSources: async ids => {
+    if (!paused) { paused = true; entered.resolve(); await release.promise; }
+    return current.fetchSources(ids);
+  } });
+  try {
+    await entered.promise;
+    reader.clear();
+    assert(reader.cacheUsage().bytes >= planeCharge);
+    assert(reader.cacheUsage().bytes <= reader.cacheUsage().limit);
+    const peer = await reader.search(options);
+    release.resolve();
+    const result = await pending;
+    assert.deepEqual(result.results, peer.results);
+    assert(result.stats.denseLengthReads > 0 && peer.stats.denseLengthReads > 0);
+    reader.clear();
+    assert.deepEqual(reader.cacheUsage(), { bytes: planeCharge, limit: 4 * 1024 * 1024 });
+  } finally { release.resolve(); await pending.catch(() => {}); reader.clear(); }
+});
+
+test('failed length preparation clears its owned cache for abort and read errors', async () => {
+  for (const cancel of [false, true]) {
+    const { prepareDenseDocumentLengths } = await import('../src/fulltext/runtime/dense-document-lengths.mjs');
+    const controller = new AbortController(), reason = Symbol(cancel ? 'abort page' : 'read page');
+    let cache, clearCalls = 0, retired = 0;
+    class PreparationBytes {
+      constructor(_store, _manifest, ownerCache) {
+        cache = ownerCache;
+        const owner = { retire() { retired++; cache.releaseReservation(token); } };
+        const token = cache.reserve('preparation-test', 128, owner, 'preparation-test:');
+        assert(token);
+      }
+      async documentPage() {
+        if (cancel) { controller.abort(reason); return Buffer.alloc(16); }
+        throw reason;
+      }
+      clear() { clearCalls++; cache.clear('preparation-test'); }
+    }
+    const pending = prepareDenseDocumentLengths({
+      manifest: { documents: 1, totalTokens: 1 },
+      compactManifest: { payload: { bytes: 16, sha256: 'payload' }, directory: { bytes: 16, sha256: 'directory' } },
+      store: {}, budgetBytes: 1024, signal: controller.signal, Bytes: PreparationBytes,
+    });
+    await rejectsSame(pending, reason);
+    assert(clearCalls > 0 && retired > 0);
+    assert.equal(cache.retained, 0);
+    assert.equal(cache.reservedBytes, 0);
+  }
+});

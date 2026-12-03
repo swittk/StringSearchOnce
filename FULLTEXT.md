@@ -36,7 +36,7 @@ const manifest = await buildFullTextIndex(articles, {
 }, unpublished);
 
 // Persist this complete manifest, then atomically select it for new readers.
-const reader = new FullTextReader(manifest, stored);
+const reader = await FullTextReader.open(manifest, stored);
 const page = await reader.search({
   text: 'solar energy',
   mode: 'and',
@@ -63,6 +63,19 @@ A reader adapter implements `read(generation, stream, offset, length)`. Return
 exactly that immutable byte range as a `Uint8Array` or `Buffer`. Later operations
 must not overwrite the returned backing. The library borrows these bytes without
 copying them. The caller owns adapter connections and their lifetime.
+
+Use `await FullTextReader.open(manifest, stored, options)` to prepare document
+lengths before serving queries. Opening scans the indexed document metadata once
+and retains two bytes per document plus a 256-byte accounting reserve inside the
+total cache budget. Longer lengths keep an exact lookup in the original record.
+If that plane does not fit, opening returns a paged reader without reading
+storage. `new FullTextReader(manifest, stored, options)` selects that paged path
+directly and performs no reads during construction.
+
+Opening accepts an optional `signal`. Cancellation or a read failure rejects
+without publishing a reader and releases owned preparation state. Outstanding
+caller reads settle before rejection; opening never closes the caller's store.
+The opening signal does not become a cancellation signal for later queries.
 
 ## Queries and current sources
 
@@ -115,14 +128,20 @@ versions unchanged. Rebuild the generation when changing its analyzer runtime.
 
 ## Memory, construction, and cancellation
 
-`pageCacheBytes` defaults to 4 MiB. It accounts for retained cache backing and
-owned dictionary/decoder reservations. `cacheUsage()` reports that charge and
-its limit, not process RSS or every active query allocation. Queries have
-independent traversal state and may overlap; aggregate memory also depends on
-query lengths, result limits, source batches, and caller concurrency.
+`pageCacheBytes` defaults to 4 MiB. It is the total charged budget for prepared
+document lengths, retained cache backing, and dictionary/decoder reservations.
+Prepared lengths reduce the remaining page-cache budget. `cacheUsage()` reports
+their combined charge and the original total limit, not process RSS or every
+active query allocation. Queries have independent traversal state and may
+overlap; aggregate memory also depends on query lengths, result limits, source
+batches, and caller concurrency.
 
-`clear()` retires cached state. Pending owners retain their charge until their
-reads settle. Clearing does not cancel queries or close the caller's byte store.
+`clear()` retires page and dictionary state. A reader returned by `open()` keeps
+its immutable prepared length plane across clears, including its accounting
+reserve. Pending cache owners retain their charge until their reads settle.
+Clearing does not cancel queries or close the caller's byte store. To release a
+reader completely, let its searches settle, release the reader reference, and
+manage caller-owned adapter connections separately.
 
 Build controls are specific budgets:
 
