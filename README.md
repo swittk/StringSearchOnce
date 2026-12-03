@@ -96,6 +96,13 @@ place the packaged array-builder worker beside the bundle and match its module
 format and extension. Use a `.js` ESM bundle with `stringSearchBuilderWorker.js`
 or a `.cjs` CommonJS bundle with `stringSearchBuilderWorker.cjs`.
 
+## Full-text search
+
+The optional `stringsearchonce/fulltext` entry adds exact ranked token, phrase,
+and ordered-proximity retrieval with generic source callbacks and streamed
+generation construction. See [the full-text API](FULLTEXT.md) for storage,
+analyzer, lifecycle, and resource contracts.
+
 ## Index and storage
 
 A build creates an immutable manifest and five groups of compressed
