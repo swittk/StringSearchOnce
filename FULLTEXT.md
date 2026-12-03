@@ -59,22 +59,35 @@ afterward. Writes are sequential, in chunks of at most 64 KiB. An empty stream
 receives one empty write. Store the final manifest as returned, including its
 source and layout metadata.
 
+Set `persistDocumentLengths: true` to include an optional prepared-length stream
+when the builder selects document groups. This adds two bytes per document and
+its manifest pin to persistent storage; the default is `false`. A conversion
+fallback may omit the stream. The returned `layout.documentLengths` records
+whether it is present, and the sink receives it as `document-lengths.u16`.
+Existing binary streams and scoring stay unchanged.
+
 A reader adapter implements `read(generation, stream, offset, length)`. Return
 exactly that immutable byte range as a `Uint8Array` or `Buffer`. Later operations
-must not overwrite the returned backing. The library borrows these bytes without
-copying them. The caller owns adapter connections and their lifetime.
+must not overwrite the returned backing. Queries borrow these bytes; opening a
+persisted length stream copies bounded ranges into its owned plane. The caller
+owns adapter connections and their lifetime.
 
 Use `await FullTextReader.open(manifest, stored, options)` to prepare document
-lengths before serving queries. Opening scans the indexed document metadata once
-and retains two bytes per document plus a 256-byte accounting reserve inside the
-total cache budget. Longer lengths keep an exact lookup in the original record.
-If that plane does not fit, opening returns a paged reader without reading
-storage. `new FullTextReader(manifest, stored, options)` selects that paged path
-directly and performs no reads during construction.
+lengths before serving queries. Opening retains two bytes per document plus a
+256-byte accounting reserve inside the total cache budget. It loads the optional
+length stream in bounded chunks, checks its pinned extent against the document
+count, and verifies the returned bytes' SHA-256. When that stream is absent, it
+scans the indexed document metadata once. A stored value
+of 65,535 always uses an exact lookup in the original record, including lengths
+of exactly 65,535. If the plane does not fit, opening returns a paged reader
+without reading storage. `new FullTextReader(manifest, stored, options)` selects
+that paged path directly and performs no reads during construction.
 
 Opening accepts an optional `signal`. Cancellation or a read failure rejects
-without publishing a reader and releases owned preparation state. Outstanding
-caller reads settle before rejection; opening never closes the caller's store.
+without publishing a reader and releases owned preparation state. While loading
+a persisted length stream, an invalid extent, range, or hash also rejects
+opening; it is not silently replaced by reconstruction. Outstanding caller reads
+settle before rejection; opening never closes the caller's store.
 The opening signal does not become a cancellation signal for later queries.
 
 ## Queries and current sources

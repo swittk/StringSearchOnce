@@ -25,6 +25,10 @@ export type BuildFullTextOptions<T> = {
    * cannot fit, existing exact literal score encoding is used. Zero disables
    * dictionary construction. Fixed conversion/read buffers remain. */
   readonly scoreDictionaryBytes?: number;
+  /** Persist a compact length stream for prepared reader opening, default false.
+   * Adds two bytes per document plus manifest metadata when grouped conversion
+   * succeeds. Legacy conversion may omit this optional optimization. */
+  readonly persistDocumentLengths?: boolean;
   readonly signal?: AbortSignal;
 };
 

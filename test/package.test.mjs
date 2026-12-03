@@ -86,7 +86,7 @@ const streams = new Map();
 const manifest = await buildFullTextIndex(
   (async function* () { yield* articles; })(),
   {generation:'fulltext-consumer',scratchDirectory:'.',getId,getFields,
-   analyzer:createFullTextAnalyzer()},
+   analyzer:createFullTextAnalyzer(),persistDocumentLengths:true},
   {async write(generation,name,offset,bytes) {
     if (generation !== 'fulltext-consumer') throw Error('Bad sink generation');
     let stream = streams.get(name);
@@ -96,14 +96,25 @@ const manifest = await buildFullTextIndex(
   }}
 );
 const files = new Map([...streams].map(([name,stream])=>[name,Buffer.concat(stream.parts)]));
+const plane = files.get('document-lengths.u16');
+if (manifest.layout.documentLengths?.encoding !== 'uint16-le-65535-overflow' ||
+    manifest.layout.documentLengths.file.bytes !== 4 || !plane ||
+    plane.toString('hex') !== '04000400' ||
+    manifest.layout.documentLengths.file.sha256 !==
+      (await import('node:crypto')).createHash('sha256').update(plane).digest('hex'))
+  throw Error('Bad persisted document-length output');
+const openingReads = [];
 const reader = await FullTextReader.open(manifest,{
   async read(generation,name,offset,length) {
     if (generation !== manifest.generation) throw Error('Bad reader generation');
+    openingReads.push({name,length});
     const bytes = files.get(name).subarray(offset,offset+length);
     if (bytes.length !== length) throw Error('Bad reader extent');
     return bytes;
   }
 });
+if (openingReads.length !== 1 || openingReads[0].name !== 'document-lengths.u16' ||
+    openingReads[0].length !== 4) throw Error('Packed reader did not use persisted lengths');
 try {
   const page = await reader.search({
     text:'blue desk',mode:'phrase',getId,getFields,
@@ -156,7 +167,7 @@ import {
   buildFullTextIndex,FullTextReader,createFullTextAnalyzer,
   type BuildFullTextOptions,type FullTextAnalyzer,type FullTextByteSink,type FullTextByteStore,
   type FullTextManifest,type FullTextReaderOptions,type FullTextOpenOptions,type FullTextSearchOptions,
-  type FullTextSearchResult,type FullTextHit,
+  type FullTextSearchResult,type FullTextHit,type FullTextDocumentLengths,
 } from 'stringsearchonce/fulltext';
 `;
     const typedFulltext = `
@@ -166,7 +177,7 @@ const getId = (article:Article) => article.key;
 const getFields = (article:Article) => article.fields;
 const analyzer: FullTextAnalyzer = createFullTextAnalyzer();
 const fulltextOptions: BuildFullTextOptions<Article> = {
-  generation:'fulltext-consumer',scratchDirectory:'.',getId,getFields,analyzer,
+  generation:'fulltext-consumer',scratchDirectory:'.',getId,getFields,analyzer,persistDocumentLengths:true,
 };
 const fulltextSink: FullTextByteSink = {async write(_generation,_stream,_offset,_bytes) {}};
 const fulltextStore: FullTextByteStore = {
@@ -178,7 +189,12 @@ const fulltextManifest: Promise<FullTextManifest> = buildFullTextIndex(
 async function consumeFulltext() {
   const options: FullTextReaderOptions = {pageCacheBytes:1024*1024};
   const opening: FullTextOpenOptions = {...options,signal:new AbortController().signal};
-  const fulltextReader = await FullTextReader.open(await fulltextManifest,fulltextStore,opening);
+  const generation = await fulltextManifest;
+  const persistedLengths: FullTextDocumentLengths | undefined = generation.layout.documentLengths;
+  const lengthEncoding: 'uint16-le-65535-overflow' | undefined = generation.layout.documentLengths?.encoding;
+  const lengthBytes: number | undefined = generation.layout.documentLengths?.file.bytes;
+  const lengthHash: string | undefined = generation.layout.documentLengths?.file.sha256;
+  const fulltextReader = await FullTextReader.open(generation,fulltextStore,opening);
   const query: FullTextSearchOptions<Article> = {
     text:'blue desk',mode:'phrase',getId,getFields,
     fetchSources:async ids=>articles.filter(article=>ids.includes(article.key)),

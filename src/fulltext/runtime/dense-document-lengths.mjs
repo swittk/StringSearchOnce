@@ -7,10 +7,14 @@ import { PageCache, PAGE_BYTES, DOCUMENT_BYTES } from './paged-storage.mjs';
 export const OWNER_BOOKKEEPING_BYTES = 256;
 export const OVERFLOW_SENTINEL = 65535;
 const PLANE_ELEMENT_BYTES = 2;
+const PLANE_ENCODING = 'uint16-le-65535-overflow';
+const PERSISTED_LENGTHS_FILE = 'document-lengths.u16';
+// Match the reconstruction path's 64 pages, or 32,768 document rows.
+const PERSISTED_YIELD_BYTES = 64 * (PAGE_BYTES / DOCUMENT_BYTES) * PLANE_ELEMENT_BYTES;
 
 /**
  * Private uint16 length owner; 65535 means read the original uint32 record.
- * Preparation follows the measurement baseline and visits each source page once.
+ * Preparation loads the optional pinned plane, or visits each source page once.
  * The owner binds the same immutable source, layout and store objects.
  * Optional generation/hash fields describe provenance without reserializing them.
  * Readers share this explicit owner; there is no global registry. Close only
@@ -30,7 +34,7 @@ export async function prepareDenseDocumentLengths({
     generation: generationIdentity.generation,
     sourceManifestSha256: generationIdentity.sourceManifestSha256,
     compactManifestSha256: generationIdentity.compactManifestSha256,
-    documents, planeEncoding: 'uint16-le-65535-overflow',
+    documents, planeEncoding: PLANE_ENCODING,
     planeElementBytes: PLANE_ELEMENT_BYTES, overflowSentinel: OVERFLOW_SENTINEL,
     metadataPayloadBytes: compactManifest.payload.bytes,
     metadataPayloadSha256: compactManifest.payload.sha256,
@@ -41,46 +45,96 @@ export async function prepareDenseDocumentLengths({
   const begin = performance.now(), cpu = process.cpuUsage();
   let plane, temporary, preparedRows = 0, logicalDocumentPages = 0;
   let maximumBorrowedPageBackingBytes = 0, planeSha256 = null;
+  let planeSource, maximumBorrowedLengthRangeBackingBytes = 0;
   let overflowRows = 0, maximumLength = 0, sourceLengthSum = 0;
   try {
     if (fits) {
+      const persisted = compactManifest.documentLengths;
+      if (persisted !== undefined) {
+        if (persisted.encoding !== PLANE_ENCODING)
+          throw new Error('Unsupported persisted document-length encoding');
+        if (persisted.file.bytes !== requestedPlaneBytes ||
+            store.sizes[PERSISTED_LENGTHS_FILE] !== requestedPlaneBytes)
+          throw new Error('Persisted document-length extent does not match the generation');
+        planeSource = 'persisted';
+      }
       plane = Buffer.allocUnsafeSlow(requestedPlaneBytes);
       const planeHash = createHash('sha256');
-      temporary = new Bytes(store, compactManifest, cache);
-      const pageCount = Math.ceil(documents * DOCUMENT_BYTES / PAGE_BYTES);
-      for (let number = 0; number < pageCount; number++) {
-        // An in-memory store may settle every read in the microtask queue.
-        // Let external cancellation run before the next bounded page batch.
-        if (number > 0 && number % 64 === 0)
-          await new Promise(resolve => setImmediate(resolve));
-        check();
-        const page = await temporary.documentPage(number, stats);
-        check();
-        const rows = Math.min(PAGE_BYTES / DOCUMENT_BYTES, documents - preparedRows);
-        temporary.assertDocumentRows(page, rows);
-        maximumBorrowedPageBackingBytes = Math.max(maximumBorrowedPageBackingBytes, temporary.documentPageBackingBytes(page));
-        const writtenFrom = preparedRows * PLANE_ELEMENT_BYTES;
-        for (let row = 0; row < rows; row++) {
-          const length = temporary.documentLength(page, row * DOCUMENT_BYTES);
-          plane.writeUInt16LE(Math.min(length, OVERFLOW_SENTINEL), (preparedRows + row) * PLANE_ELEMENT_BYTES);
-          if (length >= OVERFLOW_SENTINEL) overflowRows++;
-          maximumLength = Math.max(maximumLength, length);
-          if (sourceLengthSum !== null) {
-            const sum = sourceLengthSum + length;
-            sourceLengthSum = Number.isSafeInteger(sum) ? sum : null;
+      if (persisted !== undefined) {
+        for (let offset = 0; offset < requestedPlaneBytes; offset += PAGE_BYTES) {
+          // Immediate-resolving stores must still let external cancellation run
+          // after the same row count as the metadata reconstruction path.
+          if (offset > 0 && offset % PERSISTED_YIELD_BYTES === 0)
+            await new Promise(resolve => setImmediate(resolve));
+          check();
+          const length = Math.min(PAGE_BYTES, requestedPlaneBytes - offset);
+          const bytes = await store.read(PERSISTED_LENGTHS_FILE, offset, length);
+          check();
+          if (bytes.byteLength !== length)
+            throw new Error('Persisted document-length read returned an inexact range');
+          stats.readCalls++; stats.bytes += bytes.byteLength;
+          maximumBorrowedLengthRangeBackingBytes = Math.max(
+            maximumBorrowedLengthRangeBackingBytes, bytes.buffer.byteLength);
+          // Own precisely 2*N bytes even when the immutable caller view borrows
+          // a wider backing. No borrowed range becomes part of the owner.
+          plane.set(bytes, offset);
+          const end = offset + length;
+          planeHash.update(plane.subarray(offset, end));
+          for (let at = offset; at < end; at += PLANE_ELEMENT_BYTES) {
+            const length = plane.readUInt16LE(at);
+            if (length === OVERFLOW_SENTINEL) {
+              overflowRows++;
+              // The original uint32 values are unavailable without metadata I/O.
+              maximumLength = null; sourceLengthSum = null;
+            } else {
+              if (maximumLength !== null) maximumLength = Math.max(maximumLength, length);
+              if (sourceLengthSum !== null) {
+                const sum = sourceLengthSum + length;
+                sourceLengthSum = Number.isSafeInteger(sum) ? sum : null;
+              }
+            }
           }
+          preparedRows += length / PLANE_ELEMENT_BYTES;
         }
-        preparedRows += rows; logicalDocumentPages++;
-        // Hash the newly written slice in this source-page pass. No sizing or
-        // source reread, alternate plane, or retained exception collection.
-        planeHash.update(plane.subarray(writtenFrom, preparedRows * PLANE_ELEMENT_BYTES));
+      } else {
+        temporary = new Bytes(store, compactManifest, cache);
+        const pageCount = Math.ceil(documents * DOCUMENT_BYTES / PAGE_BYTES);
+        for (let number = 0; number < pageCount; number++) {
+          // An in-memory store may settle every read in the microtask queue.
+          // Let external cancellation run before the next bounded page batch.
+          if (number > 0 && number % 64 === 0)
+            await new Promise(resolve => setImmediate(resolve));
+          check();
+          const page = await temporary.documentPage(number, stats);
+          check();
+          const rows = Math.min(PAGE_BYTES / DOCUMENT_BYTES, documents - preparedRows);
+          temporary.assertDocumentRows(page, rows);
+          maximumBorrowedPageBackingBytes = Math.max(maximumBorrowedPageBackingBytes, temporary.documentPageBackingBytes(page));
+          const writtenFrom = preparedRows * PLANE_ELEMENT_BYTES;
+          for (let row = 0; row < rows; row++) {
+            const length = temporary.documentLength(page, row * DOCUMENT_BYTES);
+            plane.writeUInt16LE(Math.min(length, OVERFLOW_SENTINEL), (preparedRows + row) * PLANE_ELEMENT_BYTES);
+            if (length >= OVERFLOW_SENTINEL) overflowRows++;
+            maximumLength = Math.max(maximumLength, length);
+            if (sourceLengthSum !== null) {
+              const sum = sourceLengthSum + length;
+              sourceLengthSum = Number.isSafeInteger(sum) ? sum : null;
+            }
+          }
+          preparedRows += rows; logicalDocumentPages++;
+          // Hash the newly written slice in this source-page pass. No sizing or
+          // source reread, alternate plane, or retained exception collection.
+          planeHash.update(plane.subarray(writtenFrom, preparedRows * PLANE_ELEMENT_BYTES));
+        }
       }
       planeSha256 = planeHash.digest('hex');
+      if (persisted !== undefined && planeSha256 !== persisted.file.sha256)
+        throw new Error('Persisted document-length SHA-256 mismatch');
     }
     // Do not retain preparation pages or warm the later query cache.
     temporary?.clear();
   } catch (error) {
-    // The awaited page read has settled; no owner escapes a failed opening.
+    // The awaited storage read has settled; no owner escapes a failed opening.
     plane = undefined;
     try { temporary?.clear(); } catch {}
     try { cache.clear(); } catch {}
@@ -94,9 +148,11 @@ export async function prepareDenseDocumentLengths({
     overflowRows, maximumLength,
     sourceLengthSum: fits ? sourceLengthSum : null,
     sourceLengthSumExact: fits && sourceLengthSum !== null,
-    lengthSumMatchesManifest: fits && sourceLengthSum !== null && sourceLengthSum === manifest.totalTokens,
+    lengthSumMatchesManifest: planeSource === 'persisted' && sourceLengthSum === null ? null :
+      fits && sourceLengthSum !== null && sourceLengthSum === manifest.totalTokens,
     planeAllocations: fits ? 1 : 0, planeBackingBytes: plane?.buffer.byteLength ?? 0,
     maximumBorrowedPageBackingBytes,
+    ...(planeSource === 'persisted' ? { planeSource, maximumBorrowedLengthRangeBackingBytes } : {}),
     stats: Object.freeze(stats),
     transport: temporary ? Object.freeze({ ...temporary.transport,
       ...(temporary.metadataInflater ? { synchronousMetadata: temporary.metadataInflater.snapshot() } : {}),

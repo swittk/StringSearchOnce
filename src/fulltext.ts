@@ -23,6 +23,12 @@ export function createFullTextAnalyzer(
 
 export type FullTextFilePin = Readonly<{ bytes: number; sha256: string }>;
 
+/** Optional builder-owned preparation stream. Keep its pin with the layout. */
+export type FullTextDocumentLengths = Readonly<{
+  encoding: 'uint16-le-65535-overflow';
+  file: FullTextFilePin;
+}>;
+
 /** Builder-owned scoring and lexicon metadata. Persist it without alteration. */
 export type FullTextSourceManifest = Readonly<{
   [field: string]: unknown;
@@ -48,6 +54,7 @@ type FullTextLayoutBase = Readonly<{
   directory: FullTextFilePin;
   streams: Readonly<{ heads: FullTextFilePin; positions: FullTextFilePin }>;
   scores: Readonly<{ [field: string]: unknown; file: FullTextFilePin }>;
+  documentLengths?: FullTextDocumentLengths;
 }>;
 
 type FullTextDocumentGroups = Readonly<{
@@ -162,6 +169,8 @@ function streamSizes(layout: FullTextLayoutManifest): Record<string, number> {
     sizes['identity-overflow.offsets'] = groups.overflowDirectory.bytes;
     sizes['identity-overflow.pages'] = groups.overflowPayload.bytes;
   }
+  if (layout.documentLengths !== undefined)
+    sizes['document-lengths.u16'] = layout.documentLengths.file.bytes;
   return sizes;
 }
 
@@ -200,7 +209,8 @@ export class FullTextReader {
   }
 
   /**
-   * Prepare immutable document lengths inside the total cache budget.
+   * Prepare immutable document lengths inside the total cache budget. Load the
+   * optional pinned plane, or reconstruct it from the indexed document metadata.
    * When they do not fit, return a paged reader without reading storage.
    */
   static async open(

@@ -13,6 +13,46 @@ const hash = () => createHash('sha256');
 const digest = bytes => hash().update(bytes).digest('hex');
 const stats = () => ({ readCalls: 0, bytes: 0, metadataPages: 0, cacheHits: 0 });
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+
+export const DOCUMENT_LENGTH_FILE = 'document-lengths.u16';
+export const DOCUMENT_LENGTH_ENCODING = 'uint16-le-65535-overflow';
+const DOCUMENT_LENGTH_CHUNK_BYTES = 65536;
+
+/** Private bounded writer shared by conversion and guarded preparation.
+ * write consumes each borrowed view synchronously. The caller owns output
+ * cleanup and must close this writer if an append or its sink fails. */
+export function createDocumentLengthWriter({ documents, write, check = () => {} }) {
+  assert(Number.isSafeInteger(documents) && documents >= 0 &&
+    Number.isSafeInteger(documents * 2) && typeof write === 'function' && typeof check === 'function',
+  'Invalid document length stream writer');
+  check();
+  const bytes = documents * 2;
+  let buffer = Buffer.allocUnsafeSlow(DOCUMENT_LENGTH_CHUNK_BYTES), digest = hash(), at = 0, rows = 0;
+  const close = () => { buffer = undefined; digest = undefined; at = 0; };
+  const flush = () => {
+    check();
+    if (at) {
+      const view = buffer.subarray(0, at);
+      digest.update(view); write(view); at = 0;
+    }
+  };
+  return {
+    append(length) {
+      assert(buffer && rows < documents && Number.isInteger(length) && length >= 0 && length <= 0xffffffff,
+        'Invalid document length stream row');
+      buffer.writeUInt16LE(Math.min(length, 65535), at); at += 2; rows++;
+      if (at === buffer.length) flush();
+    },
+    finish() {
+      try {
+        assert(buffer && rows === documents, 'Document length stream row count differs');
+        flush();
+        return { encoding: DOCUMENT_LENGTH_ENCODING, file: { bytes, sha256: digest.digest('hex') } };
+      } finally { close(); }
+    },
+    close,
+  };
+}
 function boundLimits(limits) {
   for (const key of ['maximumDocuments', 'maximumInputFileBytes', 'maximumOutputFileBytes'])
     assert(Number.isSafeInteger(limits?.[key]) && limits[key] >= 64, 'Explicit document conversion task bounds required');
@@ -119,9 +159,14 @@ export async function prepareDocumentRepack({
 }
 /** The sink consumes each view synchronously. No output is published here.
  * Task limits bound conversion only; runtime long-ID support is unchanged. */
-export async function repackDocumentGroups({ plan, store, sink, limits, check = () => {} }) {
+export async function repackDocumentGroups({ plan, store, sink, limits, persistDocumentLengths = false, check = () => {} }) {
   boundLimits(limits);
-  const names = plan.mode === 'groups' ? GROUP_INDEX_FILES : BASE_GROUP_FILES;
+  assert(typeof persistDocumentLengths === 'boolean', 'Invalid document length stream option');
+  const names = plan.mode === 'groups'
+    ? (persistDocumentLengths ? [...GROUP_INDEX_FILES, DOCUMENT_LENGTH_FILE] : GROUP_INDEX_FILES) : BASE_GROUP_FILES;
+  if (plan.mode === 'groups' && persistDocumentLengths)
+    assert(safe(plan.source.documents * 2, 'Document length stream extent exceeds safe integer') <= limits.maximumOutputFileBytes,
+      'Document length stream exceeds task file bound');
   const states = Object.fromEntries(names.map(name => [name, { bytes: 0, hash: hash() }]));
   const write = (name, bytes) => {
     const out = states[name];
@@ -147,7 +192,7 @@ export async function repackDocumentGroups({ plan, store, sink, limits, check = 
     write(DOCUMENT_GROUP_FILES[kind], documentHeader(kind, groupManifest));
   const cache = new PageCache(256 * 1024), reader = new HybridBytes(store, plan.manifest, cache), reads = stats();
   const metadata = [], commonHash = hash(), overflow = Buffer.allocUnsafeSlow(8192);
-  let overflowAt = 0, overflowWritten = 0, failed = false, result;
+  let overflowAt = 0, overflowWritten = 0, failed = false, result, lengthWriter;
   const encodedPage = (raw, payload, directory) => {
     const zipped = deflateRawSync(raw, { level: 6 }), compressed = zipped.length < raw.length;
     const stored = compressed ? zipped : raw, at = states[payload].bytes;
@@ -174,6 +219,9 @@ export async function repackDocumentGroups({ plan, store, sink, limits, check = 
     }
   };
   try {
+    if (persistDocumentLengths)
+      lengthWriter = createDocumentLengthWriter({ documents: plan.source.documents,
+        write: bytes => write(DOCUMENT_LENGTH_FILE, bytes), check });
     // Retain the exact encoded bytes of all non-document metadata. Only their
     // physical payload offsets change; no block/lexicon codec is reimplemented.
     for (const section of plan.manifest.metadata) {
@@ -210,6 +258,8 @@ export async function repackDocumentGroups({ plan, store, sink, limits, check = 
       const records = await reader.page('documents.bin', number, reads), layout = groupLayout(records);
       const firstIdentity = records.readDoubleLE(8), overflowBase = overflowWritten;
       documentHash.update(records);
+      if (lengthWriter)
+        for (let row = 0; row < layout.count; row++) lengthWriter.append(records.readUInt32LE(row * 16));
       let raw, mode;
       if (layout.inline) {
         raw = Buffer.allocUnsafeSlow(layout.bytes); mode = layout.width;
@@ -249,6 +299,7 @@ export async function repackDocumentGroups({ plan, store, sink, limits, check = 
       write(DOCUMENT_GROUP_FILES[1], stored);
       if ((number & 31) === 31) { await nextTurn(); check(); }
     }
+    const documentLengths = lengthWriter?.finish();
     flushOverflow();
     assert(overflowWritten === plan.inventory.overflowBytes, 'Overflow inventory differs');
     assert(documentHash.digest('hex') === plan.proof.sourceFiles['documents.bin'].sha256 &&
@@ -257,15 +308,22 @@ export async function repackDocumentGroups({ plan, store, sink, limits, check = 
     for (const name of ['postings.heads', 'postings.positions', 'scores.bin'])
       await hashFile(store, name, plan.pins[name], limits.maximumInputFileBytes, check, bytes => write(name, bytes));
     const files = Object.fromEntries(names.map(name => [name, { bytes: states[name].bytes, sha256: states[name].hash.digest('hex') }]));
+    if (documentLengths)
+      assert(files[DOCUMENT_LENGTH_FILE].bytes === documentLengths.file.bytes &&
+        files[DOCUMENT_LENGTH_FILE].sha256 === documentLengths.file.sha256, 'Document length stream output differs');
     for (const [name, decodedBytes] of [['documents.bin', plan.source.documents * 16], ['identities.bin', plan.identityBytes]])
       metadata.push({ name, virtual: true, firstSlot: files['metadata.offsets'].bytes / 16,
         pageCount: 0, decodedBytes, storedBytes: 0 });
     Object.assign(groupManifest, { directory: files[DOCUMENT_GROUP_FILES[0]], payload: files[DOCUMENT_GROUP_FILES[1]],
       overflowDirectory: files[DOCUMENT_GROUP_FILES[2]], overflowPayload: files[DOCUMENT_GROUP_FILES[3]] });
     result = { manifest: { ...plan.manifest, format: DOCUMENT_GROUP_FORMAT, documents: plan.source.documents,
-      payload: files['metadata.pages'], directory: files['metadata.offsets'], metadata, documentGroups: groupManifest },
+      payload: files['metadata.pages'], directory: files['metadata.offsets'], metadata, documentGroups: groupManifest,
+      ...(documentLengths ? { documentLengths } : {}) },
       report: { format: 'document-group-repack-proof-1', mode: 'groups', reason: plan.reason,
         inputPins: plan.inputPins, sourceFiles: plan.proof.sourceFiles, baseFiles: plan.pins, files,
+        ...(documentLengths ? { documentLengths: { ...documentLengths, documents: plan.source.documents,
+          sourceManifestSha256: plan.inputPins.sourceManifest.sha256,
+          originalDocumentSha256: plan.proof.sourceFiles['documents.bin'].sha256 } } : {}),
         inventory: plan.inventory, originalDocumentSha256: plan.proof.sourceFiles['documents.bin'].sha256,
         originalIdentitySha256: plan.proof.sourceFiles['identities.bin'].sha256,
         unchangedFiles: Object.fromEntries(['postings.heads', 'postings.positions', 'scores.bin'].map(name => [name, files[name]])),
@@ -274,6 +332,7 @@ export async function repackDocumentGroups({ plan, store, sink, limits, check = 
         literalScores: plan.proof.literalScores, descriptorProjection: plan.proof.descriptorProjection,
         preparation: plan.preparation, conversionStats: reads, conversionTransport: { ...reader.transport },
         workspace: { sourceCacheBudgetBytes: cache.maxBytes, overflowScratchBytes: 8192,
+          ...(documentLengths ? { documentLengthScratchBytes: DOCUMENT_LENGTH_CHUNK_BYTES } : {}),
           maximumWirePageBytes: 8192, maximumInputRequestBytes: 65536,
           maximumRecordStagingBytes: 8192, maximumInlineStagingBytes: 8192,
           compressionBackend: 'unchanged synchronous native DEFLATE; native workspace is not a measured RSS bound' },
@@ -281,7 +340,7 @@ export async function repackDocumentGroups({ plan, store, sink, limits, check = 
     return result;
   } catch (error) { failed = true; throw error; }
   finally {
-    finishCleanup([() => reader.clear()], failed);
+    finishCleanup([() => lengthWriter?.close(), () => reader.clear()], failed);
     if (result) result.report.sourceCacheRetainedAfterClear = cache.retained;
   }
 }

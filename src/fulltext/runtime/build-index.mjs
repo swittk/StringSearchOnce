@@ -10,7 +10,7 @@ import { fileByteStore, writeAll } from './paged-storage.mjs';
 import { closeOwned, cleanupAll } from './owned-resources.mjs';
 import { repackHybrid } from './repack-hybrid.mjs';
 import { scoreDictionaryWorkspace } from './score-dictionary-build.mjs';
-import { BASE_GROUP_FILES, GROUP_INDEX_FILES, prepareDocumentRepack, repackDocumentGroups } from './repack-document-groups.mjs';
+import { BASE_GROUP_FILES, GROUP_INDEX_FILES, DOCUMENT_LENGTH_FILE, prepareDocumentRepack, repackDocumentGroups } from './repack-document-groups.mjs';
 
 const CHUNK_BYTES = 65536;
 const jsonBytes = value => Buffer.from(JSON.stringify(value) + '\n');
@@ -66,9 +66,12 @@ async function upload(directory, names, pins, generation, sink, check) {
 
 export async function buildFullTextIndexRuntime(input, options, output) {
   const { generation, scratchDirectory, getId, getFields, analyzer = defaultAnalyzer,
-    runBytes = 8 * 1024 * 1024, mergeFanIn = 32, scoreDictionaryBytes = 64 * 1024 * 1024, signal } = options;
+    runBytes = 8 * 1024 * 1024, mergeFanIn = 32, scoreDictionaryBytes = 64 * 1024 * 1024,
+    persistDocumentLengths = false, signal } = options;
   const check = () => signal?.throwIfAborted();
   check();
+  if (typeof persistDocumentLengths !== 'boolean')
+    throw new TypeError('persistDocumentLengths must be a boolean');
   if (!Number.isSafeInteger(scoreDictionaryBytes) || scoreDictionaryBytes < 0)
     throw new RangeError('scoreDictionaryBytes must be a nonnegative safe integer');
   await mkdir(scratchDirectory, { recursive: true }); check();
@@ -113,10 +116,11 @@ export async function buildFullTextIndexRuntime(input, options, output) {
     const plan = await prepareDocumentRepack({ sourceManifestBytes, baseManifestBytes, baseProofBytes,
       inputPins: { sourceManifest: sourcePin, baseManifest: pin(baseManifestBytes), baseProof: pin(baseProofBytes) },
       store: hybridStore, limits: documentLimits, check });
-    const names = plan.mode === 'groups' ? GROUP_INDEX_FILES : BASE_GROUP_FILES;
+    const names = plan.mode === 'groups'
+      ? (persistDocumentLengths ? [...GROUP_INDEX_FILES, DOCUMENT_LENGTH_FILE] : GROUP_INDEX_FILES) : BASE_GROUP_FILES;
     scratchSink = new ScratchSink(finalDirectory, names);
     const converted = await repackDocumentGroups({ plan, store: hybridStore, sink: scratchSink,
-      limits: documentLimits, check });
+      limits: documentLimits, persistDocumentLengths, check });
     scratchSink.finish(); scratchSink = undefined; hybridStore.close(); hybridStore = undefined;
     await rm(hybridDirectory, { recursive: true }); check();
     await upload(finalDirectory, names, converted.report.files, generation, output, check);
