@@ -49,6 +49,10 @@ export async function prepareDenseDocumentLengths({
       temporary = new Bytes(store, compactManifest, cache);
       const pageCount = Math.ceil(documents * DOCUMENT_BYTES / PAGE_BYTES);
       for (let number = 0; number < pageCount; number++) {
+        // An in-memory store may settle every read in the microtask queue.
+        // Let external cancellation run before the next bounded page batch.
+        if (number > 0 && number % 64 === 0)
+          await new Promise(resolve => setImmediate(resolve));
         check();
         const page = await temporary.documentPage(number, stats);
         check();

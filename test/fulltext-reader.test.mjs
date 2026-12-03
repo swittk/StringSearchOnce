@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FullTextReader, createFullTextAnalyzer } from '../dist/fulltext.js';
+import { FullTextReader, buildFullTextIndex, createFullTextAnalyzer } from '../dist/fulltext.js';
 import { buildIndex } from '../src/fulltext/runtime/index.mjs';
 import { writePagedIndex, memoryStore, sha256 } from './helpers/fulltext-fixtures.mjs';
 import { pagedFiles } from '../src/fulltext/runtime/paged-build.mjs';
@@ -333,6 +333,31 @@ test('opening cancellation waits for the caller read and preserves its exact rea
   try {
     assert((await reader.search(query(sources(rows), { mode: 'or' }))).results.length > 0);
   } finally { reader.clear(); }
+});
+
+test('opening an immediately resolving memory store yields to external cancellation', { timeout: 10000 }, async () => {
+  const count = 64 * 512 + 1, output = collectingSink(GROUP_INDEX_FILES);
+  async function* documents() {
+    for (let ordinal = 0; ordinal < count; ordinal++)
+      yield { id: String(ordinal).padStart(5, '0'), title: 'alpha', body: '' };
+  }
+  const manifest = await buildFullTextIndex(documents(), {
+    generation: 'memory-opening-cancellation', scratchDirectory: scratch,
+    getId: row => row.id, getFields: row => [row.title, row.body],
+  }, {
+    async write(_generation, name, _offset, bytes) { output.write(name, bytes); },
+  });
+  const store = byteStore({ manifest, files: output.files() }), controller = new AbortController();
+  const reason = Symbol('cancel memory-backed opening');
+  const immediate = setImmediate(() => controller.abort(reason));
+  try {
+    await rejectsSame(FullTextReader.open(manifest, store, { signal: controller.signal }), reason);
+  } finally { clearImmediate(immediate); }
+  let documentPages = 0;
+  for (const call of store.calls)
+    if (call.stream === 'document-groups.pages' && call.offset >= 64) documentPages++;
+  assert(documentPages > 0 && documentPages < Math.ceil(count / 512),
+    'Cancellation must interrupt preparation after progress and before completion');
 });
 
 test('opening read errors leave the caller store available for another reader', async () => {
