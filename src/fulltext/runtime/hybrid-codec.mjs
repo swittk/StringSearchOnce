@@ -137,7 +137,10 @@ export function readIntegers(bytes, cursor, count, target, offset = 0, stride = 
 function headArrays(scratch, count) {
   if (!scratch.docs || scratch.docs.length < count) scratch.docs = new Uint32Array(count);
   if (!scratch.counts || scratch.counts.length < count * 2) scratch.counts = new Uint32Array(count * 2);
-  return { docs: scratch.docs.subarray(0, count), counts: scratch.counts.subarray(0, count * 2) };
+  return {
+    docs: scratch.docs.length === count ? scratch.docs : scratch.docs.subarray(0, count),
+    counts: scratch.counts.length === count * 2 ? scratch.counts : scratch.counts.subarray(0, count * 2),
+  };
 }
 export function chargeHybridScratch(scratch) {
   scratch.charge = scratch.docs.byteLength + scratch.counts.byteLength +
