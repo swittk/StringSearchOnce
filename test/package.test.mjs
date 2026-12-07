@@ -113,8 +113,9 @@ const reader = await FullTextReader.open(manifest,{
     return bytes;
   }
 });
-if (openingReads.length !== 1 || openingReads[0].name !== 'document-lengths.u16' ||
-    openingReads[0].length !== 4) throw Error('Packed reader did not use persisted lengths');
+if (openingReads.length !== 2 || openingReads[0].name !== 'document-lengths.u16' ||
+    openingReads[0].length !== 4 || openingReads[1].name !== 'document-lengths.packed' ||
+    openingReads[1].length !== 32) throw Error('Packed reader did not use persisted lengths and validate the fallback header');
 try {
   const page = await reader.search({
     text:'blue desk',mode:'phrase',getId,getFields,

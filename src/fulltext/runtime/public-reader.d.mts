@@ -1,6 +1,6 @@
 import type { Buffer } from 'node:buffer';
 import type {
-  FullTextAnalyzer, FullTextLayoutManifest, FullTextSearchOptions,
+  FullTextAnalyzer, FullTextFilePin, FullTextLayoutManifest, FullTextSearchOptions,
   FullTextSearchStats, FullTextSourceManifest,
 } from '../../fulltext';
 
@@ -54,4 +54,45 @@ export class DocumentGroupTextReader {
     complete: true;
     stats: FullTextSearchStats;
   }>;
+}
+
+export type PackedDocumentLengthOwner = {
+  ensureHeader(stats?: Record<string, number>): Promise<void>;
+  readPage(pageNumber: number, stats?: FullTextSearchStats): Promise<{
+    firstOrdinal: number;
+    lengths: Buffer | null;
+  }>;
+  readFullLength(lengths: Buffer | null, ordinal: number): number;
+  clear(): void;
+  close(): void;
+};
+
+export type PackedDocumentLengthOptions = {
+  store: InternalByteStore;
+  pin: FullTextFilePin;
+  documents: number;
+  cache: PageCache;
+  denseLengths?: DenseDocumentLengthOwner;
+  check?: () => void;
+  file?: string;
+};
+
+export function createPackedDocumentLengthOwner(
+  options: PackedDocumentLengthOptions
+): PackedDocumentLengthOwner;
+
+export function openPackedDocumentLengthOwner(
+  options: PackedDocumentLengthOptions
+): Promise<PackedDocumentLengthOwner>;
+
+export class RemappedDocumentTextReader extends DocumentGroupTextReader {
+  constructor(
+    source: FullTextSourceManifest, store: InternalByteStore,
+    options: {
+      compactManifest: FullTextLayoutManifest;
+      cache: PageCache;
+      denseLengths?: DenseDocumentLengthOwner;
+      documentLengths: PackedDocumentLengthOwner;
+    }
+  );
 }

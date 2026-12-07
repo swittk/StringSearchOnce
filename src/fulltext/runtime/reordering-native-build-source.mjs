@@ -1,0 +1,161 @@
+import { createHash } from 'node:crypto';
+import { inflateRawSync } from 'node:zlib';
+import { visitNativeTerms } from './reordering-build-source.mjs';
+
+const assert = (ok, message) => { if (!ok) throw new Error(message); };
+const hash = () => createHash('sha256');
+
+/** Current native posting input. The graph and encoder consume each borrowed
+ * descriptor/block before the next read of that owner. Term callbacks may await;
+ * visitNativeTerms retains their lexicon page until the returned Promise settles. */
+export class NativeReorderingSource {
+  constructor(inputs, source, proof, expected, limits, check) {
+    this.inputs = inputs; this.source = source; this.proof = proof;
+    this.expected = expected; this.limits = limits; this.check = check;
+    assert(source.identityEncoding === 'json-string-v1' && source.positions === true &&
+      source.documents === expected.documents && source.vocabulary === expected.vocabulary &&
+      source.blocks === expected.blocks && inputs.sizes.nativeLexicon === source.lexiconPages * 8192 &&
+      inputs.sizes.nativeBlocks === source.blocks * 48 &&
+      inputs.sizes.nativePostings === proof.sourceFiles['postings.bin'].bytes &&
+      inputs.sizes.nativeTerms === source.termBytes &&
+      inputs.sizes.nativeDocuments === source.documents * 16 &&
+      inputs.sizes.nativeIdentities === expected.identityBytes,
+      'Native reordering source topology differs');
+    assert(limits.maximumInputRawBytes > 0 &&
+      limits.maximumInputGroupBytes <= inputs.maximumReadBytes,
+      'Native decoding bounds exceed admitted reads');
+    this.headScratch = { docs: new Uint32Array(256), counts: new Uint32Array(512),
+      offsets: new Uint32Array(513),
+      points: new Uint32Array(Math.min(256 * expected.maximumDocumentLength, limits.maximumInputRawBytes)) };
+    this.passes = [];
+    this.reset();
+  }
+  reset() {
+    this.descriptors = 0; this.postingEnd = 0; this.descriptorRows = 0;
+    this.decodedBlocks = 0; this.decodedRows = 0; this.decodedPositions = 0;
+    this.decodedEnd = 0; this.maximumRawBytes = 0; this.maximumCompressedBytes = 0;
+    this.descriptorHash = hash(); this.postingHash = hash(); this.literalHash = hash();
+    this.completed = false;
+  }
+  visitTerms(visit) { return visitNativeTerms(this, visit); }
+  descriptor(ordinal) {
+    assert(ordinal === this.descriptors, 'Native descriptor traversal differs');
+    if (ordinal % 128 === 0) this.check();
+    const row = this.inputs.read('nativeBlocks', ordinal * 48, 48);
+    const offset = row.readDoubleLE(8), bytes = row.readUInt32LE(16);
+    const count = row.readUInt32LE(20), rawBytes = row.readUInt32LE(36), maximum = row.readDoubleLE(40);
+    assert(offset === this.postingEnd && bytes > 0 && bytes <= this.limits.maximumInputGroupBytes &&
+      offset + bytes <= this.inputs.sizes.nativePostings &&
+      rawBytes > 0 && rawBytes <= this.limits.maximumInputRawBytes &&
+      count > 0 && count <= 256 && row.readUInt32LE(0) <= row.readUInt32LE(4) &&
+      row.readUInt32LE(4) < this.source.documents && Number.isFinite(maximum) && maximum >= 0,
+      'Native descriptor extent differs');
+    this.descriptorHash.update(row); this.literalHash.update(row.subarray(40, 48));
+    this.postingEnd += bytes; this.descriptorRows += count; this.descriptors++;
+    return row;
+  }
+  block(descriptor, positions) {
+    this.check();
+    const offset = descriptor.readDoubleLE(8), bytes = descriptor.readUInt32LE(16);
+    const rawBytes = descriptor.readUInt32LE(36);
+    const stored = this.inputs.read('nativePostings', offset, bytes);
+    if (this.postingHash) {
+      if (offset === this.decodedEnd) {
+        this.postingHash.update(stored); this.decodedEnd += bytes;
+      } else this.postingHash = undefined;
+    }
+    const inflated = inflateRawSync(stored, { info: true, maxOutputLength: rawBytes,
+      chunkSize: Math.max(64, rawBytes + 1) });
+    assert(inflated.buffer.length === rawBytes && inflated.engine.bytesWritten === bytes,
+      'Native posting inflation extent differs');
+    this.check();
+    const raw = inflated.buffer, scratch = this.headScratch;
+    let at = 0;
+    const integer = () => {
+      let value = 0, scale = 1;
+      for (let word = 0; word < 5; word++) {
+        assert(at < raw.length, 'Truncated native posting integer');
+        const byte = raw[at++];
+        assert(word < 4 || byte <= 15, 'Native posting integer exceeds uint32');
+        value += (byte & 127) * scale;
+        if (!(byte & 128)) return value;
+        scale *= 128;
+      }
+      throw new Error('Unterminated native posting integer');
+    };
+    const count = integer();
+    assert(count > 0 && count <= 256 && count === descriptor.readUInt32LE(20),
+      'Native posting row count differs');
+    let document = 0, points = 0;
+    for (let row = 0; row < count; row++) {
+      const gap = integer();
+      assert(!row || gap > 0, 'Native posting documents do not increase');
+      document += gap;
+      assert(document < this.source.documents, 'Native posting document outside generation');
+      scratch.docs[row] = document;
+      for (let field = 0; field < 2; field++) {
+        const index = row * 2 + field, frequency = integer();
+        scratch.counts[index] = frequency; scratch.offsets[index] = points;
+        assert(frequency <= raw.length - at && points + frequency <= scratch.points.length,
+          'Native posting positions exceed bounded scratch');
+        let point = 0;
+        // Native positions are interleaved with counts even in graph-only mode.
+        for (let i = 0; i < frequency; i++) {
+          const delta = integer();
+          assert(!i || delta > 0, 'Native posting positions do not increase');
+          point += delta;
+          assert(point <= 0xffffffff, 'Native posting position exceeds uint32');
+          if (positions) scratch.points[points] = point;
+          points++;
+        }
+      }
+      assert(scratch.counts[row * 2] || scratch.counts[row * 2 + 1], 'Empty native posting');
+    }
+    assert(at === raw.length && scratch.docs[0] === descriptor.readUInt32LE(0) &&
+      document === descriptor.readUInt32LE(4), 'Native posting decoded extent differs');
+    scratch.offsets[count * 2] = points;
+    this.decodedBlocks++; this.decodedRows += count; this.decodedPositions += points;
+    this.maximumRawBytes = Math.max(this.maximumRawBytes, rawBytes);
+    this.maximumCompressedBytes = Math.max(this.maximumCompressedBytes, bytes);
+    this.check();
+    return { docs: scratch.docs.subarray(0, count), counts: scratch.counts.subarray(0, count * 2),
+      offsets: positions ? scratch.offsets.subarray(0, count * 2 + 1) : undefined,
+      points: positions ? scratch.points.subarray(0, points) : undefined };
+  }
+  complete() {
+    assert(this.descriptors === this.source.blocks && this.descriptorRows === this.expected.postingRows &&
+      this.postingEnd === this.inputs.sizes.nativePostings,
+      'Native descriptor coverage has unreferenced rows or bytes');
+    const descriptorSha256 = this.descriptorHash.digest('hex');
+    assert(descriptorSha256 === this.proof.sourceFiles['blocks.bin'].sha256,
+      'Native descriptor literal projection differs');
+    const full = this.decodedBlocks === this.source.blocks;
+    let postingSha256;
+    if (full) {
+      assert(this.postingHash && this.decodedEnd === this.inputs.sizes.nativePostings &&
+        this.decodedRows === this.expected.postingRows && this.decodedPositions === this.expected.positions,
+        'Native full decoded projection differs');
+      postingSha256 = this.postingHash.digest('hex');
+      assert(postingSha256 === this.proof.sourceFiles['postings.bin'].sha256,
+        'Native posting literal projection differs');
+    }
+    this.passes.push({ descriptors: this.descriptors, descriptorRows: this.descriptorRows,
+      compressedExtentBytes: this.postingEnd, descriptorSha256,
+      literalBlockScoresSha256: this.literalHash.digest('hex'), fullDecodedProjection: full,
+      decodedBlocks: this.decodedBlocks, decodedRows: this.decodedRows, decodedPositions: this.decodedPositions,
+      ...(full ? { postingSha256 } : {}),
+      maximumRawBytes: this.maximumRawBytes, maximumCompressedBytes: this.maximumCompressedBytes });
+    this.descriptorHash = this.postingHash = this.literalHash = undefined;
+    this.completed = true;
+  }
+  snapshot() {
+    return { format: 'native-deflate-posting-48-v1', passes: this.passes,
+      current: { descriptors: this.descriptors, compressedExtentBytes: this.postingEnd,
+        decodedBlocks: this.decodedBlocks, decodedRows: this.decodedRows,
+        decodedPositions: this.decodedPositions, complete: this.completed },
+      positionScratchBytes: this.headScratch?.points.byteLength ?? 0 };
+  }
+  close() {
+    this.headScratch = this.descriptorHash = this.postingHash = this.literalHash = undefined;
+  }
+}

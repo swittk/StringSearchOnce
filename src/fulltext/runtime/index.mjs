@@ -150,9 +150,18 @@ export function scoreTerm(counts, weights, length, average, df, total) {
   for (let field = 0; field < counts.length; field++) tf += counts[field] * weights[field];
   return scoreFrequency(tf, length, average, df, total);
 }
+export function inverseDocumentFrequency(df, total) {
+  return Math.log1p((total - df + 0.5) / (df + 0.5));
+}
+export function lengthNormalization(length, average) {
+  return 1.2 * (0.25 + 0.75 * length / (average || 1));
+}
+export function scorePreparedFrequency(tf, idf, normalization) {
+  // Keep the two numerator multiplications in their original order.
+  return idf * tf * 2.2 / (tf + normalization);
+}
 export function scoreFrequency(tf, length, average, df, total) {
-  const idf = Math.log1p((total - df + 0.5) / (df + 0.5));
-  return idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * length / (average || 1)));
+  return scorePreparedFrequency(tf, inverseDocumentFrequency(df, total), lengthNormalization(length, average));
 }
 export class TextReader {
   constructor(index, store = memoryStore(index.pages), { cacheBytes = 4 * 1024 * 1024 } = {}) {

@@ -74,12 +74,12 @@ function actualPins(manifest) {
   const pins = { 'metadata.pages': layout.payload, 'metadata.offsets': layout.directory,
     'postings.heads': layout.streams.heads, 'postings.positions': layout.streams.positions,
     'scores.bin': layout.scores.file };
-  if (layout.format === 'hybrid-document-groups-v1') {
-    pins['document-groups.offsets'] = layout.documentGroups.directory;
-    pins['document-groups.pages'] = layout.documentGroups.payload;
-    pins['identity-overflow.offsets'] = layout.documentGroups.overflowDirectory;
-    pins['identity-overflow.pages'] = layout.documentGroups.overflowPayload;
-  }
+  const documents = layout.remappedDocuments;
+  pins['document-identities.offsets'] = documents.directory;
+  pins['document-identities.pages'] = documents.payload;
+  pins['document-permutation.bin'] = documents.permutation;
+  pins['document-lengths.packed'] = documents.lengths.file;
+  if (layout.documentLengths) pins['document-lengths.u16'] = layout.documentLengths.file;
   return pins;
 }
 
@@ -94,6 +94,7 @@ test('async generic generation preserves exact ranked positional results and awa
     const store = memory();
     const manifest = await buildFullTextIndex(source(rows), options(parent, generation, { scoreDictionaryBytes }), store);
     const files = store.finish(generation), pins = actualPins(manifest);
+    assert.deepEqual([...files.keys()].sort(), Object.keys(pins).sort());
     for (const [name, expected] of Object.entries(pins)) {
       const bytes = files.get(name);
       assert.equal(bytes.length, expected.bytes);
@@ -187,4 +188,135 @@ test('concurrent builds own distinct scratch children and preserve empty streams
     assert.equal(result.results.length, i);
   }
   await assertScratch(parent);
+});
+
+
+test('position transport and optional length preparation preserve a pinned bigram analyzer', async t => {
+  const parent = await scratch(t), rows = fixture().slice(0, 24).concat(fixture().slice(-5));
+  const analyzer = createFullTextAnalyzer('character-bigram');
+  const byId = new Map(rows.map(row => [row.key, row]));
+  const oracleRows = rows.map(row => ({ id: row.key, title: row.lines[0], body: row.lines[1] }));
+  const oracleById = new Map(oracleRows.map(row => [row.id, row]));
+  const reference = new TextReader(buildIndex(oracleRows, { positions: true, analyzer }));
+  t.after(() => reference.clear());
+  const scoreBits = value => { const bytes = Buffer.alloc(8); bytes.writeDoubleLE(value); return bytes.toString('hex'); };
+  for (const persistDocumentLengths of [false, true]) for (const compressPositions of [false, true]) {
+    const generation = 'matrix-' + Number(persistDocumentLengths) + '-' + Number(compressPositions), store = memory();
+    const manifest = await buildFullTextIndex(source(rows), options(parent, generation,
+      { analyzer, persistDocumentLengths, compressPositions }), store);
+    const files = store.finish(generation), pins = actualPins(manifest);
+    assert.deepEqual([...files.keys()].sort(), Object.keys(pins).sort());
+    for (const [name, pin] of Object.entries(pins)) {
+      assert.equal(files.get(name).length, pin.bytes);
+      assert.equal(createHash('sha256').update(files.get(name)).digest('hex'), pin.sha256);
+    }
+    assert.equal(files.size, persistDocumentLengths ? 10 : 9);
+    assert.equal(Boolean(manifest.layout.documentLengths), persistDocumentLengths);
+    assert.equal(Boolean(manifest.layout.positionPages), compressPositions);
+    const reader = await FullTextReader.open(manifest, store); t.after(() => reader.clear());
+    for (const [text, mode] of [['alpha beta', 'or'], ['alpha beta', 'and'],
+      ['alpha beta', 'phrase'], ['alpha beta', 'near'], ['青い', 'or'], ['ภาษา', 'near']]) {
+      const request = { text, mode, slop: 2, limit: 7, weights: [2, 0.5] };
+      const expected = await reference.search({ ...request, fetchSources: async ids => ids.map(id => oracleById.get(id)) });
+      const actual = await reader.search({ ...request, getId, getFields,
+        fetchSources: async ids => ids.map(id => byId.get(id)) });
+      assert.deepEqual(actual.results.map(hit => ({ id: hit.object.key, bits: scoreBits(hit.score) })),
+        expected.results.map(hit => ({ id: hit.id, bits: scoreBits(hit.score) })));
+      for (const hit of actual.results) assert.strictEqual(hit.object, byId.get(hit.object.key));
+    }
+    await assertScratch(parent);
+  }
+});
+
+test('default BP reordering preserves tied identity order through a nontrivial permutation', async t => {
+  const parent = await scratch(t), rows = [];
+  for (let ordinal = 8191; ordinal >= 0; ordinal--) {
+    const term = ordinal < 3072 || ordinal >= 7168 ? 'alpha' : 'beta';
+    rows.push({ key: 'id-' + String(ordinal).padStart(5, '0'), lines: [term + ' anchor', term + ' tail'] });
+  }
+  const store = memory(), generation = 'bp-moved';
+  const manifest = await buildFullTextIndex(source(rows), options(parent, generation, { runBytes: 1024 * 1024 }), store);
+  const files = store.finish(generation), map = manifest.layout.remappedDocuments;
+  const { unpackOrdinal } = await import('../src/fulltext/runtime/compact-original-identities.mjs');
+  const packed = files.get('document-permutation.bin').subarray(map.headerBytes);
+  let moved = 0;
+  for (let row = 0; row < rows.length; row++) moved += Number(unpackOrdinal(packed, row, map.ordinalBits) !== row);
+  assert(moved > 0, 'Fixture must exercise the real default BP graph and permutation');
+  const byId = new Map(rows.map(row => [row.key, row]));
+  const oracleRows = rows.map(row => ({ id: row.key, title: row.lines[0], body: row.lines[1] }));
+  const oracleById = new Map(oracleRows.map(row => [row.id, row]));
+  const reference = new TextReader(buildIndex(oracleRows, { positions: true }));
+  const reader = new FullTextReader(manifest, store);
+  t.after(() => { reader.clear(); reference.clear(); });
+  for (const [text, mode] of [['alpha', 'or'], ['beta', 'and'], ['alpha anchor', 'phrase'],
+    ['beta tail', 'near'], ['alpha beta', 'or']]) {
+    const request = { text, mode, slop: 1, weights: [1.5, 0.25], limit: 19 };
+    const expected = await reference.search({ ...request, fetchSources: async ids => ids.map(id => oracleById.get(id)) });
+    const actual = await reader.search({ ...request, getId, getFields,
+      fetchSources: async ids => ids.map(id => byId.get(id)) });
+    assert.deepEqual(actual.results.map(hit => ({ id: hit.object.key, score: hit.score })), expected.results);
+    for (const hit of actual.results) assert.strictEqual(hit.object, byId.get(hit.object.key));
+  }
+  await assertScratch(parent);
+});
+
+test('reordering workspace exhaustion and arbitrary abort reasons clean only the owned build', async t => {
+  const parent = await scratch(t), rows = fixture().slice(0, 8), store = memory();
+  const previous = await buildFullTextIndex(source(rows), options(parent, 'retained'), store);
+  store.finish('retained');
+  await assert.rejects(buildFullTextIndex(source(rows), options(parent, 'small-workspace',
+    { reorderingBytes: 1 }), store), /Reordering component budget exceeded/);
+  await assertScratch(parent);
+  const reason = Object.freeze({ code: 'caller-canceled' }), controller = new AbortController();
+  await assert.rejects(buildFullTextIndex(source(rows), options(parent, 'abort-value',
+    { signal: controller.signal }), { async write() { await nextTurn(); controller.abort(reason); } }),
+  error => error === reason);
+  await assertScratch(parent);
+  const reader = new FullTextReader(previous, store); t.after(() => reader.clear());
+  const byId = new Map(rows.map(row => [row.key, row]));
+  const result = await reader.search({ text: 'alpha', getId, getFields,
+    fetchSources: async ids => ids.map(id => byId.get(id)) });
+  assert(result.results.length > 0);
+});
+
+
+test('BP graph and partition turns deliver timer aborts and release their workspace', async () => {
+  const { BPPermutation } = await import('../src/fulltext/runtime/bp-permutation-build.mjs');
+  const { ReorderingBudget } = await import('../src/fulltext/runtime/reordering-build-budget.mjs');
+  const documents = 65536, blocks = documents / 256;
+  for (const phase of ['graph', 'partition']) {
+    const controller = new AbortController(), reason = Object.freeze({ phase });
+    const budget = new ReorderingBudget(8 * 1024 * 1024);
+    const ordering = new BPPermutation(documents, documents, budget, () => controller.signal.throwIfAborted());
+    const borrowed = new Uint32Array(256);
+    let blockReads = 0, scheduled = false;
+    const input = {
+      descriptors: 0,
+      reset() { this.descriptors = 0; },
+      async visitTerms(visit) { await visit(0, documents, 0, blocks); },
+      descriptor(ordinal) { assert.equal(ordinal, this.descriptors++); return ordinal; },
+      block(ordinal) {
+        for (let row = 0; row < borrowed.length; row++) borrowed[row] = ordinal * 256 + row;
+        blockReads++;
+        if (phase === 'graph' && !scheduled) {
+          scheduled = true; setImmediate(() => controller.abort(reason));
+        }
+        return { docs: borrowed };
+      },
+      complete() { assert.equal(this.descriptors, blocks); },
+    };
+    try {
+      if (phase === 'graph')
+        await assert.rejects(ordering.build(input), error => error === reason);
+      else {
+        await ordering.build(input);
+        setImmediate(() => controller.abort(reason));
+        await assert.rejects(ordering.finish(), error => error === reason);
+      }
+      assert(blockReads > 0);
+      assert.equal(controller.signal.aborted, true);
+    } finally { ordering.close(); }
+    assert.equal(budget.snapshot().activeBytes, 0);
+    assert.equal(budget.snapshot().activeOwners, 0);
+  }
 });

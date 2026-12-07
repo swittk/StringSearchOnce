@@ -2,7 +2,7 @@ import { PageCache, PagedBytes, PAGE_BYTES } from './paged-storage.mjs';
 import { SynchronousMetadataInflater } from './synchronous-metadata-inflater.mjs';
 import { ResidentHybridBytes } from './resident-score-dictionary.mjs';
 import { HybridMetadata } from './hybrid-storage.mjs';
-import { DOCUMENT_GROUP_FORMAT, DOCUMENT_GROUP_FILES, DOCUMENT_FRAME_PREFIX_BYTES, validateDocumentManifest,
+import { DOCUMENT_GROUP_FORMAT, DOCUMENT_GROUP_FILES, DOCUMENT_FRAME_PREFIX_BYTES, validateDocumentManifest, isDocumentGroupFormat,
   validateDocumentHeader, readDocumentSlot, inflateDocumentPage, materializeDocumentGroup,
   groupRows, documentLength, identityStart, identityLength, inlineIdentity, assert, safe } from './document-groups-codec.mjs';
 
@@ -46,7 +46,8 @@ export class DocumentGroupBytes extends ResidentHybridBytes {
       compatibilityAllocations: 0, compatibilityBackingBytes: 0,
     };
   }
-  get format() { return DOCUMENT_GROUP_FORMAT; }
+  get format() { return this.manifest?.format ?? DOCUMENT_GROUP_FORMAT; }
+  acceptsFormat(format) { return isDocumentGroupFormat(format); }
   directFile(file) { return DOCUMENT_GROUP_FILES.includes(file) || super.directFile(file); }
   clear() {
     super.clear(); this.headerEpoch = -1; this.headerCacheEpoch = -1;

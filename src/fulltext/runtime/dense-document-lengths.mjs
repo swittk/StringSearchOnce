@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { CompactBytes } from './compact-storage.mjs';
+import { PackedDocumentLengthDecoder, PACKED_DOCUMENT_LENGTH_ENCODING, PACKED_DOCUMENT_LENGTH_FILE } from './packed-document-lengths-codec.mjs';
 import { PageCache, PAGE_BYTES, DOCUMENT_BYTES } from './paged-storage.mjs';
 
 // A disclosed accounting reserve, not a claim about exact V8 object size.
@@ -11,6 +12,8 @@ const PLANE_ENCODING = 'uint16-le-65535-overflow';
 const PERSISTED_LENGTHS_FILE = 'document-lengths.u16';
 // Match the reconstruction path's 64 pages, or 32,768 document rows.
 const PERSISTED_YIELD_BYTES = 64 * (PAGE_BYTES / DOCUMENT_BYTES) * PLANE_ELEMENT_BYTES;
+// Packed rows use at least one byte; this bounds work to the same row count.
+const PACKED_YIELD_BYTES = PERSISTED_YIELD_BYTES / PLANE_ELEMENT_BYTES;
 
 /**
  * Private uint16 length owner; 65535 means read the original uint32 record.
@@ -45,22 +48,46 @@ export async function prepareDenseDocumentLengths({
   const begin = performance.now(), cpu = process.cpuUsage();
   let plane, temporary, preparedRows = 0, logicalDocumentPages = 0;
   let maximumBorrowedPageBackingBytes = 0, planeSha256 = null;
-  let planeSource, maximumBorrowedLengthRangeBackingBytes = 0;
+  let planeSource, storedPlaneSha256, maximumBorrowedLengthRangeBackingBytes = 0;
   let overflowRows = 0, maximumLength = 0, sourceLengthSum = 0;
   try {
     if (fits) {
-      const persisted = compactManifest.documentLengths;
+      const persisted = compactManifest.documentLengths ?? compactManifest.remappedDocuments?.lengths;
+      const packed = persisted?.encoding === PACKED_DOCUMENT_LENGTH_ENCODING;
       if (persisted !== undefined) {
-        if (persisted.encoding !== PLANE_ENCODING)
+        if (persisted.encoding !== PLANE_ENCODING && !packed)
           throw new Error('Unsupported persisted document-length encoding');
-        if (persisted.file.bytes !== requestedPlaneBytes ||
-            store.sizes[PERSISTED_LENGTHS_FILE] !== requestedPlaneBytes)
+        const file = packed ? PACKED_DOCUMENT_LENGTH_FILE : PERSISTED_LENGTHS_FILE;
+        if ((!packed && persisted.file.bytes !== requestedPlaneBytes) ||
+            store.sizes[file] !== persisted.file.bytes)
           throw new Error('Persisted document-length extent does not match the generation');
         planeSource = 'persisted';
       }
       plane = Buffer.allocUnsafeSlow(requestedPlaneBytes);
       const planeHash = createHash('sha256');
-      if (persisted !== undefined) {
+      if (packed) {
+        const decoder = new PackedDocumentLengthDecoder(plane, documents);
+        const storedHash = createHash('sha256');
+        for (let offset = 0; offset < persisted.file.bytes; offset += PAGE_BYTES) {
+          if (offset > 0 && offset % PACKED_YIELD_BYTES === 0)
+            await new Promise(resolve => setImmediate(resolve));
+          check();
+          const length = Math.min(PAGE_BYTES, persisted.file.bytes - offset);
+          const bytes = await store.read(PACKED_DOCUMENT_LENGTH_FILE, offset, length);
+          check();
+          if (bytes.byteLength !== length) throw new Error('Packed document-length read returned an inexact range');
+          stats.readCalls++; stats.bytes += bytes.byteLength;
+          maximumBorrowedLengthRangeBackingBytes = Math.max(maximumBorrowedLengthRangeBackingBytes, bytes.buffer.byteLength);
+          storedHash.update(bytes); decoder.push(bytes);
+        }
+        const decoded = decoder.finish();
+        preparedRows = decoded.documents; overflowRows = decoded.overflowRows;
+        maximumLength = decoded.maximumLength; sourceLengthSum = decoded.sourceLengthSum;
+        storedPlaneSha256 = storedHash.digest('hex');
+        if (storedPlaneSha256 !== persisted.file.sha256)
+          throw new Error('Persisted document-length SHA-256 mismatch');
+        planeHash.update(plane);
+      } else if (persisted !== undefined) {
         for (let offset = 0; offset < requestedPlaneBytes; offset += PAGE_BYTES) {
           // Immediate-resolving stores must still let external cancellation run
           // after the same row count as the metadata reconstruction path.
@@ -128,7 +155,7 @@ export async function prepareDenseDocumentLengths({
         }
       }
       planeSha256 = planeHash.digest('hex');
-      if (persisted !== undefined && planeSha256 !== persisted.file.sha256)
+      if (persisted !== undefined && !packed && planeSha256 !== persisted.file.sha256)
         throw new Error('Persisted document-length SHA-256 mismatch');
     }
     // Do not retain preparation pages or warm the later query cache.
@@ -144,6 +171,7 @@ export async function prepareDenseDocumentLengths({
     mode: fits ? 'dense' : 'paged', generationIdentity: identity,
     elapsedMs: performance.now() - begin, cpu: process.cpuUsage(cpu),
     preparedRows, logicalDocumentPages, planeSha256,
+    ...(storedPlaneSha256 === undefined ? {} : { storedPlaneSha256 }),
     planeElementBytes: PLANE_ELEMENT_BYTES, overflowSentinel: OVERFLOW_SENTINEL,
     overflowRows, maximumLength,
     sourceLengthSum: fits ? sourceLengthSum : null,

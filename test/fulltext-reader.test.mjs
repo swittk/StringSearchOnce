@@ -6,12 +6,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FullTextReader, buildFullTextIndex, createFullTextAnalyzer } from '../dist/fulltext.js';
 import { buildIndex } from '../src/fulltext/runtime/index.mjs';
-import { writePagedIndex, memoryStore, sha256 } from './helpers/fulltext-fixtures.mjs';
-import { pagedFiles } from '../src/fulltext/runtime/paged-build.mjs';
+import { writePagedIndex, pagedFiles } from './helpers/fulltext-fixtures.mjs';
 import { repackHybrid } from '../src/fulltext/runtime/repack-hybrid.mjs';
 import { prepareDocumentRepack, repackDocumentGroups, BASE_GROUP_FILES, GROUP_INDEX_FILES } from '../src/fulltext/runtime/repack-document-groups.mjs';
 import { DocumentGroupTextReader } from '../src/fulltext/runtime/document-groups-reader.mjs';
 import { PageCache } from '../src/fulltext/runtime/paged-storage.mjs';
+import { memoryStore, sha256 } from './helpers/fulltext-fixtures.mjs';
+import { DocumentGroupTextReader as RuntimeDocumentGroupTextReader } from '../src/fulltext/runtime/document-groups-reader.mjs';
+import { PageCache as RuntimePageCache } from '../src/fulltext/runtime/paged-storage.mjs';
+import { HYBRID_GROUP_ROWS } from '../src/fulltext/runtime/hybrid-descriptors.mjs';
+import { REMAPPED_INDEX_FILES } from '../src/fulltext/runtime/repack-remapped-index.mjs';
 
 const scratch = mkdtempSync(join(tmpdir(), 'sso-public-fulltext-'));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -35,8 +39,8 @@ function collectingSink(names) {
     },
   };
 }
-async function fixture(rows) {
-  const index = buildIndex(rows, { positions: true, chunkRows: 2, analyzer: createFullTextAnalyzer() });
+async function fixture(rows, chunkRows = 2) {
+  const index = buildIndex(rows, { positions: true, chunkRows, analyzer: createFullTextAnalyzer() });
   const directory = join(scratch, String(fixtureNumber++));
   const source = writePagedIndex(index, number => index.pages[number], directory);
   const originals = new Map(pagedFiles.map(name => [name, readFileSync(join(directory, name))]));
@@ -336,7 +340,7 @@ test('opening cancellation waits for the caller read and preserves its exact rea
 });
 
 test('opening an immediately resolving memory store yields to external cancellation', { timeout: 10000 }, async () => {
-  const count = 64 * 512 + 1, output = collectingSink(GROUP_INDEX_FILES);
+  const count = 64 * 512 + 1, output = collectingSink(REMAPPED_INDEX_FILES);
   async function* documents() {
     for (let ordinal = 0; ordinal < count; ordinal++)
       yield { id: String(ordinal).padStart(5, '0'), title: 'alpha', body: '' };
@@ -353,11 +357,10 @@ test('opening an immediately resolving memory store yields to external cancellat
   try {
     await rejectsSame(FullTextReader.open(manifest, store, { signal: controller.signal }), reason);
   } finally { clearImmediate(immediate); }
-  let documentPages = 0;
-  for (const call of store.calls)
-    if (call.stream === 'document-groups.pages' && call.offset >= 64) documentPages++;
-  assert(documentPages > 0 && documentPages < Math.ceil(count / 512),
-    'Cancellation must interrupt preparation after progress and before completion');
+  const lengthReads = store.calls.filter(call => call.stream === 'document-lengths.packed');
+  const readBytes = lengthReads.reduce((sum, call) => sum + call.length, 0);
+  assert(lengthReads.length > 0 && readBytes < manifest.layout.remappedDocuments.lengths.file.bytes,
+    'Cancellation must interrupt packed-length preparation after progress and before completion');
 });
 
 test('opening read errors leave the caller store available for another reader', async () => {
@@ -425,5 +428,235 @@ test('failed length preparation clears its owned cache for abort and read errors
     assert(clearCalls > 0 && retired > 0);
     assert.equal(cache.retained, 0);
     assert.equal(cache.reservedBytes, 0);
+  }
+});
+
+
+test('block windows preserve exact results across membership, descriptor and exhaustion changes', async () => {
+  const crossingRows = [];
+  for (let ordinal = 0; ordinal < 72; ordinal++) {
+    const words = [];
+    if (ordinal % 4 === 0 || ordinal % 4 === 3) words.push('alpha');
+    if (ordinal < 48 && (ordinal % 4 === 1 || ordinal % 4 === 2)) words.push('beta');
+    if (ordinal % 9 === 0) words.push('gamma');
+    const text = words.join(' ');
+    crossingRows.push({ id: 'hit-' + String(72 - ordinal).padStart(3, '0'),
+      title: ordinal % 11 === 0 ? text + ' ' + text : '',
+      body: text + ' context '.repeat(1 + ordinal % 7) });
+  }
+  const coverage = { withinBlockCrossing: false, descriptorChange: false, exhausted: false };
+  for (const chunkRows of [2, 16]) {
+    const data = await fixture(crossingRows, chunkRows);
+    const reader = new FullTextReader(data.manifest, byteStore(data), { pageCacheBytes: 65536 });
+    const candidate = oracle(data), reference = oracle(data), current = sources(crossingRows);
+    for (const ordinal of [0, 17, 33]) current.objects.delete(crossingRows[ordinal].id);
+    current.objects.get(crossingRows[19].id).text = ['revised content', 'no query tokens'];
+    const referenceRows = new Map();
+    for (const object of current.objects.values())
+      referenceRows.set(object.key, { id: object.key, title: object.text[0], body: object.text[1] });
+
+    // Observe the source candidate's window traversal, which is shared with the
+    // package. The separate exhaustive oracle below bypasses window pruning.
+    const activeCursors = [], createCursor = candidate.createCursor.bind(candidate);
+    candidate.createCursor = (...args) => {
+      const cursor = createCursor(...args); activeCursors.push(cursor);
+      for (const operation of ['next', 'seek']) {
+        const advance = cursor[operation].bind(cursor);
+        cursor[operation] = (...values) => {
+          const previous = cursor.meta, from = cursor.doc;
+          let end = Infinity;
+          for (const active of activeCursors) if (active.doc !== Infinity) end = Math.min(end, active.meta.last);
+          const observe = () => {
+            if (cursor.meta !== previous) coverage.descriptorChange = true;
+            if (from !== Infinity && cursor.doc === Infinity) coverage.exhausted = true;
+            if (cursor.meta === previous && from <= end && cursor.doc > end && cursor.doc !== Infinity)
+              coverage.withinBlockCrossing = true;
+          };
+          const pending = advance(...values);
+          if (pending) return pending.then(observe);
+          observe();
+        };
+      }
+      return cursor;
+    };
+    try {
+      for (const weights of [[1, 1], [3, 1], [2, 4]]) for (const sourceBatch of [1, 5]) {
+        const options = { text: 'alpha beta gamma alpha', mode: 'or', limit: 3, weights, sourceBatch };
+        const actual = await reader.search({ ...options, getId: current.getId, getFields: current.getFields,
+          fetchSources: current.fetchSources });
+        activeCursors.length = 0;
+        const observed = await candidate.search({ ...options, algorithm: 'blockmax',
+          getId: current.getId, getFields: current.getFields, fetchSources: current.fetchSources, retainObjects: true });
+        const expected = await reference.search({ ...options, algorithm: 'exhaustive', fetchSources: async ids => {
+          const selected = [];
+          for (const id of ids) if (referenceRows.has(id)) selected.push(referenceRows.get(id));
+          return selected;
+        } });
+        assert.equal(actual.complete, true); assert.equal(observed.complete, true);
+        const expectedIds = expected.results.map(hit => hit.id);
+        assert.deepEqual(actual.results.map(hit => hit.object.key), expectedIds);
+        assert.deepEqual(observed.results.map(hit => hit.id), expectedIds);
+        for (let at = 0; at < actual.results.length; at++) {
+          assert(Object.is(actual.results[at].score, expected.results[at].score));
+          assert(Object.is(observed.results[at].score, expected.results[at].score));
+          assert.strictEqual(actual.results[at].object, current.objects.get(expectedIds[at]));
+          assert.strictEqual(observed.results[at].object, current.objects.get(expectedIds[at]));
+        }
+      }
+    } finally { reader.clear(); candidate.clear(); reference.clear(); }
+  }
+  assert.deepEqual(coverage, { withinBlockCrossing: true, descriptorChange: true, exhausted: true });
+});
+
+function cacheHitStats() {
+  return { cacheHits: 0, readCalls: 0, bytes: 0, metadataPages: 0 };
+}
+function runtimeCacheReader(data, store = memoryStore(data.files)) {
+  return new RuntimeDocumentGroupTextReader(data.manifest.source, store, {
+    compactManifest: data.manifest.layout, cache: new RuntimePageCache(1048576),
+  });
+}
+
+test('cached compact pages and hybrid descriptors complete synchronously with owned views', async () => {
+  const data = await fixture(rows), reader = runtimeCacheReader(data), stats = cacheHitStats();
+  try {
+    const term = await reader.metadata.term('alpha', stats);
+    assert(term.blocks > 1);
+    reader.clear();
+    const pending = reader.metadata.block(term.firstBlock, stats);
+    assert(pending instanceof Promise);
+    const first = await pending;
+    const group = Math.floor(term.firstBlock / HYBRID_GROUP_ROWS);
+    const frame = reader.bytes.page('blocks.bin', group, stats);
+    assert(Buffer.isBuffer(frame));
+    const saved = Buffer.from(frame);
+    const cached = reader.metadata.block(term.firstBlock, stats);
+    assert(!(cached instanceof Promise));
+    assert.deepEqual(cached, first);
+    const cursor = reader.createCursor(term, stats, reader.beginQuery());
+    await cursor.initialize();
+    const advanced = cursor.next();
+    assert.equal(advanced, undefined);
+    assert.equal(cursor.at, 1);
+    assert.deepEqual(cursor.meta, reader.metadata.block(term.firstBlock + 1, stats));
+    assert(stats.cacheHits >= 4);
+    reader.clear();
+    const replacement = reader.bytes.page('blocks.bin', group, stats);
+    assert(replacement instanceof Promise);
+    await replacement;
+    assert.deepEqual(frame, saved);
+    assert.equal(reader.bytes.metadataInflater.snapshot().activeLeases, 0);
+  } finally { reader.clear(); }
+});
+
+test('pending compact fills preserve epochs and release leases before score awaits', { timeout: 10000 }, async () => {
+  // Repeated block scores make the real score dictionary cheaper than literals.
+  // The small general fixture selects literal scores and never reads scores.bin.
+  const data = await fixture([...rows, ...Array.from({ length: 96 }, (_, at) => ({
+    id: 'score-row-' + at, title: 'alpha beta', body: 'gamma alpha',
+  }))]);
+  assert.equal(data.manifest.layout.scores.mode, 'global');
+  for (const stream of ['metadata.pages', 'scores.bin']) {
+    const base = memoryStore(data.files), entered = deferred(), release = deferred();
+    let armed = false, pending;
+    const reader = runtimeCacheReader(data, {
+      sizes: base.sizes,
+      async read(file, offset, length) {
+        if (armed && file === stream) { armed = false; entered.resolve(); await release.promise; }
+        return base.read(file, offset, length);
+      },
+    });
+    const reference = oracle(data), stats = cacheHitStats();
+    try {
+      const term = await reader.metadata.term('alpha', stats);
+      const expected = await reference.metadata.block(term.firstBlock, cacheHitStats());
+      reader.clear(); armed = true;
+      pending = reader.metadata.block(term.firstBlock, stats);
+      assert(pending instanceof Promise);
+      await Promise.race([entered.promise, pending.then(() => {
+        throw new Error('Fixture did not reach the gated ' + stream + ' read');
+      })]);
+      assert.equal(reader.bytes.metadataInflater.snapshot().activeLeases, 0);
+      reader.clear();
+      // A fresh metadata page reuses the reader's current workspace while the
+      // old descriptor's immutable frame and score IDs remain pending.
+      assert(await reader.metadata.term('beta', cacheHitStats()));
+      release.resolve();
+      assert.deepEqual(await pending, expected);
+      const group = Math.floor(term.firstBlock / HYBRID_GROUP_ROWS);
+      const replacement = reader.bytes.page('blocks.bin', group, stats);
+      assert(replacement instanceof Promise, 'A stale completion must not refill the cleared cache');
+      const frame = await replacement, saved = Buffer.from(frame);
+      assert.strictEqual(reader.bytes.page('blocks.bin', group, stats), frame);
+      reader.clear();
+      await reader.metadata.term('alpha', cacheHitStats());
+      assert.deepEqual(frame, saved);
+      assert.equal(reader.bytes.metadataInflater.snapshot().activeLeases, 0);
+    } finally {
+      release.resolve();
+      if (pending instanceof Promise) await pending.catch(() => {});
+      reader.clear(); reference.clear();
+    }
+  }
+});
+
+test('warm cached public searches preserve ALS reentry and cancellation across clear', { timeout: 10000 }, async () => {
+  const data = await fixture(rows), current = sources(rows);
+  const reader = new FullTextReader(data.manifest, byteStore(data), { pageCacheBytes: 1048576 });
+  const context = new AsyncLocalStorage(), entered = deferred(), release = deferred();
+  const options = { mode: 'or', weights: [3, 1], sourceBatch: 1 };
+  let cancelled;
+  try {
+    const expected = await reader.search(query(current, options));
+    const expectedNested = await reader.search(query(current, { ...options, text: 'gamma' }));
+    let nested, reentered = false;
+    const fetchFor = owner => async ids => {
+      assert.equal(context.getStore(), owner);
+      await Promise.resolve();
+      assert.equal(context.getStore(), owner);
+      if (owner === 'outer' && !reentered) {
+        reentered = true;
+        nested = await context.run('nested', () => reader.search(query(current, {
+          ...options, text: 'gamma', fetchSources: fetchFor('nested'),
+        })));
+        assert.equal(context.getStore(), owner);
+      }
+      return current.fetchSources(ids);
+    };
+    const [outer, peer] = await Promise.all([
+      context.run('outer', () => reader.search(query(current, { ...options, fetchSources: fetchFor('outer') }))),
+      context.run('peer', () => reader.search(query(current, { ...options, fetchSources: fetchFor('peer') }))),
+    ]);
+    for (const result of [outer, peer]) {
+      assert.deepEqual(result.results, expected.results);
+      assert(result.stats.compactBlockLookups > 0);
+      assert.equal(result.stats.compactBlockPages ?? 0, 0);
+      for (const hit of result.results) assert.strictEqual(hit.object, current.objects.get(hit.object.key));
+    }
+    assert.deepEqual(nested.results, expectedNested.results);
+    assert.equal(context.getStore(), undefined);
+    const controller = new AbortController(), reason = Symbol('warm query cancellation');
+    cancelled = context.run('cancelled', () => reader.search(query(current, {
+      ...options, signal: controller.signal,
+      fetchSources: async ids => {
+        assert.equal(context.getStore(), 'cancelled');
+        entered.resolve(); await release.promise;
+        assert.equal(context.getStore(), 'cancelled');
+        return current.fetchSources(ids);
+      },
+    })));
+    await entered.promise;
+    reader.clear(); controller.abort(reason);
+    const recovered = await context.run('recovered', () => reader.search(query(current, {
+      ...options, fetchSources: fetchFor('recovered'),
+    })));
+    release.resolve();
+    await rejectsSame(cancelled, reason);
+    assert.deepEqual(recovered.results, expected.results);
+    assert.equal(context.getStore(), undefined);
+  } finally {
+    release.resolve();
+    if (cancelled instanceof Promise) await cancelled.catch(() => {});
+    reader.clear(); context.disable();
   }
 });

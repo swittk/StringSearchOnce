@@ -1,5 +1,7 @@
 import type { FullTextAnalyzer, FullTextManifest } from './fulltext';
-import { buildFullTextIndexRuntime } from './fulltext/runtime/build-index.mjs';
+// The package build supplies a format-matched, independently emitted entry.
+// This declaration introduces no runtime import or initialization.
+declare const __SSO_FULLTEXT_BUILDER_ENTRY__: string;
 
 /** A write settles only after consuming the borrowed bytes. Their backing may
  * be reused afterward. Empty streams receive one empty write. The caller
@@ -21,14 +23,21 @@ export type BuildFullTextOptions<T> = {
   readonly runBytes?: number;
   /** Maximum simultaneous spill inputs, default 32. */
   readonly mergeFanIn?: number;
+  /** Temporary graph and codec workspace budget for document reordering,
+   * default 512 MiB. This is separate from the spill budget and process RSS. */
+  readonly reorderingBytes?: number;
   /** Exact-score dictionary workspace budget, default 64 MiB. If its table
    * cannot fit, existing exact literal score encoding is used. Zero disables
    * dictionary construction. Fixed conversion/read buffers remain. */
   readonly scoreDictionaryBytes?: number;
-  /** Persist a compact length stream for prepared reader opening, default false.
-   * Adds two bytes per document plus manifest metadata when grouped conversion
-   * succeeds. Legacy conversion may omit this optional optimization. */
+  /** Add a uint16 preparation stream for reader opening, default false.
+   * Adds two bytes per document plus its manifest pin. The required packed
+   * full-width length metadata is retained for overflow and paged access. */
   readonly persistDocumentLengths?: boolean;
+  /** Store positions in independent raw-or-DEFLATE 8 KiB pages, default false.
+   * Positions remain lazy for ordinary OR/AND scoring. The complete layout
+   * records the physical file and the original logical position extent. */
+  readonly compressPositions?: boolean;
   readonly signal?: AbortSignal;
 };
 
@@ -40,8 +49,10 @@ export type BuildFullTextOptions<T> = {
  * its size is proportional to the index, not a bounded-disk or RSS guarantee.
  * Cancellation is cooperative at source, merge, conversion and upload boundaries.
  */
-export function buildFullTextIndex<T>(
+export async function buildFullTextIndex<T>(
   input: AsyncIterable<T>, options: BuildFullTextOptions<T>, sink: FullTextByteSink
 ): Promise<FullTextManifest> {
-  return buildFullTextIndexRuntime(input, options, sink);
+  const runtime: typeof import('./fulltext/runtime/build-index.mjs') =
+    await import(__SSO_FULLTEXT_BUILDER_ENTRY__);
+  return runtime.buildFullTextIndexRuntime(input, options, sink);
 }

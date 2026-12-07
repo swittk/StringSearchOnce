@@ -49,7 +49,8 @@ export function readRiceBody(bytes, cursor, count, target, offset, stride) {
   assert(cursor.at < cursor.end, 'Truncated Rice parameter');
   const width = bytes[cursor.at++];
   assert(width <= 31, 'Invalid Rice parameter');
-  const divisor = 2 ** width, maximumQuotient = Math.floor(0xffffffff / divisor);
+  const divisor = 2 ** width, remainderMask = divisor - 1;
+  const maximumQuotient = Math.floor(0xffffffff / divisor);
   let at = cursor.at, used = 0;
   for (let i = 0; i < count; i++) {
     let quotient = 0;
@@ -67,13 +68,18 @@ export function readRiceBody(bytes, cursor, count, target, offset, stride) {
       break;
     }
     assert(quotient <= maximumQuotient, 'Rice quotient exceeds uint32');
-    let low = 0, shift = 0, remaining = width;
-    while (remaining) {
-      assert(at < cursor.end, 'Truncated Rice remainder');
-      const take = Math.min(8 - used, remaining);
-      low += ((bytes[at] >>> used) & ((1 << take) - 1)) * (2 ** shift);
-      used += take; remaining -= take; shift += take;
-      if (used === 8) { used = 0; at++; }
+    let low = 0;
+    if (width) {
+      const bits = used + width;
+      assert(at + ((bits + 7) >>> 3) <= cursor.end, 'Truncated Rice remainder');
+      low = bytes[at] >>> used;
+      if (bits > 8) low |= bytes[at + 1] << (8 - used);
+      if (bits > 16) low |= bytes[at + 2] << (16 - used);
+      if (bits > 24) low |= bytes[at + 3] << (24 - used);
+      if (bits > 32) low |= bytes[at + 4] << (32 - used);
+      // Width is at most 31: the mask removes subsequent codewords and sign bits.
+      low &= remainderMask;
+      at += bits >>> 3; used = bits & 7;
     }
     const value = quotient * divisor + low;
     assert(value <= 0xffffffff, 'Rice value exceeds uint32');

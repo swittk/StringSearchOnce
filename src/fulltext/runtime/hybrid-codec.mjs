@@ -139,9 +139,10 @@ function headArrays(scratch, count) {
   if (!scratch.counts || scratch.counts.length < count * 2) scratch.counts = new Uint32Array(count * 2);
   return { docs: scratch.docs.subarray(0, count), counts: scratch.counts.subarray(0, count * 2) };
 }
-function charge(scratch) {
+export function chargeHybridScratch(scratch) {
   scratch.charge = scratch.docs.byteLength + scratch.counts.byteLength +
-    (scratch.offsets?.byteLength ?? 0) + (scratch.points?.byteLength ?? 0) + 256;
+    (scratch.offsets?.byteLength ?? 0) + (scratch.points?.byteLength ?? 0) + 256 +
+    (scratch.positionWorkspace?.byteLength ?? 0) + (scratch.positionBookkeepingBytes ?? 0);
 }
 
 /** Singleton heads live in their bound descriptor, so this encodes 2..256 rows. */
@@ -197,13 +198,13 @@ export function decodeHead(bytes, first, last, scratch = {}) {
   for (let row = 0; row < count; row++)
     assert(block.counts[row * 2] || block.counts[row * 2 + 1], 'Empty hybrid posting');
   assert(cursor.at === cursor.end, 'Trailing hybrid head bytes');
-  charge(scratch); return block;
+  chargeHybridScratch(scratch); return block;
 }
 export function decodeSingleton(meta, scratch = {}) {
   assert(meta.first === meta.last && (meta.title || meta.body), 'Invalid hybrid singleton');
   const block = headArrays(scratch, 1);
   block.docs[0] = meta.first; block.counts[0] = meta.title; block.counts[1] = meta.body;
-  charge(scratch); return block;
+  chargeHybridScratch(scratch); return block;
 }
 
 export function encodePositions(block) {
@@ -250,6 +251,6 @@ export function decodePositions(bytes, block, scratch) {
     }
   }
   offsets[block.counts.length] = at;
-  block.points = points; block.offsets = offsets; charge(scratch);
+  block.points = points; block.offsets = offsets; chargeHybridScratch(scratch);
   return block;
 }

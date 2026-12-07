@@ -156,5 +156,9 @@ export class ResidentHybridBytes extends HybridBytes {
   resolveScores(frame, ids, stats, epoch, cacheEpoch) {
     return this.residentScores.resolve(frame, ids, stats, epoch, cacheEpoch);
   }
+  get directoryScoreReservationBytes() {
+    return this.residentScores.token || this.manifest.scores.mode !== 'global' ? 0 :
+      this.manifest.scores.file.bytes + RESIDENT_SCORE_BOOKKEEPING_BYTES;
+  }
   residentSnapshot() { return this.residentScores.snapshot(); }
 }

@@ -135,20 +135,28 @@ export class SynchronousInflate {
         }
         if (kind === 3) throw invalid('Reserved DEFLATE block kind');
         let literal = FIXED_LITERAL, distance = FIXED_DISTANCE;
-        let literalMask = 511, distanceMask = 31;
+        let literalBits = 9, distanceBits = 5;
         if (kind === 2) {
           this.dynamic();
           at = this.bitAt; literal = this.literal; distance = this.distance;
-          literalMask = (1 << this.literalBits) - 1;
-          distanceMask = (1 << this.distanceBits) - 1;
+          literalBits = this.literalBits; distanceBits = this.distanceBits;
+        }
+        const literalMask = (1 << literalBits) - 1, distanceMask = (1 << distanceBits) - 1;
+        // A code needs at most 15 bits, so refilling one byte at a time holds
+        // at most 22 bits. Read-ahead stays local and never advances consumption.
+        let inputAt = Math.floor(at / 8), hold = 0, available = 0;
+        if (inputAt < bytes.length) {
+          const used = at % 8;
+          hold = bytes[inputAt++] >>> used; available = 8 - used;
         }
         for (;;) {
-          let offset = Math.floor(at / 8);
-          let window = (bytes[offset] | bytes[offset + 1] << 8 | bytes[offset + 2] << 16) >>> (at % 8);
-          const entry = literal[window & literalMask], width = entry & 15;
+          while (available < literalBits && inputAt < bytes.length) {
+            hold |= bytes[inputAt++] << available; available += 8;
+          }
+          const entry = literal[hold & literalMask], width = entry & 15;
           if (!width) throw invalid('Invalid DEFLATE Huffman symbol');
-          if (at + width > limit) throw invalid('Truncated DEFLATE Huffman symbol');
-          at += width;
+          if (width > available) throw invalid('Truncated DEFLATE Huffman symbol');
+          hold >>>= width; available -= width;
           const symbol = entry >>> 4;
           if (symbol < 256) {
             if (written >= output.length) throw invalid('Decoded page exceeds declared length');
@@ -158,31 +166,35 @@ export class SynchronousInflate {
           if (symbol === 256) break;
           if (symbol > 285) throw invalid('Reserved DEFLATE length symbol');
           const code = symbol - 257, extra = LENGTH_EXTRA[code];
-          if (at + extra > limit) throw invalid('Truncated DEFLATE input');
-          offset = Math.floor(at / 8);
-          window = (bytes[offset] | bytes[offset + 1] << 8 | bytes[offset + 2] << 16) >>> (at % 8);
-          const length = LENGTH_BASE[code] + (window & ((1 << extra) - 1));
-          at += extra;
-          offset = Math.floor(at / 8);
-          window = (bytes[offset] | bytes[offset + 1] << 8 | bytes[offset + 2] << 16) >>> (at % 8);
-          const distanceEntry = distance[window & distanceMask], distanceWidth = distanceEntry & 15;
+          while (available < extra && inputAt < bytes.length) {
+            hold |= bytes[inputAt++] << available; available += 8;
+          }
+          if (extra > available) throw invalid('Truncated DEFLATE input');
+          const length = LENGTH_BASE[code] + (hold & ((1 << extra) - 1));
+          hold >>>= extra; available -= extra;
+          while (available < distanceBits && inputAt < bytes.length) {
+            hold |= bytes[inputAt++] << available; available += 8;
+          }
+          const distanceEntry = distance[hold & distanceMask], distanceWidth = distanceEntry & 15;
           if (!distanceWidth) throw invalid('Invalid DEFLATE Huffman symbol');
-          if (at + distanceWidth > limit) throw invalid('Truncated DEFLATE Huffman symbol');
-          at += distanceWidth;
+          if (distanceWidth > available) throw invalid('Truncated DEFLATE Huffman symbol');
+          hold >>>= distanceWidth; available -= distanceWidth;
           const distanceCode = distanceEntry >>> 4;
           if (distanceCode > 29) throw invalid('Reserved DEFLATE distance symbol');
           const distanceExtra = DISTANCE_EXTRA[distanceCode];
-          if (at + distanceExtra > limit) throw invalid('Truncated DEFLATE input');
-          offset = Math.floor(at / 8);
-          window = (bytes[offset] | bytes[offset + 1] << 8 | bytes[offset + 2] << 16) >>> (at % 8);
-          const back = DISTANCE_BASE[distanceCode] + (window & ((1 << distanceExtra) - 1));
-          at += distanceExtra;
+          while (available < distanceExtra && inputAt < bytes.length) {
+            hold |= bytes[inputAt++] << available; available += 8;
+          }
+          if (distanceExtra > available) throw invalid('Truncated DEFLATE input');
+          const back = DISTANCE_BASE[distanceCode] + (hold & ((1 << distanceExtra) - 1));
+          hold >>>= distanceExtra; available -= distanceExtra;
           if (back > written) throw invalid('DEFLATE distance precedes page output');
           const end = written + length;
           if (end > output.length) throw invalid('Decoded page exceeds declared length');
           // Forward copy preserves matches whose length exceeds their distance.
           while (written < end) { output[written] = output[written - back]; written++; }
         }
+        at = inputAt * 8 - available;
       } while (!final);
       if (written !== output.length) throw invalid('Decoded page differs from declared length');
       if (Math.ceil(at / 8) !== bytes.length) throw invalid('Compressed page has trailing bytes');

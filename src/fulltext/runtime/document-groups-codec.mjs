@@ -1,7 +1,11 @@
+import { BOUNDED_POSITION_FORMAT } from './bounded-position-codec.mjs';
 import { inflateRawSync } from 'node:zlib';
 import { PAGE_BYTES } from './paged-storage.mjs';
 
 export const DOCUMENT_GROUP_FORMAT = 'hybrid-document-groups-v1';
+export function isDocumentGroupFormat(format) {
+  return format === DOCUMENT_GROUP_FORMAT || format === BOUNDED_POSITION_FORMAT;
+}
 export const DOCUMENT_GROUP_ROWS = 512;
 export const DOCUMENT_GROUP_HEADER_BYTES = 64;
 export const DOCUMENT_GROUP_SLOT_BYTES = 32;
@@ -62,7 +66,7 @@ export function validateDocumentHeader(bytes, kind, manifest) {
 }
 export function validateDocumentManifest(manifest, sizes) {
   const m = manifest.documentGroups;
-  assert(manifest.format === DOCUMENT_GROUP_FORMAT && m?.version === 1 &&
+  assert(isDocumentGroupFormat(manifest.format) && m?.version === 1 &&
     m.groupRows === 512 && m.maximumWireBytes === 8192 && m.maximumFrameBytes === 8224,
   'Unexpected document group format');
   safe(m.documents, 'Document count exceeds safe integer');

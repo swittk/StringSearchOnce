@@ -8,6 +8,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildFullTextIndex, FullTextReader, createFullTextAnalyzer } from '../dist/fulltext.js';
 import { prepareDenseDocumentLengths } from '../src/fulltext/runtime/dense-document-lengths.mjs';
 import { createDocumentLengthWriter } from '../src/fulltext/runtime/repack-document-groups.mjs';
+import { encodePackedDocumentLengths, PACKED_DOCUMENT_LENGTH_FILE,
+  PACKED_DOCUMENT_LENGTH_ENCODING } from '../src/fulltext/runtime/packed-document-lengths-codec.mjs';
+import { BOUNDED_POSITION_FORMAT } from '../src/fulltext/runtime/bounded-position-codec.mjs';
 const PLANE = 'document-lengths.u16', ENCODING = 'uint16-le-65535-overflow';
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -107,8 +110,12 @@ test('persisted lengths are opt-in and preserve public build bytes, ranking and 
   const prepared = await FullTextReader.open(data.manifest, store, { pageCacheBytes: 65536 });
   const reference = await FullTextReader.open(ordinary.manifest, legacyStore, { pageCacheBytes: 65536 });
   t.after(() => { prepared.clear(); reference.clear(); });
-  assert(store.calls.length > 0 && store.calls.every(call => call.stream === PLANE));
-  assert(legacyStore.calls.some(call => call.stream === 'document-groups.pages'));
+  assert.deepEqual(store.calls.map(({ stream, offset, length }) => ({ stream, offset, length })), [
+    { stream: PLANE, offset: 0, length: rows.length * 2 },
+    { stream: PACKED_DOCUMENT_LENGTH_FILE, offset: 0, length: 32 },
+  ]);
+  assert(legacyStore.calls.length > 0 &&
+    legacyStore.calls.every(call => call.stream === PACKED_DOCUMENT_LENGTH_FILE));
   assert.deepEqual(prepared.cacheUsage(), { bytes: rows.length * 2 + 256, limit: 65536 });
   for (const mode of ['or', 'and', 'phrase', 'near']) for (const weights of [[3, 1], [1, 1], [2, 4]]) {
     const traces = [[], []], found = [];
@@ -145,45 +152,52 @@ test('persisted length writer encodes uint32 sentinels exactly and bounds its ro
   }
 });
 
-test('persisted loads match reconstructed planes for both layouts and immutable wide views', async () => {
+test('raw preparation matches packed full-width metadata without retaining immutable wide views', async () => {
   const lengths = [0, 1, 65534, 65535, 65536, 0xffffffff];
-  const records = Buffer.alloc(lengths.length * 16), plane = Buffer.from('00000100feffffffffffffff', 'hex');
-  lengths.forEach((length, index) => records.writeUInt32LE(length, index * 16));
-  class Rows {
-    constructor() { this.transport = {}; }
-    async documentPage() { return records; }
-    assertDocumentRows(page, count) { assert.equal(page.length, count * 16); }
-    documentPageBackingBytes(page) { return page.buffer.byteLength; }
-    documentLength(page, at) { return page.readUInt32LE(at); }
-    clear() {}
+  const plane = Buffer.from('00000100feffffffffffffff', 'hex');
+  const packed = encodePackedDocumentLengths(Uint32Array.from(lengths));
+  const manifest = { documents: lengths.length, totalTokens: lengths.reduce((a, b) => a + b, 0) };
+  const layout = { format: BOUNDED_POSITION_FORMAT,
+    payload: { bytes: 0, sha256: hash(Buffer.alloc(0)) },
+    directory: { bytes: 0, sha256: hash(Buffer.alloc(0)) },
+    remappedDocuments: { lengths: { encoding: PACKED_DOCUMENT_LENGTH_ENCODING,
+      file: { bytes: packed.length, sha256: hash(packed) } } } };
+  const extended = { ...layout, documentLengths: {
+    encoding: ENCODING, file: { bytes: plane.length, sha256: hash(plane) } } };
+  const backings = new Map(), originals = new Map();
+  for (const [name, bytes] of [[PLANE, plane], [PACKED_DOCUMENT_LENGTH_FILE, packed]]) {
+    const backing = Buffer.alloc(bytes.length + 8192, 0x5a); bytes.copy(backing, 3);
+    backings.set(name, backing); originals.set(name, Buffer.from(backing));
   }
-  for (const format of ['private-hybrid-fts-postings-5', 'hybrid-document-groups-v1']) {
-    const manifest = { documents: lengths.length, totalTokens: lengths.reduce((a, b) => a + b, 0) };
-    const layout = { format, payload: { bytes: records.length, sha256: hash(records) },
-      directory: { bytes: 16, sha256: hash(Buffer.alloc(16)) } };
-    const extended = { ...layout, documentLengths: { encoding: ENCODING, file: { bytes: plane.length, sha256: hash(plane) } } };
-    const backing = Buffer.alloc(plane.length + 8192, 0x5a); plane.copy(backing, 3);
-    const original = Buffer.from(backing), store = { sizes: { [PLANE]: plane.length },
-      async read(name, offset, length) { assert.equal(name, PLANE); return backing.subarray(3 + offset, 3 + offset + length); } };
-    let reconstructed, loaded;
-    try {
-      reconstructed = await prepareDenseDocumentLengths({ manifest, compactManifest: layout, store, budgetBytes: 65536, Bytes: Rows });
-      loaded = await prepareDenseDocumentLengths({ manifest, compactManifest: extended, store, budgetBytes: 65536, Bytes: Rows });
-      assert.equal(loaded.preparation.planeSha256, reconstructed.preparation.planeSha256);
-      assert.equal(loaded.preparation.planeSource, 'persisted');
-      assert.equal(loaded.preparation.logicalDocumentPages, 0); assert.equal(loaded.preparation.stats.metadataPages, 0);
-      assert.equal(loaded.preparation.overflowRows, 3); assert.equal(loaded.preparation.maximumLength, null);
-      assert.equal(loaded.preparation.sourceLengthSum, null); assert.equal(loaded.preparation.lengthSumMatchesManifest, null);
-      assert.equal(loaded.snapshot().planeBackingBytes, plane.length); assert.equal(loaded.retained, plane.length + 256);
-      assert(loaded.preparation.maximumBorrowedLengthRangeBackingBytes > plane.length);
-      for (let ordinal = 0; ordinal < lengths.length; ordinal++)
-        assert.equal(loaded.readEncodedLength(ordinal), Math.min(lengths[ordinal], 65535));
-      loaded.assertGeneration(manifest, extended, store);
-      assert.throws(() => loaded.assertGeneration({ ...manifest }, extended, store));
-      assert.deepEqual(backing, original);
-    } finally { reconstructed?.close(); loaded?.close(); }
-    assert.equal(loaded.retained, 0);
-  }
+  const store = { sizes: { [PLANE]: plane.length, [PACKED_DOCUMENT_LENGTH_FILE]: packed.length },
+    async read(name, offset, length) { return backings.get(name).subarray(3 + offset, 3 + offset + length); } };
+  let reconstructed, loaded;
+  try {
+    reconstructed = await prepareDenseDocumentLengths({ manifest, compactManifest: layout, store, budgetBytes: 65536 });
+    loaded = await prepareDenseDocumentLengths({ manifest, compactManifest: extended, store, budgetBytes: 65536 });
+    assert.equal(loaded.preparation.planeSha256, reconstructed.preparation.planeSha256);
+    assert.equal(loaded.preparation.planeSource, 'persisted');
+    assert.equal(loaded.preparation.logicalDocumentPages, 0);
+    assert.equal(loaded.preparation.stats.metadataPages, 0);
+    assert.equal(loaded.preparation.overflowRows, 3);
+    assert.equal(loaded.preparation.maximumLength, null);
+    assert.equal(loaded.preparation.sourceLengthSum, null);
+    assert.equal(loaded.preparation.lengthSumMatchesManifest, null);
+    assert.equal(reconstructed.preparation.maximumLength, 0xffffffff);
+    assert.equal(reconstructed.preparation.sourceLengthSum, manifest.totalTokens);
+    assert.equal(reconstructed.preparation.lengthSumMatchesManifest, true);
+    assert.equal(loaded.snapshot().planeBackingBytes, plane.length);
+    assert.equal(loaded.retained, plane.length + 256);
+    assert(loaded.preparation.maximumBorrowedLengthRangeBackingBytes > plane.length);
+    for (let ordinal = 0; ordinal < lengths.length; ordinal++) {
+      assert.equal(loaded.readEncodedLength(ordinal), Math.min(lengths[ordinal], 65535));
+      assert.equal(reconstructed.readEncodedLength(ordinal), loaded.readEncodedLength(ordinal));
+    }
+    loaded.assertGeneration(manifest, extended, store);
+    assert.throws(() => loaded.assertGeneration({ ...manifest }, extended, store));
+    for (const [name, backing] of backings) assert.deepEqual(backing, originals.get(name));
+  } finally { reconstructed?.close(); loaded?.close(); }
+  assert.equal(loaded.retained, 0);
 });
 
 test('persisted corruption and range failures reject opening without closing the caller store', async t => {
@@ -208,7 +222,7 @@ test('persisted corruption and range failures reject opening without closing the
   assert((await reader.search(request(rows))).results.length > 0); assert.equal(store.closed, 0);
 });
 
-test('persisted empty streams and exact budget boundaries retain no-read legacy behavior', async t => {
+test('persisted empty streams and exact budget boundaries retain no-read paged behavior', async t => {
   const parent = await scratch(t);
   for (const values of [[], rows]) {
     const data = await build(parent, values, { persistDocumentLengths: true }), bytes = values.length * 2, store = byteStore(data);
@@ -228,7 +242,7 @@ test('persisted empty streams and exact budget boundaries retain no-read legacy 
     if (!bytes) assert.equal(store.calls.filter(call => call.stream === PLANE).length, 0);
   }
   const fallback = await build(parent, rows, { persistDocumentLengths: true, scoreDictionaryBytes: 0 });
-  assert.equal(fallback.manifest.layout.format, 'hybrid-document-groups-v1');
+  assert.equal(fallback.manifest.layout.format, BOUNDED_POSITION_FORMAT);
   assert.equal(fallback.manifest.layout.scores.mode, 'literal');
   assert.equal(fallback.manifest.layout.documentLengths.encoding, ENCODING); assert(fallback.files.has(PLANE));
   const reader = await FullTextReader.open(fallback.manifest, byteStore(fallback)); t.after(() => reader.clear());

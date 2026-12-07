@@ -66,7 +66,9 @@ export class PageCache {
         this.active.bytes.byteLength + charge > available) {
       if (this.active && !this.active.refs) this.retained -= this.active.bytes.byteLength;
       this.active = undefined;
-      const size = Math.max(bytes.byteLength, Math.min(this.slabBytes, available - charge));
+      // Reservations can shrink the page budget after cache construction.
+      const slabBytes = Math.min(this.slabBytes, Math.floor(available / 4));
+      const size = Math.max(bytes.byteLength, Math.min(slabBytes, available - charge));
       while (this.retained + size + charge > this.maxBytes && this.entries.size) this.remove(this.entries.keys().next().value);
       this.active = { bytes: Buffer.allocUnsafeSlow(size), at: 0, refs: 0 }; this.retained += size;
     }
@@ -149,19 +151,31 @@ export class PagedBytes {
     this.store = store; this.cache = cache; this.scope = String(++nextStore); this.cacheEpoch = 0;
   }
   postingFile(file) { return file === 'postings.bin'; }
-  async page(file, number, stats, epoch = this.cacheEpoch, cacheEpoch = this.cache.epoch) {
-    const key = this.scope + ':' + file + ':' + number;
-    let bytes = this.cache.get(key);
+  page(file, number, stats, epoch = this.cacheEpoch, cacheEpoch = this.cache.epoch) {
+    const key = this.scope + ':' + file + ':' + number, bytes = this.cache.get(key);
     if (bytes) { if (stats) stats.cacheHits++; return bytes; }
+    return this.readDirectPage(file, number, stats, epoch, cacheEpoch, key);
+  }
+  async readDirectPage(file, number, stats, epoch, cacheEpoch, key) {
     const position = number * PAGE_BYTES;
-    bytes = await this.store.read(file, position, Math.min(PAGE_BYTES, this.store.sizes[file] - position));
+    let bytes = await this.store.read(file, position, Math.min(PAGE_BYTES, this.store.sizes[file] - position));
     if (epoch === this.cacheEpoch && cacheEpoch === this.cache.epoch) bytes = this.cache.set(key, bytes) ?? bytes;
     if (stats) { stats.readCalls++; stats.bytes += bytes.length; stats.metadataPages += Number(!this.postingFile(file)); }
     return bytes;
   }
-  async range(file, position, length, stats) {
+  range(file, position, length, stats) {
     const page = Math.floor(position / PAGE_BYTES), offset = position % PAGE_BYTES;
-    if (offset + length <= PAGE_BYTES) return (await this.page(file, page, stats)).subarray(offset, offset + length);
+    if (offset + length <= PAGE_BYTES) {
+      const bytes = this.page(file, page, stats);
+      if (bytes instanceof Promise) return this.readRangePage(bytes, offset, length);
+      return bytes.subarray(offset, offset + length);
+    }
+    return this.readMultiPageRange(file, position, length, stats);
+  }
+  async readRangePage(pending, offset, length) {
+    return (await pending).subarray(offset, offset + length);
+  }
+  async readMultiPageRange(file, position, length, stats) {
     const result = Buffer.allocUnsafeSlow(length); let copied = 0;
     while (copied < length) {
       const at = position + copied, bytes = await this.page(file, Math.floor(at / PAGE_BYTES), stats);

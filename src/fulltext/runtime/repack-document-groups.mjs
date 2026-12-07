@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { repackPositionPages, positionPageLayout } from './repack-position-pages.mjs';
 import { deflateRawSync } from 'node:zlib';
 import { HybridBytes } from './hybrid-storage.mjs';
 import { HYBRID_FORMAT } from './hybrid-descriptors.mjs';
@@ -90,7 +91,8 @@ export async function prepareDocumentRepack({
   const source = pinnedJson(sourceManifestBytes, inputPins?.sourceManifest, 'Source manifest');
   const manifest = pinnedJson(baseManifestBytes, inputPins?.baseManifest, 'Base manifest');
   const proof = pinnedJson(baseProofBytes, inputPins?.baseProof, 'Base proof');
-  assert(manifest.format === HYBRID_FORMAT && source.identityEncoding === 'json-string-v1' &&
+  assert(manifest.format === HYBRID_FORMAT && manifest.positionPages === undefined &&
+    source.identityEncoding === 'json-string-v1' &&
     manifest.sourceManifestSha256 === inputPins.sourceManifest.sha256 &&
     proof.sourceManifestSha256 === inputPins.sourceManifest.sha256 &&
     source.documents <= limits.maximumDocuments &&
@@ -159,7 +161,8 @@ export async function prepareDocumentRepack({
 }
 /** The sink consumes each view synchronously. No output is published here.
  * Task limits bound conversion only; runtime long-ID support is unchanged. */
-export async function repackDocumentGroups({ plan, store, sink, limits, persistDocumentLengths = false, check = () => {} }) {
+export async function repackDocumentGroups({ plan, store, sink, limits,
+  persistDocumentLengths = false, compressPositions = false, check = () => {} }) {
   boundLimits(limits);
   assert(typeof persistDocumentLengths === 'boolean', 'Invalid document length stream option');
   const names = plan.mode === 'groups'
@@ -174,15 +177,32 @@ export async function repackDocumentGroups({ plan, store, sink, limits, persistD
       'Document conversion output exceeds task file bound');
     out.hash.update(bytes); out.bytes += bytes.length; sink.write(name, bytes);
   };
-  if (plan.mode === 'legacy') {
-    for (const name of names)
+  let positionPages;
+  const copyFile = async name => {
+    if (name === 'postings.positions' && compressPositions) {
+      positionPages = await repackPositionPages({ store, pin: plan.pins[name],
+        firstSlot: states['metadata.offsets'].bytes / 16, write,
+        maximumInputBytes: limits.maximumInputFileBytes, check });
+    } else {
       await hashFile(store, name, plan.pins[name], limits.maximumInputFileBytes, check, bytes => write(name, bytes));
+    }
+  };
+  const positionProof = files => positionPages ? {
+    positionPages: positionPages.inventory,
+    physicalOutputBytes: Object.values(files).reduce((sum, file) => sum + file.bytes, 0),
+  } : {};
+  if (plan.mode === 'legacy') {
+    for (const name of names) await copyFile(name);
     const files = Object.fromEntries(names.map(name => [name, { bytes: states[name].bytes, sha256: states[name].hash.digest('hex') }]));
-    return { manifest: plan.manifest, report: { format: 'document-group-repack-proof-1', mode: 'legacy',
+    const unchangedFiles = positionPages ? Object.fromEntries(names
+      .filter(name => name !== 'postings.positions' && name !== 'metadata.offsets').map(name => [name, files[name]])) : files;
+    return { manifest: positionPages ? positionPageLayout(plan.manifest, positionPages, files) : plan.manifest,
+      report: { format: 'document-group-repack-proof-1', mode: 'legacy',
       reason: plan.reason, inputPins: plan.inputPins, sourceFiles: plan.proof.sourceFiles, files,
+      ...positionProof(files),
       originalDocumentSha256: plan.proof.sourceFiles['documents.bin'].sha256,
       originalIdentitySha256: plan.proof.sourceFiles['identities.bin'].sha256,
-      unchangedFiles: files, preparation: plan.preparation, limits,
+      unchangedFiles, preparation: plan.preparation, limits,
       buildOwnerReleasedBeforeReturn: true, activeBuildBackingBytes: 0 } };
   }
   const groupManifest = { version: 1, groupRows: 512, maximumWireBytes: 8192,
@@ -305,28 +325,31 @@ export async function repackDocumentGroups({ plan, store, sink, limits, persistD
     assert(documentHash.digest('hex') === plan.proof.sourceFiles['documents.bin'].sha256 &&
       identityHash.digest('hex') === plan.proof.sourceFiles['identities.bin'].sha256,
     'Document conversion logical input hashes differ');
-    for (const name of ['postings.heads', 'postings.positions', 'scores.bin'])
-      await hashFile(store, name, plan.pins[name], limits.maximumInputFileBytes, check, bytes => write(name, bytes));
+    for (const name of ['postings.heads', 'postings.positions', 'scores.bin']) await copyFile(name);
     const files = Object.fromEntries(names.map(name => [name, { bytes: states[name].bytes, sha256: states[name].hash.digest('hex') }]));
     if (documentLengths)
       assert(files[DOCUMENT_LENGTH_FILE].bytes === documentLengths.file.bytes &&
         files[DOCUMENT_LENGTH_FILE].sha256 === documentLengths.file.sha256, 'Document length stream output differs');
     for (const [name, decodedBytes] of [['documents.bin', plan.source.documents * 16], ['identities.bin', plan.identityBytes]])
-      metadata.push({ name, virtual: true, firstSlot: files['metadata.offsets'].bytes / 16,
+      metadata.push({ name, virtual: true,
+        firstSlot: positionPages?.profile.firstSlot ?? files['metadata.offsets'].bytes / 16,
         pageCount: 0, decodedBytes, storedBytes: 0 });
     Object.assign(groupManifest, { directory: files[DOCUMENT_GROUP_FILES[0]], payload: files[DOCUMENT_GROUP_FILES[1]],
       overflowDirectory: files[DOCUMENT_GROUP_FILES[2]], overflowPayload: files[DOCUMENT_GROUP_FILES[3]] });
-    result = { manifest: { ...plan.manifest, format: DOCUMENT_GROUP_FORMAT, documents: plan.source.documents,
+    const layout = { ...plan.manifest, format: DOCUMENT_GROUP_FORMAT, documents: plan.source.documents,
       payload: files['metadata.pages'], directory: files['metadata.offsets'], metadata, documentGroups: groupManifest,
-      ...(documentLengths ? { documentLengths } : {}) },
+      ...(documentLengths ? { documentLengths } : {}) };
+    result = { manifest: positionPages ? positionPageLayout(layout, positionPages, files) : layout,
       report: { format: 'document-group-repack-proof-1', mode: 'groups', reason: plan.reason,
         inputPins: plan.inputPins, sourceFiles: plan.proof.sourceFiles, baseFiles: plan.pins, files,
+        ...positionProof(files),
         ...(documentLengths ? { documentLengths: { ...documentLengths, documents: plan.source.documents,
           sourceManifestSha256: plan.inputPins.sourceManifest.sha256,
           originalDocumentSha256: plan.proof.sourceFiles['documents.bin'].sha256 } } : {}),
         inventory: plan.inventory, originalDocumentSha256: plan.proof.sourceFiles['documents.bin'].sha256,
         originalIdentitySha256: plan.proof.sourceFiles['identities.bin'].sha256,
-        unchangedFiles: Object.fromEntries(['postings.heads', 'postings.positions', 'scores.bin'].map(name => [name, files[name]])),
+        unchangedFiles: Object.fromEntries((positionPages ? ['postings.heads', 'scores.bin'] :
+          ['postings.heads', 'postings.positions', 'scores.bin']).map(name => [name, files[name]])),
         unchangedEncodedMetadataSha256: commonHash.digest('hex'),
         unchangedEncodedMetadataOrder: metadata.filter(x => !x.virtual).map(x => x.name),
         literalScores: plan.proof.literalScores, descriptorProjection: plan.proof.descriptorProjection,
