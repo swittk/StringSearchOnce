@@ -74,10 +74,11 @@ opening and exact paged lookups, including indexed lengths above 65,535.
 
 Set `persistDocumentLengths: true` to add `document-lengths.u16`, an optional
 raw preparation stream. The default is `false`. This option adds two bytes per
-document and a `layout.documentLengths` manifest pin. It lets opening copy the
-prepared values directly; the required packed stream remains available for
-full-width lookups. Values of 65,535 in the raw stream are overflow sentinels,
-including an indexed length of exactly 65,535.
+document and a `layout.documentLengths` manifest pin. Opening uses this raw
+stream in preference to packed preparation when its uint16 plane fits the
+budget; the required packed stream remains available for full-width lookups.
+Values of 65,535 in the raw stream are overflow sentinels, including an indexed
+length of exactly 65,535.
 
 Set `compressPositions: true` to store positions in independent 8 KiB pages,
 using DEFLATE only when a page becomes smaller. The default is `false`.
@@ -89,25 +90,32 @@ while the position-stream pin and byte-store requests describe physical bytes.
 A reader adapter implements `read(generation, stream, offset, length)`. Return
 exactly that immutable byte range as a `Uint8Array` or `Buffer`. Later operations
 must not overwrite the returned backing. Queries borrow these bytes; opening a
-persisted length stream copies bounded ranges into its owned plane. The caller
+persisted length stream copies bounded ranges into owned storage. The caller
 owns adapter connections and their lifetime.
 
 Use `await FullTextReader.open(manifest, stored, options)` to prepare document
-lengths before serving queries. When they fit, opening owns a dense plane of
-two bytes per document plus a 256-byte accounting reserve inside the total
-cache budget. It loads the optional raw stream when present; otherwise it
-decodes the required packed stream directly into that same plane. Both paths
-consume bounded input ranges, validate their extents, and verify the persisted
-stream's SHA-256. No second full-width length array is retained. An older layout
-without either persisted length stream is prepared by scanning its indexed
-document metadata once.
+lengths before serving queries. Without an optional raw stream, opening keeps
+the required packed length bytes resident when that file is smaller than two
+bytes per document and its full charge fits the total cache budget. This charge
+is the exact packed file size, including its header and page directory, plus a
+256-byte accounting reserve.
 
-A dense value of 65,535 triggers an exact lookup through the generation's
-full-width document metadata. Packed length pages decode independently, so
-overflow and unprepared queries can read the needed page without loading every
-document length. If the dense plane does not fit, opening returns a paged reader
-without reading storage. `new FullTextReader(manifest, stored, options)` selects
-that paged path directly and performs no reads during construction.
+When an optional raw stream is present, or packed storage is not smaller,
+opening prepares a uint16 plane of two bytes per document plus the same reserve
+if it fits. It copies the raw values or decodes the packed stream into that
+plane. An older layout without either persisted stream is prepared by scanning
+its indexed document metadata once. Persisted preparation uses bounded input
+ranges, validates extents, and verifies SHA-256; packed preparation also
+validates its directory and encoded rows. Neither representation retains a
+second full-width length array.
+
+Prepared lookups use 65,535 as an overflow sentinel and obtain the exact value
+from the generation's full-width metadata. Packed length pages decode
+independently, so overflow and unprepared queries can read the needed page
+without loading every document length. If the selected preparation does not
+fit, opening returns a paged reader without reading storage.
+`new FullTextReader(manifest, stored, options)` selects that paged path directly
+and performs no reads during construction.
 
 Opening accepts an optional `signal`. Cancellation or a read failure rejects
 without publishing a reader and releases owned preparation state. While loading
@@ -185,8 +193,9 @@ source batches, and caller concurrency. Measure reader-only and build-process
 memory separately when sizing a deployment.
 
 `clear()` retires page and dictionary state. A reader returned by `open()` keeps
-its immutable prepared length plane across clears, including its accounting
-reserve. Pending cache owners retain their charge until their reads settle.
+its immutable prepared lengths across clears, whether stored as resident packed
+bytes or a uint16 plane, including their accounting reserve. Pending cache
+owners retain their charge until their reads settle.
 Clearing does not cancel queries or close the caller's byte store. Bytes still
 held by an active query remain valid across a clear. To release a reader
 completely, let its searches settle, release the reader reference, and manage

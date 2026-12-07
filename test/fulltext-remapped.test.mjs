@@ -127,7 +127,12 @@ const data = () => shared ??= fixture();
 
 test('public remapped constructor and opening preserve exact queries at zero and prepared budgets', { timeout: 20000 }, async () => {
   const f = await data();
+  assert(f.manifest.layout.remappedDocuments.lengths.file.bytes < f.original.length * 2,
+    'The default fixture must exercise the smaller resident packed representation');
   for (const candidate of [f, f.withRaw]) for (const pageCacheBytes of [0, 131072]) {
+    const preparedBytes = candidate.manifest.layout.documentLengths ? f.original.length * 2 :
+      candidate.manifest.layout.remappedDocuments.lengths.file.bytes;
+    const preparedCharge = preparedBytes + 256;
     const store = byteStore(candidate), controlStore = byteStore(f.control);
     const constructed = new FullTextReader(candidate.manifest, store, { pageCacheBytes });
     assert.equal(store.calls.length, 0, 'Synchronous construction must not read the caller store');
@@ -136,7 +141,7 @@ test('public remapped constructor and opening preserve exact queries at zero and
     else {
       assert(store.calls.length > 0);
       assert(store.calls.every(call => call.name === PACKED_DOCUMENT_LENGTH_FILE || call.name === 'document-lengths.u16'));
-      assert.equal(opened.cacheUsage().bytes, f.original.length * 2 + 256);
+      assert.equal(opened.cacheUsage().bytes, preparedCharge);
     }
     const controlConstructed = new FullTextReader(f.control.manifest, controlStore, { pageCacheBytes });
     const controlOpened = await FullTextReader.open(f.control.manifest, controlStore, { pageCacheBytes });
@@ -154,7 +159,7 @@ test('public remapped constructor and opening preserve exact queries at zero and
       }
     } finally { constructed.clear(); opened.clear(); controlConstructed.clear(); controlOpened.clear(); }
     assert.equal(constructed.cacheUsage().bytes, 0);
-    assert.equal(opened.cacheUsage().bytes, pageCacheBytes ? f.original.length * 2 + 256 : 0);
+    assert.equal(opened.cacheUsage().bytes, pageCacheBytes ? preparedCharge : 0);
     assert.equal(store.closed, 0); assert.equal(controlStore.closed, 0);
   }
 });
