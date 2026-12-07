@@ -334,11 +334,16 @@ function newStats() {
 // cached window bound. Arithmetic and storage both retain IEEE-754 double precision.
 const SCORE_SLOT = 0, NORMALIZATION_SLOT = 1, BLOCK_UPPER_SLOT = 2;
 
+// Keep the hot traversal call target stable across query-owned signals.
+function checkTraversalSignal(signal) {
+  if (signal?.aborted) throw signal.reason;
+}
+
 // Drain one query's existing traversal in ordinary synchronous code. Only an
 // actual pending operation or the cooperative yield returns to the async driver.
 // The fixed continuation record is query-owned; no per-step jobs or iterators.
 function drainTraversal(state) {
-  const { reader, stats, check, cursors, ordered, heap, heapLimit, documentView, numbers,
+  const { reader, stats, signal, cursors, ordered, heap, heapLimit, documentView, numbers,
     bounded, algorithm, maxScore, upper, average, denseLengths, weights, mode, slop, orderedMode,
     tokens, byTerm, shortlist, sourcePolicy, sourceBatch, limit, flush, pending: pendingSources } = state;
   let phase = state.phase, cursorIndex = state.cursor, firstOrdinal = state.first;
@@ -352,7 +357,7 @@ function drainTraversal(state) {
     for (;;) {
       switch (phase) {
         case 'step': {
-          check(); stats.steps++; phase = 'select';
+          checkTraversalSignal(signal); stats.steps++; phase = 'select';
           if (stats.steps % 4096 === 0) {
             phase = 'yield-ready';
             return new Promise(resolve => setImmediate(resolve));
@@ -361,7 +366,7 @@ function drainTraversal(state) {
         }
         case 'yield-ready': {
           // Resume the same step without incrementing its counter twice.
-          check(); phase = 'select'; continue;
+          checkTraversalSignal(signal); phase = 'select'; continue;
         }
         case 'select': {
           const threshold = heap.length === heapLimit ? heap[0].score : -Infinity;
@@ -477,7 +482,7 @@ function drainTraversal(state) {
         }
         case 'length-page-ready': {
           documentView.bytes = resumedValue; resumedValue = undefined;
-          documentView.number = pageNumber; check();
+          documentView.number = pageNumber; checkTraversalSignal(signal);
           documentLength = reader.bytes.documentLength(documentView.bytes, documentAt);
           if (denseLengths) stats.denseLengthOverflowReads++;
           phase = 'score-start'; continue;
@@ -497,7 +502,7 @@ function drainTraversal(state) {
                 const pending = cursor.load();
                 if (pending) return pending;
               }
-              check();
+              checkTraversalSignal(signal);
               const at = cursor.row * 2;
               const frequency = cursor.block.counts[at] * weights[0] +
                 cursor.block.counts[at + 1] * weights[1];
@@ -521,7 +526,7 @@ function drainTraversal(state) {
                 const pending = cursor.load();
                 if (pending) return pending;
               }
-              check();
+              checkTraversalSignal(signal);
               const at = cursor.row * 2;
               const frequency = cursor.block.counts[at] * weights[0] +
                 cursor.block.counts[at + 1] * weights[1];
@@ -562,7 +567,7 @@ function drainTraversal(state) {
           continue;
         }
         case 'maxscore-seek-ready': {
-          check();
+          checkTraversalSignal(signal);
           const cursor = activeCursor;
           if (cursor.meta !== previousMeta || inWindow && cursor.doc > blockEnd)
             blockBoundsStale = true;
@@ -580,7 +585,7 @@ function drainTraversal(state) {
             const pending = cursor.load();
             if (pending) return pending;
           }
-          check();
+          checkTraversalSignal(signal);
           const at = cursor.row * 2, index = maxScore.order[maxScoreIndex];
           const frequency = cursor.block.counts[at] * weights[0] +
             cursor.block.counts[at + 1] * weights[1];
@@ -605,7 +610,7 @@ function drainTraversal(state) {
           phase = 'retain'; continue;
         }
         case 'positions-ready': {
-          check(); phase = 'positions'; continue;
+          checkTraversalSignal(signal); phase = 'positions'; continue;
         }
         case 'retain': {
           let active = 0;
@@ -634,7 +639,7 @@ function drainTraversal(state) {
         }
         case 'identity-page-ready': {
           documentView.bytes = resumedValue; resumedValue = undefined;
-          documentView.number = pageNumber; check(); phase = 'identity'; continue;
+          documentView.number = pageNumber; checkTraversalSignal(signal); phase = 'identity'; continue;
         }
         case 'identity': {
           stats.competitiveDocumentLookups++; phase = 'identity-ready';
@@ -857,7 +862,7 @@ export class CompactTextReader {
         return sum;
       };
       const traversal = {
-        reader: this, stats, check, cursors, ordered, heap, heapLimit, documentView,
+        reader: this, stats, signal, cursors, ordered, heap, heapLimit, documentView,
         bounded, algorithm, maxScore, upper, average, denseLengths, weights, mode, slop,
         orderedMode, tokens, byTerm, shortlist, pending, sourcePolicy, sourceBatch, limit, flush,
         phase: 'step', cursor: 0, first: Infinity, target: Infinity,
