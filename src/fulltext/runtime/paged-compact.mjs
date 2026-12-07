@@ -13,6 +13,7 @@ export class BlockCursor {
     this.inflater = inflater; this.signal = signal; this.rawScratch = rawScratch;
     this.reader = reader; this.term = term; this.stats = stats; this.at = 0; this.row = 0; this.doc = Infinity; this.scratch = {};
     this.metadataRecords = reader.metadata.blockInto ? [{}, {}, {}] : undefined;
+    this.block = undefined; this.seekState = undefined;
   }
   readMetadataBlock(ordinal) {
     const records = this.metadataRecords;
