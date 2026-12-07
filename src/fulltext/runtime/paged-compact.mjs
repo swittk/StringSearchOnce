@@ -59,9 +59,10 @@ export class BlockCursor {
     this.at++; this.block = undefined; this.row = 0;
     if (this.at === this.term.blocks) { this.doc = Infinity; return; }
     const meta = this.readMetadataBlock(this.term.firstBlock + this.at);
-    if (meta instanceof Promise) return meta.then(value => this.setBlock(value));
+    if (meta instanceof Promise) return this.readNextBlock(meta);
     this.setBlock(meta);
   }
+  async readNextBlock(pending) { this.setBlock(await pending); }
   setBlock(meta) {
     this.meta = meta; this.doc = meta.first;
     if (this.weightedConstant !== undefined) this.weightedBlockMaximum = weighted31Upper(meta.maxScore, this.weightedConstant);
