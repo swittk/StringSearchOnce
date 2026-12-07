@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { prepareResidentPackedDocumentLengths } from './resident-packed-document-lengths.mjs';
 import { performance } from 'node:perf_hooks';
 import { CompactBytes } from './compact-storage.mjs';
 import { PackedDocumentLengthDecoder, PACKED_DOCUMENT_LENGTH_ENCODING, PACKED_DOCUMENT_LENGTH_FILE } from './packed-document-lengths-codec.mjs';
@@ -29,6 +30,13 @@ export async function prepareDenseDocumentLengths({
   const check = () => { if (signal?.aborted) throw signal.reason; };
   check();
   const documents = manifest.documents, requestedPlaneBytes = documents * PLANE_ELEMENT_BYTES;
+  const packedResident = compactManifest.documentLengths ?? compactManifest.remappedDocuments?.lengths;
+  if (packedResident?.encoding === PACKED_DOCUMENT_LENGTH_ENCODING &&
+      Number.isSafeInteger(packedResident.file.bytes) && packedResident.file.bytes < requestedPlaneBytes &&
+      packedResident.file.bytes + OWNER_BOOKKEEPING_BYTES <= budgetBytes) {
+    return prepareResidentPackedDocumentLengths({ manifest, compactManifest, store, budgetBytes,
+      generationIdentity, signal, persisted: packedResident });
+  }
   const fits = Number.isSafeInteger(requestedPlaneBytes) &&
     requestedPlaneBytes + OWNER_BOOKKEEPING_BYTES <= budgetBytes;
   const reserved = fits ? requestedPlaneBytes + OWNER_BOOKKEEPING_BYTES : 0;
