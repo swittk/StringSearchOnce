@@ -1,9 +1,8 @@
 import { inflateRawSync } from 'node:zlib';
 import {
-  POSTING_INDEX_COMPATIBILITY_VERSION, packPostingPage, releasePostingPage,
-  type PostingBytes, type PostingManifest, type PostingPageKind, type PostingPageStore,
+  POSTING_INDEX_COMPATIBILITY_VERSION, packPostingPage, releasePostingPage, type PostingBytes,
+  type PostingManifest, type PostingPageKind, type PostingPageStore, PostingReadMemory,
 } from './postingFormat';
-import { PostingReadMemory } from './postingReadMemory';
 import { deflatePage } from './postingDeflate';
 import { PostingRows } from './postingRows';
 

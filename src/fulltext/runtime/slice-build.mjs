@@ -4,21 +4,20 @@ import { join } from 'node:path';
 import { buildFullTextIndexRuntime, upload } from './build-index.mjs';
 import { fileByteStore, writeAll } from './paged-storage.mjs';
 import { DocumentWriter, PagedIndexWriter } from './paged-build.mjs';
-import { ReorderingBudget } from './reordering-build-budget.mjs';
-import { ReorderingInputs, ReorderingFiles } from './reordering-build-io.mjs';
+import { ReorderingBudget, ReorderingInputs, ReorderingFiles } from './reordering-build-io.mjs';
 import { NativeReorderingSource } from './reordering-native-build-source.mjs';
 import { INPUT_FILES, inspectSource } from './repack-remapped-index.mjs';
-import { writePackets } from './packet-build.mjs';
+import { writePackets, TermPlan } from './packet-build.mjs';
 import { PacketModel, modelStream } from './packet-model.mjs';
-import { TermPlan } from './term-plan.mjs';
-import { PageCache } from './query-pages.mjs';
+import { PageCache, readBuffer } from './query-pages.mjs';
 import { RunReader, RunLists, RunSource } from './delta.mjs';
-import { ShortLists } from './packet-short-lists.mjs';
+import { ShortLists } from './packet.mjs';
 import { newStats } from './paged-compact.mjs';
-import { SLICE_STREAMS, SliceReader, ReadWindows, adjustment, sliceBytes, sliceModels, sliceStream } from './slices.mjs';
-import { readBuffer } from './byte-view.mjs';
+import {
+  SLICE_STREAMS, SliceReader, ReadWindows, adjustment, sliceBytes, sliceModels, sliceStream,
+  alignOrdinal, extentsEnd, readDead, EXTENT_GROUP,
+} from './extents.mjs';
 import { identityRows } from './compact-original-identities.mjs';
-import { alignOrdinal, extentsEnd, readDead, EXTENT_GROUP } from './extents.mjs';
 import { LengthPages, createExtent, mergeExtents, writeDead } from './extent-build.mjs';
 
 const ROWS = 256, CACHE_BYTES = 2 * 1024 * 1024, MODELS = 8;

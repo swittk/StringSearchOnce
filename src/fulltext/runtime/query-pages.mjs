@@ -1,4 +1,5 @@
-import { readBuffer } from './byte-view.mjs';
+import { Buffer } from 'node:buffer';
+
 // The public reader requires only an immutable byte store.
 export const PAGE_BYTES = 8192;
 // Keep the header span small and use whole pages through the last
@@ -417,4 +418,11 @@ export class DiskMetadata {
       bytes: row.readUInt32LE(16), rows: row.readUInt32LE(20), maxTitle: row.readUInt32LE(24),
       maxBody: row.readUInt32LE(28), minLength: row.readUInt32LE(32), rawBytes: row.readUInt32LE(36), maxScore: row.readDoubleLE(40) };
   }
+}
+
+// Preserve exactly the caller's immutable subrange without copying its
+// backing or exposing surrounding bytes through the returned view.
+export function readBuffer(bytes) {
+  return Buffer.isBuffer(bytes) ? bytes :
+    Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }

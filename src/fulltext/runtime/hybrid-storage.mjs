@@ -1,11 +1,18 @@
 import { validatePacketManifest } from './packet-format.mjs';
-import { readBuffer } from './byte-view.mjs';
-import { PAGE_BYTES } from './query-pages.mjs';
+import { readBuffer, PAGE_BYTES } from './query-pages.mjs';
 import { CompactBytes, CompactMetadata } from './compact-storage.mjs';
-import { positionPageRecord, POSITION_FILE } from './position-pages.mjs';
-import { HYBRID_GROUP_ROWS, HYBRID_FRAME_HEADER, HYBRID_RECORD_BYTES,
-  SHORT_FRAME_TAG, SHORT_RECORD_BYTES, decodeHybridGroup, hybridAnchor } from './hybrid-descriptors.mjs';
+import {
+  HYBRID_GROUP_ROWS, HYBRID_FRAME_HEADER, HYBRID_RECORD_BYTES, SHORT_FRAME_TAG, SHORT_RECORD_BYTES,
+  decodeHybridGroup, hybridAnchor,
+} from './hybrid-descriptors.mjs';
 import { SCORE_FILE, validateScoreManifest, validateScoreHeader, resolveScoreFrame } from './score-dictionary.mjs';
+import { CompactTextReader, BlockCursor } from './paged-compact.mjs';
+import { decodeHead, decodeSingleton, decodePositions } from './hybrid-codec.mjs';
+import {
+  BOUNDED_POSITION_FORMAT, BOUNDED_POSITION_TAG, createPositionBudget, indexedPositionLengths,
+  decodeBoundedPositions,
+} from './bounded-position-codec.mjs';
+
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 
 /** The shared immutable metadata container/cache retains its ownership rules.
@@ -238,4 +245,151 @@ function selectHeadInterval(node, compact, stride, firstOrdinal, count, ordinal,
     }
     begin = low;
   }
+}
+
+export const POSITION_PAGE_ENCODING = 'raw-deflate-pages-v1';
+export const POSITION_FILE = 'postings.positions';
+
+
+/** Physical file pins remain physical. Only descriptor/range addressing uses
+ * the explicitly pinned logical stream behind this optional transport. */
+export function positionPageRecord(manifest) {
+  const profile = manifest.positionPages;
+  if (profile === undefined) return;
+  assert(profile.encoding === POSITION_PAGE_ENCODING && profile.pageBytes === PAGE_BYTES &&
+    Number.isSafeInteger(profile.logical.bytes) && profile.logical.bytes >= 0 &&
+    typeof profile.logical.sha256 === 'string' && /^[a-f0-9]{64}$/.test(profile.logical.sha256) &&
+    Number.isSafeInteger(profile.firstSlot) && profile.firstSlot >= 0 &&
+    profile.pageCount === Math.ceil(profile.logical.bytes / PAGE_BYTES),
+  'Unexpected position page profile');
+  let metadataSlots = 0;
+  for (const section of manifest.metadata) if (section.pageCount)
+    metadataSlots = Math.max(metadataSlots, section.firstSlot + section.pageCount);
+  const end = (profile.firstSlot + profile.pageCount) * 16;
+  assert(profile.firstSlot === metadataSlots && Number.isSafeInteger(end) &&
+    end === manifest.directory.bytes &&
+    manifest.streams.positions.bytes <= profile.logical.bytes &&
+    (profile.pageCount ? manifest.streams.positions.bytes >= profile.pageCount : manifest.streams.positions.bytes === 0),
+  'Position page directory or physical extent differs');
+  return { name: POSITION_FILE, firstSlot: profile.firstSlot, pageCount: profile.pageCount,
+    decodedBytes: profile.logical.bytes, storedBytes: manifest.streams.positions.bytes,
+    payloadFile: POSITION_FILE, fixedPages: true };
+}
+
+function add(stats, name, value = 1) { stats[name] = (stats[name] ?? 0) + value; }
+
+export class HybridCursor extends BlockCursor {
+  load() {
+    if (this.block) return;
+    if (this.meta.headBytes) {
+      // Borrow a single immutable page only through this synchronous decode.
+      // Split heads still use the ordinary contiguous range assembly.
+      const { headOffset, headBytes } = this.meta;
+      const source = this.reader.bytes, decoder = source.headDecoder, epoch = source.cacheEpoch;
+      const cacheEpoch = decoder ? source.cache.epoch : undefined;
+      const { listStart, listSize } = this.meta;
+      if (listSize && source.listSpan && headOffset >= listStart &&
+          headOffset + headBytes <= listStart + listSize) {
+        const span = source.listSpan(listStart, listSize, this.stats);
+        const within = headOffset - listStart;
+        if (span instanceof Promise) return this.readHead(span, within, epoch, cacheEpoch);
+        this.setHead(span, within, decoder); return;
+      }
+      const offset = headOffset % PAGE_BYTES, single = offset + headBytes <= PAGE_BYTES;
+      // Estimate from this block, never from the query language or adapter.
+      // Read ahead only when the remaining list could fill both pages.
+      const span = offset + (this.term.blocks - this.at) * headBytes;
+      const bytes = single
+        ? span >= 2 * PAGE_BYTES && source.headPage
+          ? source.headPage(Math.floor(headOffset / PAGE_BYTES), this.stats)
+          : source.page('postings.heads', Math.floor(headOffset / PAGE_BYTES), this.stats)
+        : this.reader.bytes.range('postings.heads', headOffset, headBytes, this.stats);
+      if (bytes instanceof Promise) return this.readHead(bytes, single ? offset : 0, epoch, cacheEpoch);
+      this.setHead(bytes, single ? offset : 0, decoder);
+    } else {
+      this.block = decodeSingleton(this.meta, this.scratch);
+      add(this.stats, 'hybridInlineBlocks');
+      this.finishLoad();
+    }
+  }
+  async readHead(pending, offset, epoch, cacheEpoch) {
+    const bytes = await pending, source = this.reader.bytes;
+    // A pre-clear read must not create a new workspace after retirement.
+    const current = source.headDecoder && source.cacheEpoch === epoch && source.cache.epoch === cacheEpoch;
+    this.setHead(bytes, offset, current ? source.headDecoder : undefined);
+  }
+  setHead(bytes, offset, decoder) {
+    if (this.signal?.aborted) throw this.signal.reason;
+    this.block = decodeHead(bytes, this.meta.first, this.meta.last, this.scratch,
+      offset, offset + this.meta.headBytes, decoder);
+    this.finishLoad();
+  }
+  finishLoad() {
+    // A reused full head can represent a different block on every load.
+    // Never treat the wrapper identity as proof of position coverage.
+    const view = this.positionBlock;
+    if (view) view.docs = view.counts = view.points = view.offsets = undefined;
+    this.row = 0;
+    this.stats.pages++; this.stats.decodes++; this.stats.postings += this.block.docs.length;
+    this.stats.postingBytes += this.meta.headBytes;
+    add(this.stats, 'hybridHeadBlocks'); add(this.stats, 'hybridHeadEncodedBytes', this.meta.headBytes);
+    add(this.stats, 'hybridDecodedIntegerBytes', this.block.docs.byteLength + this.block.counts.byteLength);
+  }
+  loadPositions() {
+    if (!this.positionBlock?.points) return this.readPositions();
+  }
+  positions(field) {
+    const at = this.row * 2 + field, { points, offsets } = this.positionBlock;
+    return points.subarray(offsets[at], offsets[at + 1]);
+  }
+  async readPositions() {
+    const bytes = await this.reader.bytes.range('postings.positions', this.meta.positionOffset, this.meta.positionBytes, this.stats);
+    if (this.signal?.aborted) throw this.signal.reason;
+    // The posting columns stay on the original head. Position readers
+    // attach their output views to a separate query-owned record.
+    const positioned = this.positionBlock ??
+      { docs: undefined, counts: undefined, points: undefined, offsets: undefined };
+    positioned.docs = this.block.docs; positioned.counts = this.block.counts;
+    const counters = this.stats.positionCounters ?? this.stats;
+    if (bytes[0] === BOUNDED_POSITION_TAG && this.reader.bytes.manifest.format === BOUNDED_POSITION_FORMAT) {
+      const check = () => { if (this.signal?.aborted) throw this.signal.reason; };
+      const lengths = indexedPositionLengths(this.reader, this.stats, check);
+      try {
+        await decodeBoundedPositions(bytes, positioned, this.scratch, {
+          getLength: lengths.get, check, budget: this.positionBudget, stats: counters,
+        });
+      } finally { lengths.close(); }
+    } else decodePositions(bytes, positioned, this.scratch);
+    this.positionBlock = positioned;
+    this.stats.postingBytes += this.meta.positionBytes;
+    add(counters, 'hybridPositionBlocks'); add(counters, 'hybridPositionEncodedBytes', this.meta.positionBytes);
+    add(this.stats, 'hybridDecodedIntegerBytes', positioned.points.byteLength + positioned.offsets.byteLength);
+  }
+}
+
+/** Shares the scorer, traversal, ranking, source batching and cancellation loop.
+ * Query scratch belongs to one cursor in one search; no native posting stream. */
+export class HybridTextReader extends CompactTextReader {
+  beginQuery() {
+    if (this.bytes.manifest.format === BOUNDED_POSITION_FORMAT)
+      return { positionBudget: createPositionBudget() };
+  }
+  createCursor(term, stats, query, signal, constant) {
+    const cursor = new HybridCursor(this, term, stats, undefined, signal, undefined, constant);
+    // Share only scalar term bounds among the three descriptor records.
+    // A seek can keep an earlier record while inspecting another frame.
+    const slots = cursor.metadataRecords;
+    if (slots && !this.bytes?.preferHeadPages?.()) {
+      slots.termStart = term.firstBlock;
+      slots.termEnd = term.firstBlock + term.blocks;
+      slots.sliceFirst = slots.sliceStop = slots.sliceBase = slots.sliceSize = 0;
+      const cache = this.bytes?.cache;
+      const room = cache ? cache.maxBytes - cache.reservedBytes : 0;
+      slots.spanLimit = room >= 16 * PAGE_BYTES ? 4 * PAGE_BYTES :
+        room >= 8 * PAGE_BYTES ? 2 * PAGE_BYTES : PAGE_BYTES;
+    }
+    if (query) cursor.positionBudget = query.positionBudget;
+    return cursor;
+  }
+  finishQuery() {}
 }

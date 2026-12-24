@@ -1,5 +1,7 @@
-import { readBuffer } from './byte-view.mjs';
-import { HYBRID_FRAME_HEADER, HYBRID_RECORD_BYTES, SHORT_FRAME_TAG, SHORT_RECORD_BYTES } from './hybrid-descriptors.mjs';
+import { readBuffer } from './query-pages.mjs';
+import {
+  HYBRID_FRAME_HEADER, HYBRID_RECORD_BYTES, SHORT_FRAME_TAG, SHORT_RECORD_BYTES,
+} from './hybrid-descriptors.mjs';
 
 export const SCORE_FILE = 'scores.bin', SCORE_HEADER_BYTES = 64, SCORE_ENTRY_BYTES = 8;
 export const SCORE_FORMAT = 'literal-score-dictionary-1';

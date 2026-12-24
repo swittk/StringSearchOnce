@@ -1,4 +1,6 @@
-import { RemappedDocumentBytes, RemappedDocumentMetadata } from '../src/fulltext/runtime/remapped-document-storage.mjs';
+import {
+  RemappedDocumentBytes, RemappedDocumentMetadata,
+} from '../src/fulltext/runtime/remapped-document-storage.mjs';
 import { PageCache } from '../src/fulltext/runtime/paged-storage.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -7,13 +9,15 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FullTextReader, createFullTextAnalyzer } from '../dist/fulltext.js';
-import { buildFixtureIndex } from './helpers/fulltext-fixtures.mjs';
+import { buildFixtureIndex, memoryStore, deferred, within } from './helpers/fulltext-fixtures.mjs';
 import { writeRemappedDocuments } from '../src/fulltext/runtime/remapped-document-build.mjs';
-import { ReorderingBudget } from '../src/fulltext/runtime/reordering-build-budget.mjs';
-import { REMAPPED_DOCUMENT_FILES, packOrdinals, unpackOrdinal } from '../src/fulltext/runtime/compact-original-identities.mjs';
-import { encodePackedDocumentLengths, PACKED_DOCUMENT_LENGTH_FILE, PACKED_DOCUMENT_LENGTH_ENCODING
+import { ReorderingBudget } from '../src/fulltext/runtime/reordering-build-io.mjs';
+import {
+  REMAPPED_DOCUMENT_FILES, packOrdinals, unpackOrdinal,
+} from '../src/fulltext/runtime/compact-original-identities.mjs';
+import {
+  encodePackedDocumentLengths, PACKED_DOCUMENT_LENGTH_FILE, PACKED_DOCUMENT_LENGTH_ENCODING,
 } from '../src/fulltext/runtime/packed-document-lengths-codec.mjs';
-import { memoryStore, deferred, within } from './helpers/fulltext-fixtures.mjs';
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const getId = row => row.key, getFields = row => row.lines;
@@ -560,7 +564,6 @@ test('a compacted dictionary releases redundant descriptor capacity without clea
   assert(owner.get(0)); bytes.clear(); assert.equal(cache.retained, 0);
 });
 
-
 test('resident identity pages finish before a same-turn clear without sharing mutable results', async () => {
   const f = await fixture(), store = memoryStore(f.files), cache = new PageCache();
   const bytes = new RemappedDocumentBytes(store, f.manifest.layout, cache);
@@ -792,7 +795,6 @@ test('packed ordinals preserve all widths, bit alignments and exact final extent
   }
 });
 
-
 test('compressed identity hits under pressure keep their admission until space returns', async () => {
   const f = await fixture(512), store = memoryStore(f.files), cache = new PageCache();
   const bytes = new RemappedDocumentBytes(store, f.manifest.layout, cache);
@@ -825,7 +827,6 @@ test('compressed identity hits under pressure keep their admission until space r
   bytes.clear(); assert.equal(cache.retained, 0);
   assert.deepEqual(compact, before);
 });
-
 
 test('paired permutation spans require two misses and keep epoch, order and tail checks', async () => {
   const f = await fixture(1025), name = REMAPPED_DOCUMENT_FILES[2], reads = [];
@@ -1174,7 +1175,7 @@ test('compact identity keys keep file pages and independent reader scopes separa
 });
 
 test('ranked identity paths preserve arbitrary caller order and exact JSON bytes', async () => {
-  const { identityGraph } = await import('../src/fulltext/runtime/identity-graph-build.mjs');
+  const { identityGraph } = await import('../src/fulltext/runtime/identity-graph.mjs');
   const { selectIdentity, IdentityWalk } = await import('../src/fulltext/runtime/identity-graph.mjs');
   const keys = ['a', 'b', 'ab', 'ก', 'é', 'e\u0301', '"', '\ud800', '', '🙂'];
   const values = Array.from({ length: 32768 }, (_, i) => Buffer.from(JSON.stringify(String(Math.floor(i / keys.length)).padStart(4, "0") + keys[i % keys.length])));

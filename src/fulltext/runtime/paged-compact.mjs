@@ -1,11 +1,11 @@
 import { sharedPageCache, PAGE_BYTES, DOCUMENT_BYTES, decodeIdentity } from './query-pages.mjs';
 import { compileAnalyzer, compileSourceProbe, compileOrderedProbe, fold } from './analyzer.mjs';
-import { inverseDocumentFrequency, lengthNormalization, scorePreparedFrequency, orderedWithin } from './ranking.mjs';
-import { decodePackedRaw } from './packed-decoder.mjs';
-import { mayMatchOrdered } from './position-residues.mjs';
-import { QueryInflater } from './query-inflater.mjs';
-import { canUseWeighted31, weighted31Constant, weighted31Upper } from './weighted-bound.mjs';
-import { useCorpusStatistics, scaleCorpusBlock, scaleCorpusTerm } from './global-statistics.mjs';
+import {
+  inverseDocumentFrequency, lengthNormalization, scorePreparedFrequency, orderedWithin, canUseWeighted31,
+  weighted31Constant, weighted31Upper, useCorpusStatistics, scaleCorpusBlock, scaleCorpusTerm,
+} from './ranking.mjs';
+import { decodePackedRaw, QueryInflater } from './query-inflater.mjs';
+import { mayMatchOrdered } from './bounded-position-codec.mjs';
 
 const SEEK_GROW = 0, SEEK_GROWN = 1, SEEK_BINARY = 2, SEEK_BISECTED = 3;
 const SEEK_SELECT = 4, SEEK_LOAD = 5, SEEK_LOADED = 6, SEEK_DONE = 7;

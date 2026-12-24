@@ -6,12 +6,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FullTextReader, buildFullTextIndex, createFullTextAnalyzer } from '../dist/fulltext.js';
 import { buildIndex } from '../src/fulltext/runtime/index.mjs';
-import { writePagedIndex, pagedFiles } from './helpers/fulltext-fixtures.mjs';
-import { buildFixtureIndex, NativeFixtureReader } from './helpers/fulltext-fixtures.mjs';
+import {
+  writePagedIndex, pagedFiles, buildFixtureIndex, NativeFixtureReader, memoryStore,
+} from './helpers/fulltext-fixtures.mjs';
 import { RemappedDocumentTextReader } from '../src/fulltext/runtime/remapped-document-storage.mjs';
 import { PageCache } from '../src/fulltext/runtime/paged-storage.mjs';
-import { memoryStore } from './helpers/fulltext-fixtures.mjs';
-import { createPackedDocumentLengthOwner } from '../src/fulltext/runtime/packed-document-lengths-storage.mjs';
+import { createPackedDocumentLengthOwner } from '../src/fulltext/runtime/packed-document-lengths-codec.mjs';
 import { HYBRID_GROUP_ROWS } from '../src/fulltext/runtime/hybrid-descriptors.mjs';
 import { REMAPPED_INDEX_FILES } from '../src/fulltext/runtime/repack-remapped-index.mjs';
 
@@ -618,7 +618,6 @@ test('warm cached public searches preserve ALS reentry and cancellation across c
     reader.clear(); context.disable();
   }
 });
-
 
 test('remapped generations compact through the ordinary byte contract', async () => {
   const data = await fixture(rows), source = sources(rows);

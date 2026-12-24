@@ -1,24 +1,23 @@
-import { writePackets } from './packet-build.mjs';
+import { writePackets, TermPlan } from './packet-build.mjs';
 import { PACKET_FORMAT } from './packet-format.mjs';
-import { TermPlan } from './term-plan.mjs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { ReorderingBudget } from './reordering-build-budget.mjs';
-import { ReorderingInputs, ReorderingFiles, DescriptorSpool } from './reordering-build-io.mjs';
-import { loadDocumentMirror } from './reordering-build-source.mjs';
-import { NativeReorderingSource } from './reordering-native-build-source.mjs';
+import { ReorderingBudget, ReorderingInputs, ReorderingFiles, DescriptorSpool } from './reordering-build-io.mjs';
+import { loadDocumentMirror, NativeReorderingSource } from './reordering-native-build-source.mjs';
 import { BPPermutation } from './bp-permutation-build.mjs';
-import { ReorderingTermRows, writeReorderedPostings } from './reordering-postings-build.mjs';
-import { writeReorderedMetadata } from './reordering-metadata-build.mjs';
-import { ReorderingBoundedPositions, BOUNDED_POSITION_FORMAT } from './reordering-position-build.mjs';
+import {
+  ReorderingTermRows, writeReorderedPostings, writeReorderedMetadata,
+} from './reordering-postings-build.mjs';
+import {
+  ReorderingBoundedPositions, BOUNDED_POSITION_FORMAT, repackPositionPages, positionPageLayout,
+} from './reordering-position-build.mjs';
 import { writeRemappedDocuments } from './remapped-document-build.mjs';
 import { REMAPPED_DOCUMENT_FILES } from './compact-original-identities.mjs';
-import { encodePackedDocumentLengthPage, packedDocumentLengthDirectory, decodePackedDocumentLengthPage,
-  PACKED_DOCUMENT_LENGTH_FILE, PACKED_DOCUMENT_LENGTH_ENCODING,
-  PACKED_DOCUMENT_LENGTH_ROWS } from './packed-document-lengths-codec.mjs';
-import { repackPositionPages, positionPageLayout } from './repack-position-pages.mjs';
-import { fileByteStore } from './paged-storage.mjs';
-import { cleanupAll } from './owned-resources.mjs';
+import {
+  encodePackedDocumentLengthPage, packedDocumentLengthDirectory, decodePackedDocumentLengthPage,
+  PACKED_DOCUMENT_LENGTH_FILE, PACKED_DOCUMENT_LENGTH_ENCODING, PACKED_DOCUMENT_LENGTH_ROWS,
+} from './packed-document-lengths-codec.mjs';
+import { fileByteStore, cleanupAll } from './paged-storage.mjs';
 
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));

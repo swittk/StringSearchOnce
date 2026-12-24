@@ -1,11 +1,12 @@
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, openSync, closeSync, readSync, writeFileSync, fstatSync } from 'node:fs';
+import {
+  mkdirSync, mkdtempSync, rmSync, unlinkSync, openSync, closeSync, readSync, writeFileSync, fstatSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import { fields, encodePostingEntries, decodePage } from './index.mjs';
 import { defaultAnalyzer, compileAnalyzer } from './analyzer.mjs';
-import { closeOwned, finishCleanup } from './owned-resources.mjs';
-import { BufferedWriter, writeAll } from './paged-storage.mjs';
-import { RESIDUES } from './position-residues.mjs';
+import { closeOwned, finishCleanup, BufferedWriter, writeAll } from './paged-storage.mjs';
+import { RESIDUES } from './bounded-position-codec.mjs';
 
 export function validateSpillOptions({ chunkRows = 256, fanIn = 32, pendingByteBudget = Infinity } = {}) {
   if (!Number.isSafeInteger(chunkRows) || chunkRows < 1) throw new RangeError('chunkRows must be a positive integer');

@@ -1,15 +1,15 @@
 import { CompactTextReader, BlockCursor, completedStats, newStats } from './paged-compact.mjs';
-import { PageCache, DOCUMENT_BYTES } from './query-pages.mjs';
-import { readBuffer } from './byte-view.mjs';
-import { createPositionBudget } from './bounded-position-reader.mjs';
-import { useCorpusStatistics } from './global-statistics.mjs';
-import { weighted31Constant } from './weighted-bound.mjs';
+import { PageCache, DOCUMENT_BYTES, readBuffer } from './query-pages.mjs';
+import { createPositionBudget } from './bounded-position-codec.mjs';
+import { useCorpusStatistics, weighted31Constant } from './ranking.mjs';
 import { RemappedDocumentTextReader } from './remapped-document-storage.mjs';
-import { createPackedDocumentLengthOwner } from './packed-document-lengths-storage.mjs';
+import {
+  createPackedDocumentLengthOwner, PACKED_DOCUMENT_LENGTH_FILE, PACKED_DOCUMENT_LENGTH_ROWS,
+} from './packed-document-lengths-codec.mjs';
 import { openPackedDocumentLengths } from './resident-packed-document-lengths.mjs';
-import { PACKED_DOCUMENT_LENGTH_FILE, PACKED_DOCUMENT_LENGTH_ROWS } from './packed-document-lengths-codec.mjs';
-import { ExtentIdentities, extentsEnd, readDead } from './extents.mjs';
-import { SliceReader, adjustment, extentManifest, sliceOf } from './slices.mjs';
+import {
+  ExtentIdentities, extentsEnd, readDead, SliceReader, adjustment, extentManifest, sliceOf,
+} from './extents.mjs';
 import { RunReader } from './delta.mjs';
 
 const LOAD_BYTES = 1024 * 1024;

@@ -1,10 +1,10 @@
-import { BAND_INDEX, bandTable } from './packet-bands.mjs';
-import { DIRECTORY_ROWS, fetchDirectoryPage } from './packet-directory.mjs';
-import {readBounds} from './packet-proof.mjs';
-import { scoreFrequency } from './ranking.mjs';
-import { PacketRansReader } from './packet-rans.mjs';
+import { BAND_INDEX, bandTable, DIRECTORY_ROWS, fetchDirectoryPage } from './packet-format.mjs';
+import { readBounds, scoreFrequency } from './ranking.mjs';
+import { PacketRansReader } from './packet-model.mjs';
 import { chargeHybridScratch } from './hybrid-codec.mjs';
-import { createPositionBudget, POSITION_WORK_QUANTUM } from './bounded-position-reader.mjs';
+import {
+  createPositionBudget, POSITION_WORK_QUANTUM, readResidues, indexedPositionLengths,
+} from './bounded-position-codec.mjs';
 
 const HEADS = 'postings.heads';
 const TABLE_BYTES = 16384;
@@ -264,5 +264,122 @@ function unpack(cursor, table, count, input) {
   } finally {
     // Immutable input belongs to the byte store, never to reusable query state.
     if (rd) rd.bytes = rd.model = undefined;
+  }
+}
+
+const add = (stats, name, count) => { stats[name] = (stats[name] ?? 0) + count; };
+
+/** Attach one residue mask per field of the current block. A short list also
+ * replays the lists before it in the same frame. */
+export async function packetResidues(cursor) {
+  const { reader, meta, block, stats, scratch } = cursor, { docs, counts } = block;
+  checkPacket(cursor);
+  const data = await reader.bytes.range('postings.positions', meta.positionOffset, meta.positionBytes, stats);
+  checkPacket(cursor);
+  const rd = new PacketRansReader(data), check = () => checkPacket(cursor);
+  const lengths = indexedPositionLengths(reader, stats, check);
+  const masks = scratch.masks ??= new Uint16Array(512);
+  try {
+    if (meta.shortWithin) {
+      const head = await shortFrame(cursor, meta);
+      for (let term = 0; term < meta.shortWithin; term++) {
+        const df = cursor.term.prefix ? cursor.term.prefix[term] + 1 : head.get(1080) + 1;
+        assert(df <= 256, 'Invalid packet prefix frequency');
+        const context = 31 - Math.clz32(df);
+        let next = 0, previousWidth = 21;
+        for (let row = 0; row < df; row++) {
+          const gap = head.get(context * 22 + previousWidth), doc = next + gap;
+          assert(doc < reader.manifest.documents, 'Packet prefix document exceeds generation');
+          let length = lengths.get(doc);
+          if (length instanceof Promise) { length = await length; check(); }
+          next = doc + 1; previousWidth = Math.min(20, 31 - Math.clz32(gap + 1));
+          const frequency = head.get(440 + context * 16 + Math.min(15, 31 - Math.clz32(length))) + 1;
+          const title = head.get(760 + context * 16 + Math.min(15, 31 - Math.clz32(frequency)));
+          assert(title <= frequency && frequency <= length, 'Packet frequencies exceed document length');
+          if (title) readResidues(rd, title, length);
+          if (frequency > title) readResidues(rd, frequency - title, length);
+        }
+      }
+    }
+    for (let row = 0; row < docs.length; row++) {
+      let length = lengths.get(docs[row]);
+      if (length instanceof Promise) { length = await length; check(); }
+      const title = counts[row * 2], body = counts[row * 2 + 1];
+      assert(title + body <= length, 'Packet frequencies exceed document length');
+      masks[row * 2] = title ? readResidues(rd, title, length) : 0;
+      masks[row * 2 + 1] = body ? readResidues(rd, body, length) : 0;
+    }
+    // Long frames contain exactly one block. A short frame can contain later
+    // unrequested lists, whose symbols stay unread.
+    if (!meta.short || meta.shortLast) rd.finish();
+    cursor.masks = masks;
+    stats.postingBytes += meta.positionBytes;
+    const counters = stats.positionCounters ?? stats;
+    add(counters, 'hybridPositionBlocks', 1); add(counters, 'hybridPositionEncodedBytes', meta.positionBytes);
+  } finally { lengths.close(); }
+}
+
+/** Lists of up to 256 rows, visited in term order. Up to 32 of them share a
+ * frame whose symbols depend on all earlier ones, so each frame is read once.
+ * Skipped lists cost their decoding only within the frame of a requested one. */
+export class ShortLists {
+  constructor(reader, stats, signal) {
+    this.reader = reader; this.stats = stats; this.signal = signal; this.group = -1;
+    this.docs = new Uint32Array(256); this.counts = new Uint32Array(512); this.masks = new Uint16Array(512);
+    this.extent = {}; this.frames = [Buffer.alloc(0), Buffer.alloc(0)];
+  }
+  /** Decode a list into `docs`, `counts` and `masks`. Returns a promise only to
+   * read a frame, or a length which the reader does not hold. */
+  read(term) {
+    const group = Math.floor(term.short / 32);
+    return group === this.group ? this.decode(term) : this.load(term, group);
+  }
+  async load(term, group) {
+    const { reader, stats, extent } = this;
+    this.group = group; this.next = 0;
+    await shortExtent(this, term.short, extent);
+    this.heads = await shortFrame(this, extent);
+    this.positions = new PacketRansReader(
+      await reader.bytes.range('postings.positions', extent.positionOffset, extent.positionBytes, stats));
+    checkPacket(this);
+    this.own(this.heads, 0); this.own(this.positions, 1);
+    stats.postingBytes += extent.headBytes + extent.positionBytes;
+    return this.decode(term);
+  }
+  /** Other lists are read before the last one of a frame, and can replace what the reader returned. */
+  own(input, index) {
+    const { bytes } = input;
+    if (this.frames[index].length < bytes.length) this.frames[index] = Buffer.allocUnsafeSlow(2 * bytes.length);
+    this.frames[index].set(bytes); input.bytes = this.frames[index];
+  }
+  decode(term) {
+    const within = term.short % 32;
+    assert(this.next <= within + 1, 'Packet lists are not in term order');
+    while (this.next <= within) {
+      const df = term.prefix ? term.prefix[this.next] + 1 : this.heads.get(1080) + 1;
+      assert(df <= 256 && (this.next !== within || df === term.df), 'Packet term frequency differs');
+      const pending = this.list(df);
+      this.next++;
+      if (pending) return pending.then(() => this.decode(term));
+    }
+    if (within === 31) { this.heads.finish(); this.positions.finish(); }
+  }
+  list(df, row = 0, doc = -1, previousWidth = 21, length) {
+    const { reader, stats, heads, positions, docs, counts, masks } = this, context = 31 - Math.clz32(df);
+    for (; row < df; row++) {
+      if (length === undefined) {
+        const gap = heads.get(context * 22 + previousWidth);
+        doc += gap + 1; previousWidth = Math.min(20, 31 - Math.clz32(gap + 1));
+        length = packetLength(reader, doc, stats);
+        if (length instanceof Promise) return length.then(value => this.list(df, row, doc, previousWidth, value));
+      }
+      const frequency = heads.get(440 + context * 16 + Math.min(15, 31 - Math.clz32(length))) + 1;
+      const title = heads.get(760 + context * 16 + Math.min(15, 31 - Math.clz32(frequency)));
+      assert(title <= frequency && frequency <= length, 'Packet frequencies exceed document length');
+      docs[row] = doc; counts[2 * row] = title; counts[2 * row + 1] = frequency - title;
+      masks[2 * row] = title ? readResidues(positions, title, length) : 0;
+      masks[2 * row + 1] = frequency > title ? readResidues(positions, frequency - title, length) : 0;
+      length = undefined;
+    }
   }
 }

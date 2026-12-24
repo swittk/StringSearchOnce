@@ -1,6 +1,8 @@
-import { INTERPOLATIVE_TAG, planInterpolative, writeInterpolativeBody, readInterpolativeBody } from './interpolative-documents.mjs';
-import { RICE_TAG, planRice, writeRiceBody, readRiceBody } from './rice-integers.mjs';
-import { PATCHED_TAG, planPatched, writePatchedBody, readPatchedBody } from './patched-integers.mjs';
+import {
+  INTERPOLATIVE_TAG, planInterpolative, writeInterpolativeBody, readInterpolativeBody, RICE_TAG,
+  planRice, writeRiceBody, readRiceBody, PATCHED_TAG, planPatched, writePatchedBody, readPatchedBody,
+} from './integer-codecs.mjs';
+
 // Versioned direct integer postings. Little-endian packed bits; no native codec.
 export const INTEGER_BLOCK = 128, POSTING_ROWS = 256;
 const assert = (ok, message) => { if (!ok) throw new Error(message); };

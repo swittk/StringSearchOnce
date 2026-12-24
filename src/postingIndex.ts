@@ -2,27 +2,27 @@ import { createHash } from 'node:crypto';
 import { inflateRawSync } from 'node:zlib';
 import type { BuildOrderedPostingOptions } from './buildPostingGenerationFromOrderedDocuments';
 import {
-  PostingBase, createPostingBase, nextPostingSlice, numberPostingSegments, postingBaseBytes, postingBaseStreams,
-  readPostingBase, rewritePostingSlice, writePostingBase,
-  type PostingBaseEntry, type PostingBaseReference,
+  PostingBase, createPostingBase, nextPostingSlice, numberPostingSegments, postingBaseBytes,
+  postingBaseStreams, readPostingBase, rewritePostingSlice, writePostingBase, type PostingBaseEntry,
+  type PostingBaseReference,
 } from './postingBase';
 import { PostingReader, type PostingPageOptions, type PostingPageResult } from './PostingReader';
 import { PostingIndexCache, completeReads } from './postingCache';
 import { postingCursorDigest, readPostingCursor, writePostingCursor } from './postingCursor';
-export type { PostingSegmentEntry } from './postingSegment';
-export type { PostingBaseEntry, PostingIdSliceEntry, PostingSliceEntry } from './postingBase';
 import { packPostingPage, type PostingDocument, type PostingName } from './postingFormat';
 import { PostingMergeMemory, mergePostingSegments } from './postingMerge';
 import { PostingRows, maximumRows } from './postingRows';
 import {
-  checkPostingQueryLength, runPostingSearch,
-  type PostingSearchOptions, type PostingSearchPosition, type PostingSearchResult, type PostingSearchSource,
+  checkPostingQueryLength, runPostingSearch, type PostingSearchOptions, type PostingSearchPosition,
+  type PostingSearchResult, type PostingSearchSource, openPostingSegmentSession,
 } from './postingSearch';
 import {
   PostingPageSegment, openPostingSegment, postingSegmentPageSizes, writePostingRows,
   type PostingByteSink, type PostingByteStore, type PostingSegmentEntry,
 } from './postingSegment';
-import { openPostingSegmentSession } from './postingSegmentSearch';
+
+export type { PostingSegmentEntry } from './postingSegment';
+export type { PostingBaseEntry, PostingIdSliceEntry, PostingSliceEntry } from './postingBase';
 
 const idPattern = /^[\x21-\x7e]{1,128}$/;
 /** Without background compaction, an update merges this backlog itself. */

@@ -1,6 +1,6 @@
-import { buildPagedSpillIndexAsync } from '../src/fulltext/runtime/paged-spill.mjs';
+import { buildPagedSpillIndexAsync } from '../src/fulltext/runtime/paged-build.mjs';
 import { repackRemappedIndex } from '../src/fulltext/runtime/repack-remapped-index.mjs';
-import { scoreDictionaryWorkspace } from '../src/fulltext/runtime/score-dictionary-build.mjs';
+import { scoreDictionaryWorkspace } from '../src/fulltext/runtime/reordering-postings-build.mjs';
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -12,7 +12,7 @@ import { buildFullTextIndex, FullTextReader, createFullTextAnalyzer } from '../d
 import { buildIndex, TextReader } from '../src/fulltext/runtime/index.mjs';
 import { RemappedDocumentBytes } from '../src/fulltext/runtime/remapped-document-storage.mjs';
 import { PageCache } from '../src/fulltext/runtime/paged-storage.mjs';
-import { repackPositionPages, positionPageLayout } from '../src/fulltext/runtime/repack-position-pages.mjs';
+import { repackPositionPages, positionPageLayout } from '../src/fulltext/runtime/reordering-position-build.mjs';
 import { memoryStore, deferred } from './helpers/fulltext-fixtures.mjs';
 
 const PAGE = 8192, POSITIONS = 'postings.positions', DIRECTORY = 'metadata.offsets';

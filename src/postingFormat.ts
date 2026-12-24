@@ -1,5 +1,4 @@
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
-import type { PostingReadMemory } from './postingReadMemory';
 import { lowercasePostingText, appendPostingGrams } from './postingText';
 
 /**
@@ -183,4 +182,20 @@ export function postingDescriptorAt(bytes: Uint8Array, index: number): PostingCh
 /** A little-endian number, without a view object per page. */
 export function uint32At(bytes: Uint8Array, at: number): number {
   return (bytes[at]! | bytes[at + 1]! << 8 | bytes[at + 2]! << 16) + bytes[at + 3]! * 0x1000000;
+}
+
+/** Holds the stored bytes of one group of pages after another. */
+export class PostingReadMemory {
+  private bytes = new Uint8Array(0);
+  private reads: Uint8Array[] = [];
+  /** Room for the next group. The previous one is no longer used. */
+  open(size: number): Uint8Array {
+    // Adapters may still allocate, or return part of a larger buffer that a driver shares.
+    for (const read of this.reads)
+      if (read.buffer !== this.bytes.buffer && read.byteLength === read.buffer.byteLength) releasePostingPage(read);
+    this.reads = [];
+    if (this.bytes.length < size) this.bytes = new Uint8Array(size);
+    return this.bytes;
+  }
+  add(read: Uint8Array): void { this.reads.push(read); }
 }

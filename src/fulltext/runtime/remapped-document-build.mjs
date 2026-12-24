@@ -1,9 +1,11 @@
-import { identityGraph } from './identity-graph-build.mjs';
+import { identityGraph } from './identity-graph.mjs';
 import { createHash } from 'node:crypto';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
-import { REMAPPED_DOCUMENT_FILES, REMAPPED_GROUP_ROWS, REMAPPED_HEADER_BYTES,
-  ordinalBits, remappedFileHeader, packOrdinals, unpackOrdinal, putUnsigned,
-  identityPageHeader, readIdentityPageHeader, visitIdentityPage } from './compact-original-identities.mjs';
+import {
+  REMAPPED_DOCUMENT_FILES, REMAPPED_GROUP_ROWS, REMAPPED_HEADER_BYTES, ordinalBits, remappedFileHeader,
+  packOrdinals, unpackOrdinal, putUnsigned, identityPageHeader, readIdentityPageHeader,
+  visitIdentityPage,
+} from './compact-original-identities.mjs';
 
 const assert = (ok, message) => { if (!ok) throw new Error('Remapped document builder: ' + message); };
 const hash = () => createHash('sha256');

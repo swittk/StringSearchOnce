@@ -7,11 +7,13 @@ import { join } from 'node:path';
 import { FullTextReader, buildFullTextIndex, createFullTextAnalyzer } from '../dist/fulltext.js';
 import { PageCache } from '../src/fulltext/runtime/paged-storage.mjs';
 import { orderedWithin } from '../src/fulltext/runtime/ranking.mjs';
-import { fold, analyzerProfile, compileSourceProbe, compileOrderedProbe, compileAnalyzer } from '../src/fulltext/runtime/analyzer.mjs';
+import {
+  fold, analyzerProfile, compileSourceProbe, compileOrderedProbe, compileAnalyzer, compileBatchAnalyzer,
+} from '../src/fulltext/runtime/analyzer.mjs';
 import { memoryStore } from './helpers/fulltext-fixtures.mjs';
-import { prepareDenseDocumentLengths } from '../src/fulltext/runtime/dense-document-lengths.mjs';
+import { prepareDenseDocumentLengths } from '../src/fulltext/runtime/resident-packed-document-lengths.mjs';
 import { RemappedDocumentTextReader } from '../src/fulltext/runtime/remapped-document-storage.mjs';
-import { createPackedDocumentLengthOwner } from '../src/fulltext/runtime/packed-document-lengths-storage.mjs';
+import { createPackedDocumentLengthOwner } from '../src/fulltext/runtime/packed-document-lengths-codec.mjs';
 
 const MIB = 1048576, scratch = mkdtempSync(join(tmpdir(), 'fulltext-shortlist-'));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -576,7 +578,6 @@ test('shortlist heap paths cross power-of-two boundaries with suspended lexical 
   assert(suspended > 0);
 });
 
-
 test('ranked batches isolate mutable caller IDs from validation and earlier results', async t => {
   const data = await standardFixture(), reader = await opened(t, data);
   const ids = data.rows.map(row => row.id).reverse();
@@ -606,7 +607,6 @@ test('ranked batches isolate mutable caller IDs from validation and earlier resu
   }
 });
 
-
 test('small source lookups preserve callback order and last duplicates across the map boundary', async t => {
   const data = await standardFixture(), view = current(data.rows), reader = await opened(t, data);
   const winner = data.rows.at(-1).id;
@@ -634,7 +634,6 @@ test('small source lookups preserve callback order and last duplicates across th
     assert(!fields.includes(shadow));
   }
 });
-
 
 test('ordered source prefixes survive late replacement and modified request arrays', async t => {
   const data = await standardFixture(), view = current(data.rows), reader = await opened(t, data);
@@ -714,4 +713,35 @@ test('late shortlist ties across permutation spans keep exact scores and callbac
     }
     assert(delayed > 0);
   } finally { reader.clear(); documentLengths.close(); lengths.close(); store.close(); }
+});
+
+test('direct words and separators keep every Intl.Segmenter boundary', () => {
+  const profile = analyzerProfile(), analyze = compileAnalyzer(profile);
+  const segmenter = new Intl.Segmenter(profile.resolvedLocale, { granularity: 'word' });
+  const check = text => assert.deepEqual(analyze(text),
+    Array.from(segmenter.segment(fold(text))).filter(part => part.isWordLike).map(part => part.segment), JSON.stringify(text));
+  for (const text of ['', "Don't stop.now 3.14,15; 1,000 a.b.c. x_y _z :a: a:b", 'end. Next\r\n\tline "quoted" (a)-b/c',
+    'a \u0301b a\u0301 a.\u0301b a.é é.a', 'ภาษาไทย test ทดสอบ', '漢字 abc かな', 'שלום"א "x"', 'a\u200db a \u200d b a\u00adb'])
+    check(text);
+  // Every boundary rule looks at only a few neighbors, so mix short strings.
+  const parts = [...'aZ19 .,;:\'_-"()\n\r\t\0@$éñกนำ漢中カアא한ợعक😀。、「」\u3000', '\u0301', '\u200d', '\u00ad', '\u0610', '\uff9e', '\u2019', '\u00b7',
+    ...'яσپß각÷ـ،٣ʼ', '\u1100', '\u11a8', '\u093e'];
+  const mixed = [];
+  let seed = 7;
+  for (let i = 0; i < 20000; i++) {
+    let text = '';
+    for (let j = i % 9; j >= 0; j--) {
+      seed = Math.imul(seed, 1103515245) + 12345 >>> 0;
+      text += parts[(seed >>> 8) % parts.length];
+    }
+    check(text); mixed.push(text);
+  }
+  // Every letter which is read directly, alone and next to other kinds.
+  for (const [from, to] of [[0xdf, 0x24f], [0x3ac, 0x3ce], [0x430, 0x481], [0x620, 0x64a], [0x671, 0x6d3], [0xac00, 0xad00]])
+    for (let code = from; code <= to; code++) {
+      const letter = String.fromCharCode(code);
+      check(`${letter} ${letter}${letter} a${letter}b 1${letter}2 ${letter}.${letter}, ${letter}:${letter}한 ${letter}中`);
+    }
+  // Texts that share one segmenter keep their own boundaries.
+  assert.deepEqual(compileBatchAnalyzer(profile)(mixed), mixed.map(analyze));
 });

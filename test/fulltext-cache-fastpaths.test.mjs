@@ -4,10 +4,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PageCache, PagedBytes, PAGE_BYTES } from '../src/fulltext/runtime/paged-storage.mjs';
 import { CompactBytes } from '../src/fulltext/runtime/compact-storage.mjs';
-import { HybridBytes } from '../src/fulltext/runtime/hybrid-storage.mjs';
-import { HybridTextReader } from '../src/fulltext/runtime/hybrid-reader.mjs';
+import { HybridBytes, HybridTextReader, HybridMetadata } from '../src/fulltext/runtime/hybrid-storage.mjs';
 import { FullHeadDecoder } from '../src/fulltext/runtime/full-head-decoder.mjs';
-import { encodeHead, decodeHead, encodePositions, decodePositions } from '../src/fulltext/runtime/hybrid-codec.mjs';
+import {
+  encodeHead, decodeHead, encodePositions, decodePositions,
+} from '../src/fulltext/runtime/hybrid-codec.mjs';
+import { readVarint } from '../src/fulltext/runtime/hybrid-descriptors.mjs';
 
 const stats = () => ({ readCalls: 0, bytes: 0, metadataPages: 0, cacheHits: 0,
   pages: 0, decodes: 0, postings: 0, postingBytes: 0 });
@@ -438,8 +440,6 @@ test('both eviction orders preserve a paired immutable backing until the last vi
   }
 });
 
-import { HybridMetadata } from '../src/fulltext/runtime/hybrid-storage.mjs';
-
 test('a complete short list crossing a page shares one exact range and observes clear', async () => {
   const latter = { ...block, docs: Uint32Array.of(17, 20, 25) };
   const second = encodeHead(latter), length = head.length + second.length;
@@ -562,8 +562,6 @@ test('directory offsets survive restarts, partial groups, payload resets and non
   }
 });
 
-import { readVarint } from '../src/fulltext/runtime/descriptor-codec.mjs';
-
 test('descriptor integers consume the exact column prefix through the high unsigned word', () => {
   for (const value of [0, 1, 127, 128, 129, 16383, 16384, 2097151, 2097152, 268435455, 268435456,
     0x7fffffff, 0x80000000, 0xfffffffe, 0xffffffff]) {
@@ -598,7 +596,6 @@ test('descriptor integers consume the exact column prefix through the high unsig
     assert.equal(cursor.at, count);
   }
 });
-
 
 test('concurrent directory lookups use only complete spans and remain independent across clear or failure',
   { timeout: 10000 }, async () => {
@@ -749,7 +746,7 @@ test('idle head columns transfer once without displacing pages or crossing clear
 });
 
 test('compact key probes restart their own mixed-width column across pending comparisons', async () => {
-  const { encodeLeaf } = await import('../src/fulltext/runtime/descriptor-codec.mjs');
+  const { encodeLeaf } = await import('../src/fulltext/runtime/hybrid-descriptors.mjs');
   const { CompactMetadata } = await import('../src/fulltext/runtime/compact-storage.mjs');
   const raw = Buffer.alloc(8192), count = 170, rows = [], byOffset = new Map();
   raw.writeUInt32LE(count, 4);
@@ -785,7 +782,7 @@ test('compact key probes restart their own mixed-width column across pending com
 });
 
 test('selected compact leaf keys require only the original lower-bound comparisons', async () => {
-  const { encodeLeaf } = await import('../src/fulltext/runtime/descriptor-codec.mjs');
+  const { encodeLeaf } = await import('../src/fulltext/runtime/hybrid-descriptors.mjs');
   const { CompactMetadata } = await import('../src/fulltext/runtime/compact-storage.mjs');
   const raw = Buffer.alloc(8192), keys = ['alpha', 'bravo', 'delta', 'omega', 'ไทย', '🪴'];
   raw.writeUInt32LE(keys.length, 4);
@@ -817,7 +814,7 @@ test('selected compact leaf keys require only the original lower-bound compariso
 });
 
 test('branch comparisons can supply an exact repeated range only within this lookup', async () => {
-  const { encodeLeaf } = await import('../src/fulltext/runtime/descriptor-codec.mjs');
+  const { encodeLeaf } = await import('../src/fulltext/runtime/hybrid-descriptors.mjs');
   const { CompactMetadata } = await import('../src/fulltext/runtime/compact-storage.mjs');
   for (const [offset, length] of [[91, 4], [91, 3], [100, 4]]) {
     const branch = Buffer.alloc(8192), raw = Buffer.alloc(8192);
@@ -841,7 +838,7 @@ test('branch comparisons can supply an exact repeated range only within this loo
 });
 
 test('branch separators sharing a term page preserve every lower bound', async () => {
-  const { encodeLeaf } = await import('../src/fulltext/runtime/descriptor-codec.mjs');
+  const { encodeLeaf } = await import('../src/fulltext/runtime/hybrid-descriptors.mjs');
   const { CompactMetadata } = await import('../src/fulltext/runtime/compact-storage.mjs');
   for (const stride of [1024, 2701, 8193]) {
     const branch = Buffer.alloc(PAGE_BYTES), leaves = [branch], labels = new Map();
@@ -973,7 +970,7 @@ test('independent term pages release all backing and never borrow reusable scrat
 });
 
 test('compact leaf views reject decreasing and out-of-page column limits', async () => {
-  const { leafView } = await import('../src/fulltext/runtime/descriptor-codec.mjs');
+  const { leafView } = await import('../src/fulltext/runtime/hybrid-descriptors.mjs');
   const raw = Buffer.alloc(44);
   raw.writeUInt32LE(0, 0);
   raw.writeUInt32LE(1, 4);
@@ -1349,7 +1346,7 @@ test('independently held short lists earn one turn only from a live hit', () => 
 });
 
 test('single-block leaf runs respect the last row and all frequency boundaries', async () => {
-  const { encodeLeaf, leafView } = await import('../src/fulltext/runtime/descriptor-codec.mjs');
+  const { encodeLeaf, leafView } = await import('../src/fulltext/runtime/hybrid-descriptors.mjs');
   const { CompactMetadata } = await import('../src/fulltext/runtime/compact-storage.mjs');
   const count = 51, raw = Buffer.alloc(8192), rows = [], keys = new Map();
   raw.writeUInt32LE(count, 4);
@@ -1536,7 +1533,7 @@ test('spare posting columns leave page headroom and transfer unique backing once
 });
 
 test('interpolative posting subtrees preserve unsigned endpoints and reject truncated or extended frames', async () => {
-  const { planInterpolative, writeInterpolativeBody } = await import('../src/fulltext/runtime/interpolative-documents.mjs');
+  const { planInterpolative, writeInterpolativeBody } = await import('../src/fulltext/runtime/integer-codecs.mjs');
   const cache = new PageCache(1024 * 1024);
   const decoder = new FullHeadDecoder({ cache, scope: 'tree', directoryScoreReservationBytes: 0 });
   const output = { docs: new Uint32Array(256), counts: new Uint32Array(512) };

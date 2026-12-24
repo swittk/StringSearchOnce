@@ -2,11 +2,11 @@ import { mkdir, mkdtemp, open, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { defaultAnalyzer } from './analyzer.mjs';
-import { buildPagedSpillIndexAsync } from './paged-spill.mjs';
+import { buildPagedSpillIndexAsync } from './paged-build.mjs';
 import { POSTING_ROWS } from './hybrid-codec.mjs';
 import { repackRemappedIndex } from './repack-remapped-index.mjs';
-import { scoreDictionaryWorkspace } from './score-dictionary-build.mjs';
-import { DEFAULT_REORDERING_BYTES } from './reordering-build-budget.mjs';
+import { scoreDictionaryWorkspace } from './reordering-postings-build.mjs';
+import { DEFAULT_REORDERING_BYTES } from './reordering-build-io.mjs';
 
 const CHUNK_BYTES = 65536;
 const jsonBytes = value => Buffer.from(JSON.stringify(value) + '\n');
@@ -71,7 +71,6 @@ export async function buildFullTextIndexRuntime(input, options, output) {
   check(); return result;
 }
 
-
 /** Final conversion shared by text construction and indexed-evidence merging. */
 export async function finishFullTextIndex(built, options, output, owned, check) {
   const { generation, scoreDictionaryBytes = 64 * 1024 * 1024,
@@ -96,4 +95,4 @@ export async function finishFullTextIndex(built, options, output, owned, check) 
 
 export { compactFullTextIndexRuntime } from './compact-index.mjs';
 export { createBaseRuntime } from './slice-build.mjs';
-export { compactInThread, serveCompaction } from './step-worker.mjs';
+export { compactInThread, serveCompaction } from './compact-index.mjs';

@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile, stat, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { buildFullTextIndex, FullTextReader, createFullTextAnalyzer } from '../dist/fulltext.js';
 import { buildIndex, TextReader } from '../src/fulltext/runtime/index.mjs';
-import { buildPagedSpillIndex, buildPagedSpillIndexAsync } from '../src/fulltext/runtime/paged-spill.mjs';
-import { pagedFiles } from '../src/fulltext/runtime/paged-build.mjs';
+import {
+  buildPagedSpillIndex, buildPagedSpillIndexAsync, pagedFiles,
+} from '../src/fulltext/runtime/paged-build.mjs';
 import { finishFullTextIndex } from '../src/fulltext/runtime/build-index.mjs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { spillPostingRunsAsync, mergeRunsAsync } from '../src/fulltext/runtime/spill.mjs';
 
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 const getId = row => row.key;
@@ -194,7 +199,6 @@ test('concurrent builds own distinct scratch children and preserve empty streams
   await assertScratch(parent);
 });
 
-
 test('position transport and optional length preparation preserve a pinned bigram analyzer', async t => {
   const parent = await scratch(t), rows = fixture().slice(0, 24).concat(fixture().slice(-5));
   const analyzer = createFullTextAnalyzer('character-bigram');
@@ -307,10 +311,9 @@ test('reordering workspace exhaustion and arbitrary abort reasons clean only the
   assert(result.results.length > 0);
 });
 
-
 test('BP graph and partition turns deliver timer aborts and release their workspace', async () => {
   const { BPPermutation } = await import('../src/fulltext/runtime/bp-permutation-build.mjs');
-  const { ReorderingBudget } = await import('../src/fulltext/runtime/reordering-build-budget.mjs');
+  const { ReorderingBudget } = await import('../src/fulltext/runtime/reordering-build-io.mjs');
   const documents = 65536, blocks = documents / 256;
   for (const phase of ['graph', 'partition']) {
     const controller = new AbortController(), reason = Object.freeze({ phase });
@@ -349,7 +352,6 @@ test('BP graph and partition turns deliver timer aborts and release their worksp
   }
 });
 
-
 test('raw intermediate postings preserve every final stream from compressed construction', async t => {
   const parent = await scratch(t), rows = fixture();
   const native = rows.map(row => ({ id: row.key, title: row.lines[0], body: row.lines[1] }));
@@ -369,4 +371,142 @@ test('raw intermediate postings preserve every final stream from compressed cons
   assert.equal(generations[0].manifest.source.totalTokens, generations[1].manifest.source.totalTokens);
   for (const [name, bytes] of generations[0].files) assert.deepEqual(generations[1].files.get(name), bytes, name);
   assert.equal(generations[0].files.size, generations[1].files.size);
+});
+
+const dist = fileURLToPath(new URL('../dist/', import.meta.url));
+
+test('public fulltext entries exclude the separately emitted writer graph', () => {
+  for (const extension of ['js', 'cjs']) {
+    const reader = readFileSync(join(dist, 'fulltext.' + extension), 'utf8');
+    const writer = readFileSync(join(dist, 'fulltextBuilderRuntime.' + extension), 'utf8');
+    assert(reader.includes('./fulltextBuilderRuntime.' + extension));
+    for (const marker of ['BPPermutation', 'repackRemappedIndex', 'buildPagedSpillIndexAsync']) {
+      assert(!reader.includes(marker), 'The public reader still embeds writer code: ' + marker);
+      assert(writer.includes(marker), 'The private builder entry is incomplete: ' + marker);
+    }
+  }
+});
+
+async function isolatedReader() {
+  const assert = require('node:assert/strict');
+  const { pathToFileURL } = require('node:url');
+  const mode = process.argv[1], directory = process.argv[2];
+  const entry = directory + '/fulltext.' + (mode === 'esm' ? 'js' : 'cjs');
+  const api = mode === 'esm' ? await import(pathToFileURL(entry).href) : require(entry);
+  assert.equal(typeof api.FullTextReader, 'function');
+  assert.equal(typeof api.createFullTextAnalyzer, 'function');
+  assert.equal(typeof api.buildFullTextIndex, 'function');
+  let pending;
+  assert.doesNotThrow(() => {
+    pending = api.buildFullTextIndex((async function* () {})(), {
+      generation: 'unpublished', scratchDirectory: directory,
+      getId: row => row.id, getFields: row => [row.title, row.body],
+    }, { async write() { throw new Error('A missing builder must not reach the sink'); } });
+  });
+  assert(pending instanceof Promise);
+  await assert.rejects(pending, reason =>
+    reason.code === 'ERR_MODULE_NOT_FOUND' || reason.code === 'MODULE_NOT_FOUND');
+}
+
+test('ESM and CJS reader imports succeed without their private builder and build failures stay asynchronous', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'fulltext-builder-boundary-'));
+  try {
+    writeFileSync(join(directory, 'package.json'), JSON.stringify({ type: 'module' }));
+    for (const extension of ['js', 'cjs'])
+      copyFileSync(join(dist, 'fulltext.' + extension), join(directory, 'fulltext.' + extension));
+    const script = '(' + isolatedReader.toString() + ')().catch(reason => { console.error(reason); process.exitCode = 1; });';
+    for (const mode of ['esm', 'cjs'])
+      execFileSync(process.execPath, ['-e', script, mode, directory], { stdio: 'pipe', timeout: 10000 });
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+async function spillScratch(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'fulltext-spill-io-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+function spillFixture() {
+  const rows = [];
+  for (let i = 0; i < 900; i++) rows.push({ id: String(i),
+    title: ['common', 'กลุ่ม-' + i % 23, 'unique-' + String(i).padStart(4, '0') + 'x'.repeat(80)],
+    body: ['shared', 'common', 'shared', 'group-' + i % 13] });
+  rows.push({ id: 'large', title: ['ก'.repeat(24000)], body: Array(70000).fill('common') });
+  return rows;
+}
+function oracle(rows, positions) {
+  const terms = new Map();
+  for (let doc = 0; doc < rows.length; doc++) {
+    const local = new Map(), fields = [rows[doc].title, rows[doc].body];
+    for (let field = 0; field < 2; field++) for (let at = 0; at < fields[field].length; at++) {
+      const term = fields[field][at];
+      let value = local.get(term);
+      if (!value) { value = [[], []]; local.set(term, value); }
+      value[field].push(at);
+    }
+    for (const [term, lists] of local) {
+      let entries = terms.get(term);
+      if (!entries) { entries = []; terms.set(term, entries); }
+      entries.push({ term, doc, fields: positions ? lists : lists.map(list => list.length) });
+    }
+  }
+  const result = [];
+  for (const term of [...terms.keys()].sort()) result.push(...terms.get(term));
+  return result;
+}
+
+test('spill stream boundaries and oversized fields preserve independent exact postings in both codecs', async t => {
+  const directory = await spillScratch(t), rows = spillFixture();
+  for (const compressed of [false, true]) for (const positions of [false, true]) {
+    const generated = await spillPostingRunsAsync(rows, {
+      directory, positions, preAnalyzed: true, compressRuns: compressed,
+      pendingByteBudget: 8192, fanIn: 4, chunkRows: 17,
+    });
+    try {
+      assert(generated.stats.initialRuns > 4);
+      const actual = [];
+      await mergeRunsAsync(generated.runs, positions, 17, (term, entries) => {
+        for (const entry of entries) actual.push({ term, ...entry });
+      }, generated.stats);
+      assert.deepEqual(actual, oracle(rows, positions));
+      assert.equal(generated.stats.spillBytesRead, generated.stats.spillBytesWritten);
+      assert(generated.stats.maxOpenRuns <= 4);
+    } finally { generated.cleanup(); }
+  }
+});
+
+test('a truncated final spill payload rejects before exposing incomplete postings', async t => {
+  const directory = await spillScratch(t);
+  const rows = [{ id: 'one', title: ['alpha'], body: ['beta', 'gamma'] }];
+  const generated = await spillPostingRunsAsync(rows, {
+    directory, preAnalyzed: true, compressRuns: false, pendingByteBudget: 8192,
+  });
+  try {
+    assert.equal(generated.runs.length, 1);
+    const file = generated.runs[0], size = (await stat(file)).size;
+    await truncate(file, size - 1);
+    await assert.rejects(mergeRunsAsync(generated.runs, true, 256, () => {}, generated.stats),
+      /Unexpected end of spill run/);
+  } finally { generated.cleanup(); }
+});
+
+test('length column projection preserves uint32 values across cache eviction and the final partial page', async t => {
+  const directory = await spillScratch(t);
+  const { DocumentWriter, lengthFile } = await import('../src/fulltext/runtime/paged-build.mjs');
+  const writer = new DocumentWriter(directory), values = [];
+  try {
+    for (let i = 0; i < 1300; i++) {
+      const value = [0, 1, 65535, 65536, 0xffffffff, i * 17][i % 6];
+      values.push(value); writer.add('id-' + i + 'x'.repeat(i % 31), value);
+    }
+  } finally { writer.finish(); }
+  for (const budget of [0, 2048, 4096, 4 * 1024 * 1024]) {
+    const lengths = lengthFile(directory, budget);
+    try {
+      for (let i = 0; i < values.length; i++) {
+        const row = i * 37 % values.length;
+        assert.equal(lengths.read(row), values[row]);
+      }
+      for (const row of [0, 511, 512, 1023, 1024, 1299]) assert.equal(lengths.read(row), values[row]);
+    } finally { lengths.close(); }
+  }
 });

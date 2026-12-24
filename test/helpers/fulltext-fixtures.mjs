@@ -3,8 +3,10 @@ import { CompactTextReader } from '../../src/fulltext/runtime/paged-compact.mjs'
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { decodePage } from '../../src/fulltext/runtime/index.mjs';
-import { DocumentWriter, PagedIndexWriter, assertUnpublishedOutput } from '../../src/fulltext/runtime/paged-build.mjs';
-import { finishCleanup } from '../../src/fulltext/runtime/owned-resources.mjs';
+import {
+  DocumentWriter, PagedIndexWriter, assertUnpublishedOutput,
+} from '../../src/fulltext/runtime/paged-build.mjs';
+import { finishCleanup } from '../../src/fulltext/runtime/paged-storage.mjs';
 
 // Helpers for finite, generated test indexes. No corpus files or command entry point.
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -69,9 +71,6 @@ export class NativeFixtureReader extends CompactTextReader {
   createBytes(store, _, cache) { return new NativeBytes(store, cache); }
   createMetadata(manifest, bytes) { return new DiskMetadata(manifest, bytes); }
 }
-
-
-
 
 export function deferred() {
   let resolve;

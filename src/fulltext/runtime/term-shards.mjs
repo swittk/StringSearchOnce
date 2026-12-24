@@ -1,5 +1,5 @@
 import { inflateRawSync } from 'node:zlib';
-import { readBuffer } from './byte-view.mjs';
+import { readBuffer } from './query-pages.mjs';
 
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 function offsetAt(bytes, at, width) {
@@ -202,7 +202,6 @@ export async function shardTerm(bytes, term, stats) {
   cache.set(key + ':' + group, slab);
   return lookup(slab, term, cfg.stride, stats, manifest);
 }
-
 
 /** Sequential immutable term metadata for segment compaction. */
 export async function* shardTerms(bytes, stats, check) {

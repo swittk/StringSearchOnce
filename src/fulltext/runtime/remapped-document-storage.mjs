@@ -1,21 +1,19 @@
 import { selectIdentity } from './identity-graph.mjs';
-import { HybridCursor, HybridTextReader } from './hybrid-reader.mjs';
-import { packetStart, wideBlock, fusedLoad } from './packet.mjs';
-import { packetResidues } from './packet-position-reader.mjs';
+import { HybridCursor, HybridTextReader, HybridMetadata } from './hybrid-storage.mjs';
+import { packetStart, wideBlock, fusedLoad, packetResidues } from './packet.mjs';
 import { shardTerm, shardTerms } from './term-shards.mjs';
-import { createPositionBudget } from './bounded-position-reader.mjs';
+import { createPositionBudget, BOUNDED_POSITION_FORMAT } from './bounded-position-codec.mjs';
 import { PACKET_FORMAT } from './packet-format.mjs';
-import { readBuffer } from './byte-view.mjs';
-import { nodeInflate } from './node-inflate.mjs';
+import { readBuffer, PagedBytes, PAGE_BYTES } from './query-pages.mjs';
+import { nodeInflate } from './query-inflater.mjs';
 import { FullHeadDecoder } from './full-head-decoder.mjs';
-import { PagedBytes, PAGE_BYTES } from './query-pages.mjs';
 import { ResidentHybridBytes } from './resident-score-dictionary.mjs';
-import { HybridMetadata } from './hybrid-storage.mjs';
-import { BOUNDED_POSITION_FORMAT } from './bounded-position-codec.mjs';
 import { SynchronousMetadataInflater } from './synchronous-metadata-inflater.mjs';
-import { REMAPPED_DOCUMENT_FILES, REMAPPED_GROUP_ROWS, REMAPPED_HEADER_BYTES,
-  IDENTITY_PAGE_HEADER_BYTES, ordinalBits, identityRows, validateRemappedHeader,
-  unpackOrdinal, readIdentityPageHeader, materializeIdentityPage, identityFromFrame, identityFromPage } from './compact-original-identities.mjs';
+import {
+  REMAPPED_DOCUMENT_FILES, REMAPPED_GROUP_ROWS, REMAPPED_HEADER_BYTES, IDENTITY_PAGE_HEADER_BYTES,
+  ordinalBits, identityRows, validateRemappedHeader, unpackOrdinal, readIdentityPageHeader,
+  materializeIdentityPage, identityFromFrame, identityFromPage,
+} from './compact-original-identities.mjs';
 
 // Fixed-width permutation values can be paged independently of the 512-row
 // identity records. Every complete span ends on a byte boundary at any width.

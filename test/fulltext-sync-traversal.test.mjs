@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FullTextReader, buildFullTextIndex, createFullTextAnalyzer } from '../dist/fulltext.js';
 import { BlockCursor } from '../src/fulltext/runtime/paged-compact.mjs';
-import { prepareDenseDocumentLengths } from '../src/fulltext/runtime/dense-document-lengths.mjs';
+import { prepareDenseDocumentLengths } from '../src/fulltext/runtime/resident-packed-document-lengths.mjs';
 import { RemappedDocumentTextReader } from '../src/fulltext/runtime/remapped-document-storage.mjs';
-import { createPackedDocumentLengthOwner } from '../src/fulltext/runtime/packed-document-lengths-storage.mjs';
+import { createPackedDocumentLengthOwner } from '../src/fulltext/runtime/packed-document-lengths-codec.mjs';
 import { PageCache } from '../src/fulltext/runtime/paged-storage.mjs';
 import { memoryStore } from './helpers/fulltext-fixtures.mjs';
 
@@ -603,7 +603,6 @@ test('descriptor bisection keeps high ordinals through synchronous and pending r
   }
 });
 
-
 test('the selected cursor boundary changes on commit, never on a speculative descriptor', async () => {
   for (const reject of [false, true]) {
     const reason = Symbol('probe');
@@ -632,7 +631,6 @@ test('the selected cursor boundary changes on commit, never on a speculative des
     }
   }
 });
-
 
 test('a synchronous traversal failure after resumption cleans up exactly once and preserves its reason',
   { timeout: 20000 }, async () => {

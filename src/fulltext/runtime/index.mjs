@@ -1,12 +1,18 @@
-import { orderedWithin, scoreTerm, inverseDocumentFrequency, lengthNormalization, scorePreparedFrequency, scoreFrequency } from './ranking.mjs';
-export { orderedWithin, scoreTerm, inverseDocumentFrequency, lengthNormalization, scorePreparedFrequency, scoreFrequency };
+import {
+  orderedWithin, scoreTerm, inverseDocumentFrequency, lengthNormalization, scorePreparedFrequency,
+  scoreFrequency,
+} from './ranking.mjs';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { openSync, closeSync, readSync, writeSync } from 'node:fs';
-export { fold, tokenize } from './analyzer.mjs';
 import { tokenize, defaultAnalyzer, compileAnalyzer } from './analyzer.mjs';
+
+export { orderedWithin, scoreTerm, inverseDocumentFrequency, lengthNormalization, scorePreparedFrequency, scoreFrequency };
+
+export { fold, tokenize } from './analyzer.mjs';
+
 export const fields = ['title', 'body'];
-import { encodePostingEntries } from './posting-encoder.mjs';
-export { encodePostingEntries };
+
+
 function get(bytes, state) {
   let value = 0, factor = 1, next;
   do { next = bytes[state.at++]; value += (next & 127) * factor; factor *= 128; } while (next & 128);
@@ -356,4 +362,33 @@ export function restoreIndex(metadataBytes) {
   return { positions: value.positions, chunkRows: value.chunkRows, analyzer: value.analyzer, analyzerRuntime: value.analyzerRuntime,
     ids: value.ids, lengths: Uint32Array.from(value.lengths), totalTokens: value.totalTokens,
     lexicon: new Map(value.terms), pageSizes: value.pageSizes };
+}
+
+export function put(out, value) {
+  while (value >= 128) { out.push((value % 128) | 128); value = Math.floor(value / 128); }
+  out.push(value);
+}
+// Residue fields hold 4096 * frequency + mask in one number.
+export function appendFields(out, fields, positions) {
+  for (const list of fields) {
+    if (positions === 'residues') {
+      put(out, Math.floor(list / 4096));
+      if (list) put(out, list % 4096);
+      continue;
+    }
+    put(out, positions ? list.length : list);
+    if (positions) {
+      let previousPosition = 0;
+      for (const position of list) { put(out, position - previousPosition); previousPosition = position; }
+    }
+  }
+}
+export function encodePostingEntries(entries, start, end, positions, compressed = true) {
+  const out = []; put(out, end - start); let previousDoc = 0;
+  for (let i = start; i < end; i++) {
+    const entry = entries[i]; put(out, entry.doc - previousDoc); previousDoc = entry.doc;
+    appendFields(out, entry.fields, positions);
+  }
+  const raw = Buffer.from(out);
+  return { page: compressed ? deflateRawSync(raw) : raw, rawBytes: raw.length };
 }

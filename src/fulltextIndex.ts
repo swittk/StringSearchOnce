@@ -1,21 +1,17 @@
-import { encodeRoot, decodeRoot } from './fulltext/runtime/snapshot-wire.mjs';
-import { deflate, inflate } from './fulltext/runtime/raw-deflate.mjs';
+import {
+  encodeRoot, decodeRoot, deflate, inflate, RunBatch, runScope, writeRun, RunParts, compileBatchAnalyzer,
+  baseStreams, sliceBytes, alignOrdinal, extentsEnd, EXTENT_GROUP, IndexReader, versionKey, cacheKey,
+  readVersions, changeVersions, type CatalogRef, type CatalogRoot, type VersionChange,
+} from './fulltext/runtime/public-reader.mjs';
 import { addStats, readPages } from './fulltextInternal';
-import { RunBatch, runScope, writeRun } from './fulltext/runtime/delta.mjs';
-import { RunParts } from './fulltext/runtime/run-parts.mjs';
 import { createHash } from 'node:crypto';
 import type {
-  FullTextAnalyzer, FullTextByteStore, FullTextFilePin, FullTextRemappedDocuments,
-  FullTextOpenOptions, FullTextSearchOptions, FullTextSearchResult,
+  FullTextAnalyzer, FullTextByteStore, FullTextFilePin, FullTextRemappedDocuments, FullTextOpenOptions,
+  FullTextSearchOptions, FullTextSearchResult,
 } from './fulltext';
-import { createSlicedBase, compactBase, type BuildFullTextOptions, type FullTextByteSink } from './fulltextBuilder';
-import { compileBatchAnalyzer } from './fulltext/runtime/analyzer.mjs';
-import { baseStreams, sliceBytes } from './fulltext/runtime/slices.mjs';
-import { alignOrdinal, extentsEnd, EXTENT_GROUP } from './fulltext/runtime/extents.mjs';
-import { IndexReader } from './fulltext/runtime/index-reader.mjs';
 import {
-  versionKey, cacheKey, readVersions, changeVersions, type CatalogRef, type CatalogRoot, type VersionChange,
-} from './fulltext/runtime/version-catalog.mjs';
+  createSlicedBase, compactBase, type BuildFullTextOptions, type FullTextByteSink,
+} from './fulltextBuilder';
 
 const ROOT_STREAM = 'index-manifest.json', FORMAT = 'fulltext-index-v6';
 const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');

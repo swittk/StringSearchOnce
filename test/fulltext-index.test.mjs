@@ -1,5 +1,7 @@
-import { encodeRoot, decodeRoot } from '../src/fulltext/runtime/snapshot-wire.mjs';
-import { encodeVersions, decodeVersions } from '../src/fulltext/runtime/version-columns.mjs';
+import { encodeRoot, decodeRoot } from '../src/fulltext/runtime/raw-deflate.mjs';
+import {
+  encodeVersions, decodeVersions, decodeBranch, catalogStream,
+} from '../src/fulltext/runtime/version-catalog.mjs';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -10,12 +12,11 @@ import { createHash } from 'node:crypto';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { FullTextIndex, FullTextReader, buildFullTextIndex, createFullTextAnalyzer } from '../dist/fulltext.js';
-import { baseStreams, SliceReader } from '../src/fulltext/runtime/slices.mjs';
-import { ShortLists } from '../src/fulltext/runtime/packet-short-lists.mjs';
+import { baseStreams, SliceReader } from '../src/fulltext/runtime/extents.mjs';
+import { ShortLists } from '../src/fulltext/runtime/packet.mjs';
 import { PageCache } from '../src/fulltext/runtime/query-pages.mjs';
 import { newStats } from '../src/fulltext/runtime/paged-compact.mjs';
 import { openPackedDocumentLengths } from '../src/fulltext/runtime/resident-packed-document-lengths.mjs';
-import { decodeBranch, catalogStream } from '../src/fulltext/runtime/version-catalog.mjs';
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const getId = row => row.id, getFields = row => row.fields;
@@ -244,7 +245,6 @@ test('cancellation during successful atomic publication reports the committed sn
   const committed = await open(t, result.reference, bytes);
   assert.equal(committed.manifest.documents, 2);
 });
-
 
 test('merged runs stay exact, and updates read only the identities of the base', async t => {
   const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();

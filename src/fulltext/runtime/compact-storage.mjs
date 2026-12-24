@@ -1,9 +1,8 @@
 import { BOUNDED_POSITION_FORMAT } from './bounded-position-codec.mjs';
-import { readBuffer } from './byte-view.mjs';
-import { nodeInflate } from './node-inflate.mjs';
+import { readBuffer, PagedBytes, DiskMetadata, PAGE_BYTES, sharedPageCache } from './query-pages.mjs';
+import { nodeInflate } from './query-inflater.mjs';
 import { constants as bufferConstants } from 'node:buffer';
-import { PagedBytes, DiskMetadata, PAGE_BYTES, sharedPageCache } from './query-pages.mjs';
-import { leafView, readVarint, multi, consumed, HEADER_BYTES } from './descriptor-codec.mjs';
+import { leafView, readVarint, multi, consumed, HEADER_BYTES } from './hybrid-descriptors.mjs';
 
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 function add(stats, key, value = 1) { if (stats) stats[key] = (stats[key] ?? 0) + value; }

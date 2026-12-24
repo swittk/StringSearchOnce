@@ -1,20 +1,25 @@
 import { join } from 'node:path';
 import { openSync, closeSync } from 'node:fs';
 import { deflate } from './raw-deflate.mjs';
-import { readBuffer } from './byte-view.mjs';
+import { readBuffer } from './query-pages.mjs';
 import { ByteReader, ByteWriter } from './run-bytes.mjs';
 import { IdentityWalk } from './identity-graph.mjs';
 import { writeRemappedDocuments } from './remapped-document-build.mjs';
 import { ReorderingFiles } from './reordering-build-io.mjs';
 import { BufferedWriter, readAt, writeAll } from './paged-storage.mjs';
 import { upload } from './build-index.mjs';
-import { REMAPPED_DOCUMENT_FILES, REMAPPED_GROUP_ROWS, REMAPPED_HEADER_BYTES,
-  identityRows, ordinalBits, packOrdinals, unpackOrdinal,
+import {
+  REMAPPED_DOCUMENT_FILES, REMAPPED_GROUP_ROWS, REMAPPED_HEADER_BYTES, identityRows, ordinalBits,
+  packOrdinals, unpackOrdinal,
 } from './compact-original-identities.mjs';
-import { PACKED_DOCUMENT_LENGTH_FILE, PACKED_DOCUMENT_LENGTH_ENCODING, PACKED_DOCUMENT_LENGTH_ROWS,
+import {
+  PACKED_DOCUMENT_LENGTH_FILE, PACKED_DOCUMENT_LENGTH_ENCODING, PACKED_DOCUMENT_LENGTH_ROWS,
   encodePackedDocumentLengthPage, packedDocumentLengthDirectory, decodePackedDocumentLengthPage,
 } from './packed-document-lengths-codec.mjs';
-import { EXTENT_GROUP, EXTENT_STREAMS, INVERSE, FENCES, DEAD, FENCE_BLOCK, alignOrdinal, compareBytes, visitPage } from './extents.mjs';
+import {
+  EXTENT_GROUP, EXTENT_STREAMS, INVERSE, FENCES, DEAD, FENCE_BLOCK, alignOrdinal, compareBytes,
+  visitPage,
+} from './extents.mjs';
 
 const SPAN = 131072, CHUNK_ROWS = 32 * REMAPPED_GROUP_ROWS;
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));

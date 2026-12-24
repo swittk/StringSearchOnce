@@ -1,11 +1,11 @@
-import { BAND_COUNT, BAND_SYMBOLS } from './packet-bands.mjs';
-import { writeResidues } from './position-residues.mjs';
+import { BAND_COUNT, BAND_SYMBOLS } from './packet-format.mjs';
+import { writeResidues } from './bounded-position-codec.mjs';
 import { PacketModel, ABSENT } from './packet-model.mjs';
-import {Top64, witness, writeBounds} from './packet-proof.mjs';
+import { Top64, witness, writeBounds, scoreFrequency, lengthNormalization } from './ranking.mjs';
+
 // Input blocks are borrowed, verified ReorderingTermRows.block views.
 // Section writes must consume their argument synchronously. Abort the staged
 // generation on any error. The caller selects a format before writing.
-import {scoreFrequency, lengthNormalization} from './ranking.mjs';
 
 function requireWidth(ok) {
   if (!ok) throw new RangeError('Block outside packet format or reserved workspace');

@@ -2,19 +2,16 @@ import { SynchronousInflate } from './fulltext/runtime/synchronous-inflate.mjs';
 import { visitPostingTerms } from './postingBuildTerms';
 import { PostingPageBuilder } from './postingBuildPages';
 import {
-  POSTING_DESCRIPTOR_BYTES, postingNameKey, uint32At, unpackPostingPage,
-  type PostingDirectoryEntry, type PostingPageKind,
+  POSTING_DESCRIPTOR_BYTES, postingNameKey, uint32At, unpackPostingPage, type PostingDirectoryEntry,
+  type PostingPageKind, PostingReadMemory,
 } from './postingFormat';
-import { PostingRowTerms, PostingTermRun } from './postingRowTerms';
-import { PostingLexiconEntries } from './postingLexicon';
+import { PostingRowTerms, PostingTermRun, PostingRows } from './postingRows';
+import { PostingLexiconEntries } from './postingCache';
 import { decodePostingObjectIds } from './postingObjectIds';
 import {
   PostingPageSegment, PostingSegmentWriter, PostingWriteMemory, postingSegmentPageSizes,
-  writePostingRows,
-  type PostingByteSink, type PostingByteStore, type PostingSegmentEntry,
+  writePostingRows, type PostingByteSink, type PostingByteStore, type PostingSegmentEntry,
 } from './postingSegment';
-import { PostingReadMemory } from './postingReadMemory';
-import { PostingRows } from './postingRows';
 
 /** Stored bytes fetched together while a merge walks one page kind. */
 const readAheadBytes = 131072, leastAheadBytes = 16384;

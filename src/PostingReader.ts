@@ -1,31 +1,33 @@
-import { PostingLexiconPage } from './postingLexicon';
-import { compactPostingChunk, copyPostingChunkRange, countPostingChunkRange, postingChunkOrdinal, postingChunkOrdinals, seekPostingChunk, type PostingChunkValues } from './postingChunkValues';
+import {
+  PostingLexiconPage, ByteCache, CacheBudget, completeReads, type CacheBlocks, type PostingIndexCache,
+} from './postingCache';
+import {
+  compactPostingChunk, copyPostingChunkRange, countPostingChunkRange, postingChunkOrdinal,
+  postingChunkOrdinals, seekPostingChunk, type PostingChunkValues,
+} from './postingChunkValues';
 import { decodePostingObjectIds, postingObjectIdAt, type PostingObjectIdPage } from './postingObjectIds';
 import {
   cachePostingObjectId, cachedPostingObjectId, postingObjectIdBlockBytes, postingObjectIdBlockSize,
   type PostingObjectIdBlock,
 } from './postingObjectIdCache';
 import type { PostingBase } from './postingBase';
-import { PostingReadMemory } from './postingReadMemory';
 import {
-  POSTING_DESCRIPTOR_BYTES, POSTING_INDEX_COMPATIBILITY_VERSION, postingDescriptorAt as descriptorAt, uint32At,
-  comparePostingIds, foldPostingText, postingGrams,
+  PostingReadMemory, POSTING_DESCRIPTOR_BYTES, POSTING_INDEX_COMPATIBILITY_VERSION,
+  postingDescriptorAt as descriptorAt, uint32At, comparePostingIds, foldPostingText, postingGrams,
   postingNameKey, readPostingIds, inflatePostingPage, releasePostingPage, type PostingBytes,
-  type PostingManifest, type PostingPageKind, type PostingPageStore,
-  type PostingTerm, type PostingDirectoryEntry as DirectoryEntry,
-  type PostingChunk, type PostingName,
+  type PostingManifest, type PostingPageKind, type PostingPageStore, type PostingTerm,
+  type PostingDirectoryEntry as DirectoryEntry, type PostingChunk, type PostingName,
 } from './postingFormat';
 import { postingCursorDigest, readPostingCursor, writePostingCursor } from './postingCursor';
 import { caseSensitivePostingPrefix, lowercasePostingText } from './postingText';
 import { maxPostingPages } from './postingLimits';
-import { ByteCache, CacheBudget, completeReads, type CacheBlocks, type PostingIndexCache } from './postingCache';
 import {
   checkPostingQueryLength, createPostingKindRanks, createPostingTiers, postingQueryLimits,
-  postingTierRank, runPostingSearch,
-  type PostingHit, type PostingRankBoundary, type PostingSearchOptions, type PostingSearchPosition,
-  type PostingSearchResult, type PostingSearchSession, type PostingSearchSource, type PostingTier,
-  type PreparedPostingQuery,
+  postingTierRank, runPostingSearch, type PostingHit, type PostingRankBoundary,
+  type PostingSearchOptions, type PostingSearchPosition, type PostingSearchResult,
+  type PostingSearchSession, type PostingSearchSource, type PostingTier, type PreparedPostingQuery,
 } from './postingSearch';
+
 export {
   createPostingKindRanks, createPostingTiers, findBestPostingRank, postingTierRank,
   type PostingRankBoundary, type PostingSearchOptions, type PostingSearchResult, type PostingStage,
