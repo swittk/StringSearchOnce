@@ -7,27 +7,17 @@ import { join } from 'node:path';
 import { FullTextReader, buildFullTextIndex, createFullTextAnalyzer } from '../dist/fulltext.js';
 import { buildIndex } from '../src/fulltext/runtime/index.mjs';
 import { writePagedIndex, pagedFiles } from './helpers/fulltext-fixtures.mjs';
-import { repackHybrid } from '../src/fulltext/runtime/repack-hybrid.mjs';
-import { prepareDocumentRepack, repackDocumentGroups, BASE_GROUP_FILES, GROUP_INDEX_FILES } from '../src/fulltext/runtime/repack-document-groups.mjs';
-import { DocumentGroupTextReader } from '../src/fulltext/runtime/document-groups-reader.mjs';
+import { buildFixtureIndex, NativeFixtureReader } from './helpers/fulltext-fixtures.mjs';
+import { RemappedDocumentTextReader } from '../src/fulltext/runtime/remapped-document-storage.mjs';
 import { PageCache } from '../src/fulltext/runtime/paged-storage.mjs';
-import { memoryStore, sha256 } from './helpers/fulltext-fixtures.mjs';
-import { DocumentGroupTextReader as RuntimeDocumentGroupTextReader } from '../src/fulltext/runtime/document-groups-reader.mjs';
-import { PageCache as RuntimePageCache } from '../src/fulltext/runtime/paged-storage.mjs';
+import { memoryStore } from './helpers/fulltext-fixtures.mjs';
+import { createPackedDocumentLengthOwner } from '../src/fulltext/runtime/packed-document-lengths-storage.mjs';
 import { HYBRID_GROUP_ROWS } from '../src/fulltext/runtime/hybrid-descriptors.mjs';
 import { REMAPPED_INDEX_FILES } from '../src/fulltext/runtime/repack-remapped-index.mjs';
 
 const scratch = mkdtempSync(join(tmpdir(), 'sso-public-fulltext-'));
 after(() => rmSync(scratch, { recursive: true, force: true }));
 let fixtureNumber = 0;
-const repackLimits = {
-  maximumInputGroupBytes: 65536, maximumInputRawBytes: 65536,
-  scoreDictionary: { maximumRows: 16384, maximumHashSlots: 32768, maximumWorkspaceBytes: 2097152,
-    maximumProbe: 4096, maximumProbes: 2097152, maximumSortComparisons: 2097152 },
-};
-const documentLimits = { maximumDocuments: 8192, maximumInputFileBytes: 2097152, maximumOutputFileBytes: 2097152 };
-const json = value => Buffer.from(JSON.stringify(value) + '\n');
-const pin = bytes => ({ bytes: bytes.length, sha256: sha256(bytes) });
 function collectingSink(names) {
   const parts = new Map(names.map(name => [name, []]));
   return {
@@ -39,26 +29,17 @@ function collectingSink(names) {
     },
   };
 }
-async function fixture(rows, chunkRows = 2) {
+async function fixture(rows) {
+  return buildFixtureIndex(rows, scratch, { generation: 'synthetic-' + fixtureNumber++, persistDocumentLengths: true });
+}
+function oracle(rows, chunkRows = 2) {
   const index = buildIndex(rows, { positions: true, chunkRows, analyzer: createFullTextAnalyzer() });
   const directory = join(scratch, String(fixtureNumber++));
   const source = writePagedIndex(index, number => index.pages[number], directory);
-  const originals = new Map(pagedFiles.map(name => [name, readFileSync(join(directory, name))]));
-  const sourceBytes = json(source), baseSink = collectingSink(BASE_GROUP_FILES);
-  const base = await repackHybrid({
-    manifest: source, store: memoryStore(originals), sink: baseSink,
-    sourceManifestSha256: sha256(sourceBytes), limits: repackLimits,
+  const native = new Map(pagedFiles.map(name => [name, readFileSync(join(directory, name))]));
+  return new NativeFixtureReader(source, memoryStore(native), {
+    cache: new PageCache(65536),
   });
-  const baseStore = memoryStore(baseSink.files()), baseManifestBytes = json(base.manifest), baseProofBytes = json(base.report);
-  const plan = await prepareDocumentRepack({
-    sourceManifestBytes: sourceBytes, baseManifestBytes, baseProofBytes, store: baseStore,
-    inputPins: { sourceManifest: pin(sourceBytes), baseManifest: pin(baseManifestBytes), baseProof: pin(baseProofBytes) },
-    limits: documentLimits,
-  });
-  const output = collectingSink(GROUP_INDEX_FILES);
-  const grouped = await repackDocumentGroups({ plan, store: baseStore, sink: output, limits: documentLimits });
-  const files = output.files(), manifest = { generation: 'synthetic-' + fixtureNumber, source, layout: grouped.manifest };
-  return { rows, manifest, files };
 }
 function byteStore(data, beforeRead) {
   const calls = [];
@@ -95,11 +76,6 @@ function query(source, extra) {
     getFields: source.getFields, limit: 10, ...extra,
   };
 }
-function oracle(data) {
-  return new DocumentGroupTextReader(data.manifest.source, memoryStore(data.files), {
-    compactManifest: data.manifest.layout, cache: new PageCache(65536),
-  });
-}
 function deferred() {
   let resolve;
   const promise = new Promise(done => { resolve = done; });
@@ -123,7 +99,7 @@ const rows = [
 
 test('opt-in reader preserves exact ranking, current-source eligibility and original T objects', async () => {
   const data = await fixture(rows), store = byteStore(data), reader = new FullTextReader(data.manifest, store, { pageCacheBytes: 65536 });
-  const current = sources(rows), reference = oracle(data);
+  const current = sources(rows), reference = oracle(rows);
   current.objects.delete('c');
   current.objects.set('d', { key: 'd', text: ['no longer matching', 'delta'] });
   const currentRows = [];
@@ -401,36 +377,13 @@ test('prepared queries may overlap and clear keeps their immutable length plane'
   } finally { release.resolve(); await pending.catch(() => {}); reader.clear(); }
 });
 
-test('failed length preparation clears its owned cache for abort and read errors', async () => {
-  for (const cancel of [false, true]) {
-    const { prepareDenseDocumentLengths } = await import('../src/fulltext/runtime/dense-document-lengths.mjs');
-    const controller = new AbortController(), reason = Symbol(cancel ? 'abort page' : 'read page');
-    let cache, clearCalls = 0, retired = 0;
-    class PreparationBytes {
-      constructor(_store, _manifest, ownerCache) {
-        cache = ownerCache;
-        const owner = { retire() { retired++; cache.releaseReservation(token); } };
-        const token = cache.reserve('preparation-test', 128, owner, 'preparation-test:');
-        assert(token);
-      }
-      async documentPage() {
-        if (cancel) { controller.abort(reason); return Buffer.alloc(16); }
-        throw reason;
-      }
-      clear() { clearCalls++; cache.clear('preparation-test'); }
-    }
-    const pending = prepareDenseDocumentLengths({
-      manifest: { documents: 1, totalTokens: 1 },
-      compactManifest: { payload: { bytes: 16, sha256: 'payload' }, directory: { bytes: 16, sha256: 'directory' } },
-      store: {}, budgetBytes: 1024, signal: controller.signal, Bytes: PreparationBytes,
-    });
-    await rejectsSame(pending, reason);
-    assert(clearCalls > 0 && retired > 0);
-    assert.equal(cache.retained, 0);
-    assert.equal(cache.reservedBytes, 0);
-  }
+test('reader rejects incomplete document metadata before any storage reads', async () => {
+  const data = await fixture(rows), store = byteStore(data);
+  const layout = { ...data.manifest.layout };
+  delete layout.remappedDocuments;
+  assert.throws(() => new FullTextReader({ ...data.manifest, layout }, store), /requires remapped documents/);
+  assert.equal(store.calls.length, 0);
 });
-
 
 test('block windows preserve exact results across membership, descriptor and exhaustion changes', async () => {
   const crossingRows = [];
@@ -446,9 +399,9 @@ test('block windows preserve exact results across membership, descriptor and exh
   }
   const coverage = { withinBlockCrossing: false, descriptorChange: false, exhausted: false };
   for (const chunkRows of [2, 16]) {
-    const data = await fixture(crossingRows, chunkRows);
+    const data = await fixture(crossingRows);
     const reader = new FullTextReader(data.manifest, byteStore(data), { pageCacheBytes: 65536 });
-    const candidate = oracle(data), reference = oracle(data), current = sources(crossingRows);
+    const candidate = oracle(crossingRows, chunkRows), reference = oracle(crossingRows, chunkRows), current = sources(crossingRows);
     for (const ordinal of [0, 17, 33]) current.objects.delete(crossingRows[ordinal].id);
     current.objects.get(crossingRows[19].id).text = ['revised content', 'no query tokens'];
     const referenceRows = new Map();
@@ -512,13 +465,18 @@ function cacheHitStats() {
   return { cacheHits: 0, readCalls: 0, bytes: 0, metadataPages: 0 };
 }
 function runtimeCacheReader(data, store = memoryStore(data.files)) {
-  return new RuntimeDocumentGroupTextReader(data.manifest.source, store, {
-    compactManifest: data.manifest.layout, cache: new RuntimePageCache(1048576),
+  const cache = new PageCache(1048576);
+  const { source, layout } = data.manifest;
+  const documentLengths = createPackedDocumentLengthOwner({
+    store, cache, documents: source.documents, pin: layout.remappedDocuments.lengths.file,
+  });
+  return new RemappedDocumentTextReader(source, store, {
+    compactManifest: layout, cache, documentLengths,
   });
 }
 
 test('cached compact pages and hybrid descriptors complete synchronously with owned views', async () => {
-  const data = await fixture(rows), reader = runtimeCacheReader(data), stats = cacheHitStats();
+  const data = await fixture(Array.from({ length: 600 }, (_, i) => ({ id: String(i), title: 'alpha beta', body: 'gamma' }))), reader = runtimeCacheReader(data), stats = cacheHitStats();
   try {
     const term = await reader.metadata.term('alpha', stats);
     assert(term.blocks > 1);
@@ -552,7 +510,7 @@ test('cached compact pages and hybrid descriptors complete synchronously with ow
 test('pending compact fills preserve epochs and release leases before score awaits', { timeout: 10000 }, async () => {
   // Repeated block scores make the real score dictionary cheaper than literals.
   // The small general fixture selects literal scores and never reads scores.bin.
-  const data = await fixture([...rows, ...Array.from({ length: 96 }, (_, at) => ({
+  const data = await fixture([...rows, ...Array.from({ length: 8192 }, (_, at) => ({
     id: 'score-row-' + at, title: 'alpha beta', body: 'gamma alpha',
   }))]);
   assert.equal(data.manifest.layout.scores.mode, 'global');
@@ -566,7 +524,7 @@ test('pending compact fills preserve epochs and release leases before score awai
         return base.read(file, offset, length);
       },
     });
-    const reference = oracle(data), stats = cacheHitStats();
+    const reference = runtimeCacheReader(data), stats = cacheHitStats();
     try {
       const term = await reader.metadata.term('alpha', stats);
       const expected = await reference.metadata.block(term.firstBlock, cacheHitStats());
@@ -662,8 +620,8 @@ test('warm cached public searches preserve ALS reentry and cancellation across c
 });
 
 
-test('document-group generations compact through the ordinary byte contract', async () => {
-  const data = await fixture(rows, 2), source = sources(rows);
+test('remapped generations compact through the ordinary byte contract', async () => {
+  const data = await fixture(rows), source = sources(rows);
   const reader = new FullTextReader(data.manifest, byteStore(data), { pageCacheBytes: 65536 });
   const files = new Map();
   let merged;

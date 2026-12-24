@@ -9,7 +9,7 @@ import { PageCache } from '../src/fulltext/runtime/paged-storage.mjs';
 import { orderedWithin } from '../src/fulltext/runtime/ranking.mjs';
 import { fold, analyzerProfile, compileSourceProbe, compileOrderedProbe, compileAnalyzer } from '../src/fulltext/runtime/analyzer.mjs';
 import { memoryStore } from './helpers/fulltext-fixtures.mjs';
-import { prepareDocumentGroupLengths } from '../src/fulltext/runtime/document-groups-reader.mjs';
+import { prepareDenseDocumentLengths } from '../src/fulltext/runtime/dense-document-lengths.mjs';
 import { RemappedDocumentTextReader } from '../src/fulltext/runtime/remapped-document-storage.mjs';
 import { createPackedDocumentLengthOwner } from '../src/fulltext/runtime/packed-document-lengths-storage.mjs';
 
@@ -506,7 +506,7 @@ test('shortlist cancellation during identity loading prevents every source callb
 
 test('shortlist cleanup failure propagates before validation and never starts fallback', { timeout: 10000 }, async () => {
   const data = await standardFixture(), view = current(data.rows), store = memoryStore(data.files);
-  const lengths = await prepareDocumentGroupLengths({
+  const lengths = await prepareDenseDocumentLengths({
     manifest: data.manifest.source, compactManifest: data.manifest.layout, store, budgetBytes: MIB,
     generationIdentity: { generation: data.manifest.generation,
       sourceManifestSha256: data.manifest.layout.sourceManifestSha256 },
@@ -671,7 +671,7 @@ test('late shortlist ties across permutation spans keep exact scores and callbac
     title: 'alpha beta', body: 'extra '.repeat((i * 7) % 37),
   }));
   const data = await fixture(rows), view = current(rows), store = memoryStore(data.files);
-  const lengths = await prepareDocumentGroupLengths({
+  const lengths = await prepareDenseDocumentLengths({
     manifest: data.manifest.source, compactManifest: data.manifest.layout, store, budgetBytes: MIB,
     generationIdentity: { generation: data.manifest.generation,
       sourceManifestSha256: data.manifest.layout.sourceManifestSha256 },

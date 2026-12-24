@@ -4,21 +4,13 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CompactTextReader } from '../src/fulltext/runtime/paged-compact.mjs';
-import { HybridTextReader } from '../src/fulltext/runtime/hybrid-reader.mjs';
 import { buildIndex } from '../src/fulltext/runtime/index.mjs';
 import { writePagedIndex, pagedFiles } from './helpers/fulltext-fixtures.mjs';
 import { PageCache } from '../src/fulltext/runtime/paged-storage.mjs';
-import { compactFixture, memoryStore, sha256, deferred, within } from './helpers/fulltext-fixtures.mjs';
-import { repackHybrid } from '../src/fulltext/runtime/repack-hybrid.mjs';
-import { hybridFiles } from './helpers/fulltext-fixtures.mjs';
-
+import { NativeFixtureReader, memoryStore, deferred, within } from './helpers/fulltext-fixtures.mjs';
 const root = mkdtempSync(join(tmpdir(), 'sso-maxscore-'));
 after(() => rmSync(root, { recursive: true, force: true }));
 let serial = 0;
-const limits = { maximumInputGroupBytes: 65536, maximumInputRawBytes: 16384,
-  scoreDictionary: { maximumRows: 16384, maximumHashSlots: 32768, maximumWorkspaceBytes: 2097152,
-    maximumProbe: 4096, maximumProbes: 1048576, maximumSortComparisons: 1048576 } };
 async function fixture(rows, chunkRows = 2) {
   const index = buildIndex(rows, { positions: true, chunkRows });
   const directory = join(root, 'native-' + serial++);
@@ -28,20 +20,11 @@ async function fixture(rows, chunkRows = 2) {
     const bytes = readFileSync(join(directory, name)); files.set(name, bytes); sourceBytes += bytes.length;
   }
   assert(sourceBytes < 1048576);
-  const chunks = new Map();
-  for (const name of hybridFiles) chunks.set(name, []);
-  const packed = await repackHybrid({ manifest, store: memoryStore(files), limits,
-    sourceManifestSha256: sha256(Buffer.from(JSON.stringify(manifest) + '\n')),
-    sink: { write(name, bytes) { if (bytes.length) chunks.get(name).push(Buffer.from(bytes)); } } });
-  const hybrid = new Map();
-  for (const [name, values] of chunks) hybrid.set(name, Buffer.concat(values));
-  return { rows, manifest, compact: compactFixture(files, manifest),
-    hybrid: { manifest: packed.manifest, files: hybrid } };
+  return { rows, manifest, files };
 }
-function readerFor(data, kind = 'hybrid') {
-  const layout = data[kind], Reader = kind === 'hybrid' ? HybridTextReader : CompactTextReader;
-  return new Reader(data.manifest, memoryStore(layout.files), {
-    compactManifest: layout.manifest, cache: new PageCache(65536) });
+function readerFor(data) {
+  return new NativeFixtureReader(data.manifest, memoryStore(data.files), {
+    cache: new PageCache(65536) });
 }
 function sourceMap(rows, start = 0) {
   const sources = new Map();
@@ -76,8 +59,8 @@ function conserved(result) {
   assert(s.maxScoreNonEssentialProbes <= terms * s.maxScoreCandidates);
   assert.equal(s.maxScoreStateAllocatedBytes, terms * 30);
 }
-async function compare(data, kind, options, controlAlgorithm = 'exhaustive') {
-  const active = readerFor(data, kind), oracle = readerFor(data, kind);
+async function compare(data, options, controlAlgorithm = 'exhaustive') {
+  const active = readerFor(data), oracle = readerFor(data);
   try {
     const actual = await active.search({ ...options, algorithm: 'blockmax' });
     const expected = await oracle.search({ ...options, algorithm: controlAlgorithm });
@@ -98,8 +81,8 @@ const basic = { text: 'common rare', mode: 'or', limit: 1, weights: [1, 1], sour
 
 test('global MaxScore preserves exact scores while nonessential cursors lag and exhaust safely', async () => {
   const data = await fixture(strongRows);
-  for (const kind of ['compact', 'hybrid']) for (const weights of [[1, 1], [3, 1]]) {
-    const active = readerFor(data, kind), oracle = readerFor(data, kind), cursors = [];
+  for (const weights of [[1, 1], [3, 1]]) {
+    const active = readerFor(data), oracle = readerFor(data), cursors = [];
     const create = active.createCursor.bind(active);
     active.createCursor = (...args) => { const cursor = create(...args); cursors.push(cursor); return cursor; };
     try {
@@ -136,7 +119,7 @@ test('MaxScore keeps original Float64 query-order sums for skewed and repeated t
     for (let at = 0; at < words.length; at++) query.push(words[(shift + at) % words.length]);
     if (shift % 2) query.push(query[0]);
     for (const weights of [[1, 1], [3, 1]]) {
-      const { actual } = await compare(data, 'hybrid', {
+      const { actual } = await compare(data, {
         text: query.join(' '), mode: 'or', weights, limit: 4, sourcePolicy: 'snapshot' });
       conserved(actual); activations += actual.stats.maxScoreActivations;
     }
@@ -148,14 +131,14 @@ test('MaxScore keeps original Float64 query-order sums for skewed and repeated t
     { id: 'b', title: 'alpha', body: 'กา' },
   ], 1);
   for (const text of ['東京 café กา', 'cafe\u0301 東京 東京', 'กา alpha'])
-    await compare(unicode, 'hybrid', { text, mode: 'or', weights: [3, 1], limit: 2, sourcePolicy: 'snapshot' });
+    await compare(unicode, { text, mode: 'or', weights: [3, 1], limit: 2, sourcePolicy: 'snapshot' });
 });
 
 test('MaxScore retains equality at prefix and partial-bound tie boundaries', async () => {
   const prefixData = await fixture([
     { id: 'z', title: 'alpha', body: '' }, { id: 'a', title: 'beta', body: '' },
   ], 1);
-  const prefix = await compare(prefixData, 'hybrid', { ...basic, text: 'alpha beta' });
+  const prefix = await compare(prefixData, { ...basic, text: 'alpha beta' });
   assert.equal(prefix.actual.results[0].id, 'a');
   assert.equal(prefix.actual.stats.maxScoreNonEssentialTerms, 0);
   const rows = Array.from({ length: 64 }, (_, at) => ({
@@ -182,13 +165,13 @@ test('MaxScore derives thresholds only from current-source eligible retained hit
   const data = await fixture(rows), current = sourceMap(rows, 20);
   const options = { ...basic, sourcePolicy: 'current', sourceBatch: 32, limit: 3,
     fetchSources: async ids => sourceRows(ids, current) };
-  const found = await compare(data, 'hybrid', options);
+  const found = await compare(data, options);
   assert.equal(found.actual.results.length, 3);
   assert(found.actual.results.every(row => current.has(row.id))); conserved(found.actual);
-  const missing = await compare(data, 'hybrid', { ...options, fetchSources: async () => [] });
+  const missing = await compare(data, { ...options, fetchSources: async () => [] });
   assert.deepEqual(missing.actual.results, []); assert.equal(missing.actual.stats.maxScoreActivations, 0);
   const strong = await fixture(strongRows);
-  const { actual } = await compare(strong, 'hybrid', { ...basic, sourcePolicy: 'current', sourceBatch: 1,
+  const { actual } = await compare(strong, { ...basic, sourcePolicy: 'current', sourceBatch: 1,
     fetchSources: async ids => ids.map(id => ({ id, title: 'common', body: '' })) });
   // Essential indexed terms do not become required current-source terms.
   assert.equal(actual.results[0].id, strongRows[320].id);
@@ -209,7 +192,7 @@ test('MaxScore falls back exactly for other modes unsupported weights and empty 
     cases.push({ text: 'alpha beta', mode: 'or', weights, limit: 3, sourcePolicy: 'snapshot' });
   cases.push({ ...basic, limit: 0 }, { ...basic, text: '' }, { ...basic, text: 'missing' });
   for (const options of cases) {
-    const { actual, expected } = await compare(data, 'hybrid', options, 'blockmax');
+    const { actual, expected } = await compare(data, options, 'blockmax');
     assert.deepEqual(actual.stats, expected.stats);
     assert.equal(actual.stats.maxScoreStateAllocatedBytes, undefined);
   }
@@ -221,7 +204,7 @@ test('MaxScore held nonessential I/O preserves ALS cancellation concurrent searc
   const owners = new Map(), observed = new Set(), fetched = new Set(), finished = new Set();
   const entered = deferred(), release = deferred(), controller = new AbortController(), reason = Object.freeze({ cancelled: 'nonessential' });
   const sources = sourceMap(strongRows);
-  const create = active.createCursor.bind(active), readBlock = active.metadata.blockInto.bind(active.metadata);
+  const create = active.createCursor.bind(active), readBlock = active.metadata.block.bind(active.metadata);
   const finish = active.finishQuery.bind(active); let hold = true, pending;
   active.createCursor = (term, stats, query, signal, constant) => {
     const owner = context.getStore(); assert([held, surviving, recovery].includes(owner));
@@ -233,9 +216,9 @@ test('MaxScore held nonessential I/O preserves ALS cancellation concurrent searc
     }
     return cursor;
   };
-  active.metadata.blockInto = async (ordinal, output, stats) => {
+  active.metadata.block = async (ordinal, stats) => {
     const owner = owners.get(stats); assert.strictEqual(context.getStore(), owner);
-    const value = await readBlock(ordinal, output, stats); assert.strictEqual(context.getStore(), owner);
+    const value = await readBlock(ordinal, stats); assert.strictEqual(context.getStore(), owner);
     if (owner.nonessential) {
       assert.equal(stats.maxScoreActivations, 1); assert(stats.maxScoreNonEssentialProbes > 0);
       observed.add(owner);
@@ -282,10 +265,10 @@ test('MaxScore preserves native source reentry and arbitrary failure identity af
   const context = new AsyncLocalStorage(), outer = { query: 'outer' }, inner = { query: 'inner' };
   const sources = sourceMap(strongRows);
   const options = { ...basic, sourcePolicy: 'current', sourceBatch: 1 };
-  const readBlock = active.metadata.blockInto.bind(active.metadata);
-  active.metadata.blockInto = async (ordinal, output, stats) => {
+  const readBlock = active.metadata.block.bind(active.metadata);
+  active.metadata.block = async (ordinal, stats) => {
     const owner = context.getStore(); assert(owner === outer || owner === inner);
-    const value = await readBlock(ordinal, output, stats); assert.strictEqual(context.getStore(), owner); return value;
+    const value = await readBlock(ordinal, stats); assert.strictEqual(context.getStore(), owner); return value;
   };
   let nested;
   try {
@@ -321,7 +304,7 @@ test('MaxScore preserves native source reentry and arbitrary failure identity af
   }
   for (const reason of [undefined, Object.freeze({ failure: 'metadata' })]) {
     const faulty = readerFor(data); let probing = false, finished = 0, queryStats;
-    const create = faulty.createCursor.bind(faulty), block = faulty.metadata.blockInto.bind(faulty.metadata);
+    const create = faulty.createCursor.bind(faulty), block = faulty.metadata.block.bind(faulty.metadata);
     const finish = faulty.finishQuery.bind(faulty);
     faulty.createCursor = (...args) => {
       queryStats = args[1]; const cursor = create(...args);
@@ -330,12 +313,12 @@ test('MaxScore preserves native source reentry and arbitrary failure identity af
       }
       return cursor;
     };
-    faulty.metadata.blockInto = async (...args) => { if (probing) throw reason; return await block(...args); };
+    faulty.metadata.block = async (...args) => { if (probing) throw reason; return await block(...args); };
     faulty.finishQuery = async query => { try { await finish(query); } finally { finished++; } };
     try {
       await rejectsSame(faulty.search({ ...basic, algorithm: 'blockmax' }), reason);
       assert.equal(queryStats.maxScoreActivations, 1); assert(queryStats.maxScoreNonEssentialProbes > 0); assert.equal(finished, 1);
-      faulty.metadata.blockInto = block;
+      faulty.metadata.block = block;
       const recovered = await faulty.search({ ...basic, algorithm: 'blockmax' });
       assert.equal(recovered.results[0].id, strongRows[320].id); conserved(recovered); assert.equal(finished, 2);
     } finally { faulty.clear(); }
@@ -344,8 +327,8 @@ test('MaxScore preserves native source reentry and arbitrary failure identity af
 
 test('covered block bounds reject weak candidates before document length and score reads', async () => {
   const data = await fixture(strongRows);
-  for (const kind of ['compact', 'hybrid']) for (const weights of [[1, 1], [3, 1]]) {
-    const { actual, expected } = await compare(data, kind, { ...basic, weights });
+  for (const weights of [[1, 1], [3, 1]]) {
+    const { actual, expected } = await compare(data, { ...basic, weights });
     conserved(actual);
     assert(actual.stats.maxScoreBlockRejections > 0);
     assert(actual.stats.maxScoreBlockRejections <= actual.stats.maxScorePartialRejections);
@@ -364,8 +347,8 @@ test('covered block bounds retain the global maximum beyond a lagging descriptor
       body: 'rare '.repeat(rare) + 'padding '.repeat(length - common - rare) };
   });
   const data = await fixture(rows);
-  for (const kind of ['compact', 'hybrid']) for (const weights of [[1, 1], [3, 1]]) {
-    const active = readerFor(data, kind), oracle = readerFor(data, kind);
+  for (const weights of [[1, 1], [3, 1]]) {
+    const active = readerFor(data), oracle = readerFor(data);
     const create = active.createCursor.bind(active);
     let lateSeekWasBeyondDescriptor = false;
     active.createCursor = (...args) => {
@@ -396,8 +379,8 @@ test('covered block bounds retain equal-score candidates for lexical tie resolut
     title: 'common', body: at === 0 || at === 80 ? 'rare rare rare' : 'padding padding padding',
   }));
   const data = await fixture(rows, 1);
-  for (const kind of ['compact', 'hybrid']) for (const weights of [[1, 1], [3, 1]]) {
-    const { actual, expected } = await compare(data, kind, { ...basic, weights });
+  for (const weights of [[1, 1], [3, 1]]) {
+    const { actual, expected } = await compare(data, { ...basic, weights });
     conserved(actual);
     assert.equal(actual.results[0].id, 'a-later');
     assert.equal(actual.stats.maxScoreActivations, 1);
@@ -417,8 +400,8 @@ test('covered block windows stop before an absent cursor enters an unloaded bloc
       body: 'alpha '.repeat(alpha) + 'beta '.repeat(beta) + 'padding '.repeat(length - 1 - alpha - beta) };
   });
   const data = await fixture(rows);
-  for (const suspend of [false, true]) for (const kind of ['compact', 'hybrid']) for (const weights of [[1, 1], [3, 1]]) {
-    const active = readerFor(data, kind), oracle = readerFor(data, kind);
+  for (const suspend of [false, true]) for (const weights of [[1, 1], [3, 1]]) {
+    const active = readerFor(data), oracle = readerFor(data);
     const create = active.createCursor.bind(active);
     let partialUnloadedWindow = false;
     active.createCursor = (...args) => {
@@ -450,8 +433,8 @@ test('covered block windows stop before an absent cursor enters an unloaded bloc
 
 test('covered block skips leave nonessential cursors for competitive probes', async () => {
   const data = await fixture(strongRows);
-  for (const kind of ['compact', 'hybrid']) for (const weights of [[1, 1], [3, 1]]) {
-    const active = readerFor(data, kind), oracle = readerFor(data, kind);
+  for (const weights of [[1, 1], [3, 1]]) {
+    const active = readerFor(data), oracle = readerFor(data);
     const create = active.createCursor.bind(active);
     let activeSeeks = 0, seeksWithoutProbe = 0, previousProbes = 0;
     active.createCursor = (...args) => {
@@ -495,8 +478,8 @@ test('prepared scoring preserves the original binary64 operation order at short 
   });
   const data = await fixture(rows, 256);
   const average = data.manifest.totalTokens / total, idf = Math.log1p(0.5 / (total + 0.5));
-  for (const kind of ['compact', 'hybrid']) for (const weights of [[1, 1], [3, 1], [0.5, 0.5]]) {
-    const reader = readerFor(data, kind);
+  for (const weights of [[1, 1], [3, 1], [0.5, 0.5]]) {
+    const reader = readerFor(data);
     let pageWaits = 0, headWaits = 0;
     // Exercise both waits around the length lookup. One pass keeps
     // asynchronous boundaries even for a resident page or posting.
@@ -596,10 +579,10 @@ test('query-order scores preserve moving absent prefixes and suffixes beyond a w
   }));
   const data = await fixture(rows, 12);
   let active = 0;
-  for (const kind of ['compact', 'hybrid']) for (const weights of [[1, 1], [3, 1]]) {
+  for (const weights of [[1, 1], [3, 1]]) {
     for (const position of [0, 20, 40]) {
       const tokens = terms.slice(); tokens.splice(position, 0, 'shared');
-      const { actual } = await compare(data, kind, { ...basic, weights, limit: 5, text: tokens.join(' ') });
+      const { actual } = await compare(data, { ...basic, weights, limit: 5, text: tokens.join(' ') });
       conserved(actual);
       assert.equal(actual.stats.maxScoreStateAllocatedBytes, tokens.length * 30);
       active += actual.stats.maxScoreCandidates;
@@ -608,7 +591,7 @@ test('query-order scores preserve moving absent prefixes and suffixes beyond a w
   assert(active > 0);
   // The eligible set never fills this heap, even with every term
   // present. No threshold is published during this search.
-  const { actual } = await compare(data, 'hybrid', {
+  const { actual } = await compare(data, {
     ...basic, limit: rows.length + 1, text: ['shared', ...terms].join(' '),
   });
   assert.equal(actual.results.length, rows.length);
@@ -629,9 +612,9 @@ test('tied essentials inside an absent interval preserve weak blocks and a later
   });
   const data = await fixture(rows);
   let rejected = 0;
-  for (const kind of ['compact', 'hybrid']) for (const weights of [[1, 1], [3, 1]]) {
+  for (const weights of [[1, 1], [3, 1]]) {
     for (const text of ['left common alpha seed beta right', 'right beta seed alpha common left']) {
-      const { actual } = await compare(data, kind, { ...basic, weights, text });
+      const { actual } = await compare(data, { ...basic, weights, text });
       conserved(actual);
       assert.equal(actual.results[0].id, rows[320].id);
       assert(actual.stats.maxScoreCandidates > 0);
@@ -645,17 +628,15 @@ test('missing outer terms at competitive documents preserve exact scores in both
   const rows = strongRows.map((row, at) => ({ ...row,
     title: at === 320 ? '' : at === 1 ? 'common' : 'common frequent often' }));
   const data = await fixture(rows);
-  for (const kind of ['compact', 'hybrid']) {
-    // Every placement of the rare cursor, and probes on either side,
-    // must preserve the original addition order and the covered endpoint.
-    for (const text of ['rare frequent common often', 'often common frequent rare', 'often rare common frequent',
-      'frequent often rare common', 'rare common often frequent', 'common rare often frequent',
-      'common often rare frequent', 'common often frequent rare']) {
-      const { actual } = await compare(data, kind, { ...basic, text });
-      conserved(actual);
-      assert(actual.stats.maxScoreNonEssentialProbes > 0);
-      assert.equal(actual.results[0].id, rows[320].id);
-    }
+  // Every placement of the rare cursor, and probes on either side,
+  // must preserve the original addition order and the covered endpoint.
+  for (const text of ['rare frequent common often', 'often common frequent rare', 'often rare common frequent',
+    'frequent often rare common', 'rare common often frequent', 'common rare often frequent',
+    'common often rare frequent', 'common often frequent rare']) {
+    const { actual } = await compare(data, { ...basic, text });
+    conserved(actual);
+    assert(actual.stats.maxScoreNonEssentialProbes > 0);
+    assert.equal(actual.results[0].id, rows[320].id);
   }
 });
 
@@ -665,9 +646,8 @@ test('essential membership survives suspended loads and advances across a tie', 
   const rows = strongRows.map((row, at) => ({ ...row, body:
     at < 4 || at >= 230 ? 'seed' : at >= 100 && at < 128 ? 'north east west' : 'padding' }));
   const data = await fixture(rows);
-  for (const text of ['north common east seed west', 'common north east seed west', 'north east seed west common'])
-  for (const kind of ['compact', 'hybrid']) {
-    const active = readerFor(data, kind), oracle = readerFor(data, kind);
+  for (const text of ['north common east seed west', 'common north east seed west', 'north east seed west common']) {
+    const active = readerFor(data), oracle = readerFor(data);
     const create = active.createCursor.bind(active), calls = new Map();
     active.createCursor = (...args) => {
       const [term, stats] = args, cursor = create(...args);
@@ -699,47 +679,45 @@ test('essential membership survives suspended loads and advances across a tie', 
       const expected = await oracle.search({ ...options, algorithm: 'exhaustive' });
       exact(actual, expected); conserved(actual);
       assert([...calls.values()].some(seen => seen.size === 3),
-        JSON.stringify([kind, actual.stats.maxScoreNonEssentialTerms, [...calls.values()].map(s => s.size)]));
+        JSON.stringify([actual.stats.maxScoreNonEssentialTerms, [...calls.values()].map(s => s.size)]));
     } finally { active.clear(); oracle.clear(); }
   }
 });
 
 test('short and long token lists resolve repeated hits and misses only once', async () => {
   const data = await fixture(strongRows);
-  for (const kind of ['compact', 'hybrid']) {
-    const reader = readerFor(data, kind), oracle = readerFor(data, kind);
-    const calls = [], lookup = reader.metadata.term.bind(reader.metadata);
-    reader.metadata.term = async (token, ...args) => {
-      calls.push(token);
-      return lookup(token, ...args);
-    };
-    try {
-      const baseline = await oracle.search({ ...basic, algorithm: 'exhaustive' });
-      for (const length of [1, 15, 16, 17, 33]) {
-        const words = Array.from({ length }, (_, i) => ['common', 'absentword', 'rare', 'common'][i % 4]);
-        calls.length = 0;
-        const actual = await reader.search({ ...basic, text: words.join(' ') });
-        assert.deepEqual(calls, [...new Set(words)]);
-        assert.deepEqual(actual.expansion.tokens, words);
-        const groups = actual.expansion.groups;
-        assert.equal(groups.length, length);
-        assert.equal(new Set(groups).size, length);
-        for (let i = 0; i < length; i++) {
-          const term = words[i];
-          if (term === 'absentword') assert.deepEqual(groups[i], []);
-          else {
-            assert.equal(groups[i][0].term, term);
-            if (i !== words.indexOf(term)) assert.notStrictEqual(groups[i][0], groups[words.indexOf(term)][0]);
-          }
-        }
-        if (length > 1) {
-          assert.equal(actual.results[0].id, baseline.results[0].id);
-          assert.equal(bits(actual.results[0].score), bits(baseline.results[0].score));
-          assert.equal(actual.stats.maxScoreStateAllocatedBytes, 60);
+  const reader = readerFor(data), oracle = readerFor(data);
+  const calls = [], lookup = reader.metadata.term.bind(reader.metadata);
+  reader.metadata.term = async (token, ...args) => {
+    calls.push(token);
+    return lookup(token, ...args);
+  };
+  try {
+    const baseline = await oracle.search({ ...basic, algorithm: 'exhaustive' });
+    for (const length of [1, 15, 16, 17, 33]) {
+      const words = Array.from({ length }, (_, i) => ['common', 'absentword', 'rare', 'common'][i % 4]);
+      calls.length = 0;
+      const actual = await reader.search({ ...basic, text: words.join(' ') });
+      assert.deepEqual(calls, [...new Set(words)]);
+      assert.deepEqual(actual.expansion.tokens, words);
+      const groups = actual.expansion.groups;
+      assert.equal(groups.length, length);
+      assert.equal(new Set(groups).size, length);
+      for (let i = 0; i < length; i++) {
+        const term = words[i];
+        if (term === 'absentword') assert.deepEqual(groups[i], []);
+        else {
+          assert.equal(groups[i][0].term, term);
+          if (i !== words.indexOf(term)) assert.notStrictEqual(groups[i][0], groups[words.indexOf(term)][0]);
         }
       }
-    } finally { reader.clear(); oracle.clear(); }
-  }
+      if (length > 1) {
+        assert.equal(actual.results[0].id, baseline.results[0].id);
+        assert.equal(bits(actual.results[0].score), bits(baseline.results[0].score));
+        assert.equal(actual.stats.maxScoreStateAllocatedBytes, 60);
+      }
+    }
+  } finally { reader.clear(); oracle.clear(); }
 });
 
 test('MaxScore ranks equal maxima in query order on each side of the short sort boundary', async () => {
@@ -757,7 +735,7 @@ test('MaxScore ranks equal maxima in query order on each side of the short sort 
     const keys = words.slice(0, count);
     for (const terms of [keys, [...keys].reverse(), [...keys.slice(3), ...keys.slice(0, 3)]]) {
       for (const weights of [[1, 1], [3, 1]]) {
-        const { actual } = await compare(data, 'hybrid', {
+        const { actual } = await compare(data, {
           text: terms.join(' '), mode: 'or', weights, limit: 4, sourcePolicy: 'snapshot',
         });
         conserved(actual);

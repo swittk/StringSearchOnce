@@ -1,8 +1,6 @@
 import { CompactTextReader, BlockCursor } from './paged-compact.mjs';
 import { PAGE_BYTES } from './query-pages.mjs';
-import { HybridBytes, HybridMetadata } from './hybrid-storage.mjs';
 import { decodeHead, decodeSingleton, decodePositions } from './hybrid-codec.mjs';
-import { prepareDenseDocumentLengths } from './dense-document-lengths.mjs';
 import { BOUNDED_POSITION_FORMAT, BOUNDED_POSITION_TAG } from './bounded-position-codec.mjs';
 import { createPositionBudget, indexedPositionLengths, decodeBoundedPositions } from './bounded-position-reader.mjs';
 function add(stats, name, value = 1) { stats[name] = (stats[name] ?? 0) + value; }
@@ -99,8 +97,6 @@ export class HybridCursor extends BlockCursor {
 /** Shares the scorer, traversal, ranking, source batching and cancellation loop.
  * Query scratch belongs to one cursor in one search; no native posting stream. */
 export class HybridTextReader extends CompactTextReader {
-  createBytes(store, manifest, cache) { return new HybridBytes(store, manifest, cache); }
-  createMetadata(manifest, bytes) { return new HybridMetadata(manifest, bytes); }
   beginQuery() {
     if (this.bytes.manifest.format === BOUNDED_POSITION_FORMAT)
       return { positionBudget: createPositionBudget() };
@@ -123,8 +119,4 @@ export class HybridTextReader extends CompactTextReader {
     return cursor;
   }
   finishQuery() {}
-}
-
-export function prepareHybridDocumentLengths(options) {
-  return prepareDenseDocumentLengths({ ...options, Bytes: HybridBytes });
 }

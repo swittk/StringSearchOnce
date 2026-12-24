@@ -1,5 +1,5 @@
 import { selectIdentity } from './identity-graph.mjs';
-import { HybridCursor } from './hybrid-reader.mjs';
+import { HybridCursor, HybridTextReader } from './hybrid-reader.mjs';
 import { packetStart, wideBlock, fusedLoad } from './packet.mjs';
 import { packetResidues } from './packet-position-reader.mjs';
 import { shardTerm, shardTerms } from './term-shards.mjs';
@@ -11,8 +11,7 @@ import { FullHeadDecoder } from './full-head-decoder.mjs';
 import { PagedBytes, PAGE_BYTES } from './query-pages.mjs';
 import { ResidentHybridBytes } from './resident-score-dictionary.mjs';
 import { HybridMetadata } from './hybrid-storage.mjs';
-import { DocumentGroupTextReader } from './document-groups-reader.mjs';
-import { isDocumentGroupFormat } from './document-groups-codec.mjs';
+import { BOUNDED_POSITION_FORMAT } from './bounded-position-codec.mjs';
 import { SynchronousMetadataInflater } from './synchronous-metadata-inflater.mjs';
 import { REMAPPED_DOCUMENT_FILES, REMAPPED_GROUP_ROWS, REMAPPED_HEADER_BYTES,
   IDENTITY_PAGE_HEADER_BYTES, ordinalBits, identityRows, validateRemappedHeader,
@@ -370,7 +369,7 @@ export class RemappedDocumentBytes extends ResidentHybridBytes {
       identityFrameAllocations: 0, identityFrameBytes: 0, identityLookups: 0,
       identityOutputBytes: 0, maximumIdentityFrameBytes: 0 };
   }
-  acceptsFormat(format) { return isDocumentGroupFormat(format) || format === PACKET_FORMAT; }
+  acceptsFormat(format) { return format === BOUNDED_POSITION_FORMAT || format === PACKET_FORMAT; }
   bindLengths(owner) {
     assert(owner && typeof owner.readPage === 'function' && typeof owner.readFullLength === 'function',
       'exact paged length owner is required');
@@ -437,7 +436,6 @@ export class RemappedDocumentBytes extends ResidentHybridBytes {
     };
     return value instanceof Promise ? value.then(page) : page(value);
   }
-  assertDocumentRows(page, rows) { assert(page.count === rows, 'document page count differs'); }
   documentPageBackingBytes(page) {
     return page.lengths?.buffer?.byteLength ?? 0;
   }
@@ -732,7 +730,7 @@ class PacketMetadata extends RemappedDocumentMetadata {
   }
 }
 
-export class RemappedDocumentTextReader extends DocumentGroupTextReader {
+export class RemappedDocumentTextReader extends HybridTextReader {
   beginQuery() {
     if (this.bytes.manifest.packet) return { positionBudget: createPositionBudget() };
     const query = super.beginQuery() ?? {};

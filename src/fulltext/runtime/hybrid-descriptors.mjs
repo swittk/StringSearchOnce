@@ -1,5 +1,4 @@
 import { putUint, readUint, encodeIntegers, readIntegers } from './hybrid-codec.mjs';
-export const HYBRID_FORMAT = 'private-hybrid-fts-postings-5';
 export const HYBRID_GROUP_ROWS = 128, HYBRID_HEADER_BYTES = 48;
 export const HYBRID_FRAME_HEADER = 16, HYBRID_RECORD_BYTES = 48;
 // In-memory only. Singletons have last === first, so the second word

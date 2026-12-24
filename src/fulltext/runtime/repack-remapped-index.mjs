@@ -16,7 +16,6 @@ import { REMAPPED_DOCUMENT_FILES } from './compact-original-identities.mjs';
 import { encodePackedDocumentLengthPage, packedDocumentLengthDirectory, decodePackedDocumentLengthPage,
   PACKED_DOCUMENT_LENGTH_FILE, PACKED_DOCUMENT_LENGTH_ENCODING,
   PACKED_DOCUMENT_LENGTH_ROWS } from './packed-document-lengths-codec.mjs';
-import { DOCUMENT_LENGTH_FILE, createDocumentLengthWriter } from './repack-document-groups.mjs';
 import { repackPositionPages, positionPageLayout } from './repack-position-pages.mjs';
 import { fileByteStore } from './paged-storage.mjs';
 import { cleanupAll } from './owned-resources.mjs';
@@ -83,6 +82,46 @@ export async function inspectSource(inputs, source, check, plan) {
   expected.maximumBlockPositions = source.positions === 'residues' ? 0
     : Math.min(expected.positions, 256 * expected.maximumDocumentLength);
   return { expected, proof: { sourceFiles }, maximumInputBlockBytes };
+}
+
+const DOCUMENT_LENGTH_FILE = 'document-lengths.u16';
+const DOCUMENT_LENGTH_ENCODING = 'uint16-le-65535-overflow';
+const DOCUMENT_LENGTH_CHUNK_BYTES = 65536;
+
+/** Private bounded writer shared by conversion and guarded preparation.
+ * write consumes each borrowed view synchronously. The caller owns output
+ * cleanup and must close this writer if an append or its sink fails. */
+export function createDocumentLengthWriter({ documents, write, check = () => {} }) {
+  assert(Number.isSafeInteger(documents) && documents >= 0 &&
+    Number.isSafeInteger(documents * 2) && typeof write === 'function' && typeof check === 'function',
+  'Invalid document length stream writer');
+  check();
+  const bytes = documents * 2;
+  let buffer = Buffer.allocUnsafeSlow(DOCUMENT_LENGTH_CHUNK_BYTES), digest = createHash('sha256'), at = 0, rows = 0;
+  const close = () => { buffer = undefined; digest = undefined; at = 0; };
+  const flush = () => {
+    check();
+    if (at) {
+      const view = buffer.subarray(0, at);
+      digest.update(view); write(view); at = 0;
+    }
+  };
+  return {
+    append(length) {
+      assert(buffer && rows < documents && Number.isInteger(length) && length >= 0 && length <= 0xffffffff,
+        'Invalid document length stream row');
+      buffer.writeUInt16LE(Math.min(length, 65535), at); at += 2; rows++;
+      if (at === buffer.length) flush();
+    },
+    finish() {
+      try {
+        assert(buffer && rows === documents, 'Document length stream row count differs');
+        flush();
+        return { encoding: DOCUMENT_LENGTH_ENCODING, file: { bytes, sha256: digest.digest('hex') } };
+      } finally { close(); }
+    },
+    close,
+  };
 }
 
 export async function writeLengths({ documents, length: lengthOf, files, budget, persistDocumentLengths, check }) {

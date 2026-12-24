@@ -3,14 +3,11 @@ import { PageCache } from '../src/fulltext/runtime/paged-storage.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FullTextReader, createFullTextAnalyzer } from '../dist/fulltext.js';
-import { buildIndex } from '../src/fulltext/runtime/index.mjs';
-import { writePagedIndex, pagedFiles } from './helpers/fulltext-fixtures.mjs';
-import { repackHybrid } from '../src/fulltext/runtime/repack-hybrid.mjs';
-import { BASE_GROUP_FILES } from '../src/fulltext/runtime/repack-document-groups.mjs';
+import { buildFixtureIndex } from './helpers/fulltext-fixtures.mjs';
 import { writeRemappedDocuments } from '../src/fulltext/runtime/remapped-document-build.mjs';
 import { ReorderingBudget } from '../src/fulltext/runtime/reordering-build-budget.mjs';
 import { REMAPPED_DOCUMENT_FILES, packOrdinals, unpackOrdinal } from '../src/fulltext/runtime/compact-original-identities.mjs';
@@ -21,9 +18,6 @@ import { memoryStore, deferred, within } from './helpers/fulltext-fixtures.mjs';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const getId = row => row.key, getFields = row => row.lines;
 const turn = () => new Promise(resolve => setImmediate(resolve));
-const limits = { maximumInputGroupBytes: 65536, maximumInputRawBytes: 16384,
-  scoreDictionary: { maximumRows: 16384, maximumHashSlots: 32768, maximumWorkspaceBytes: 2097152,
-    maximumProbe: 4096, maximumProbes: 2097152, maximumSortComparisons: 2097152 } };
 function sink(names) {
   const chunks = new Map(names.map(name => [name, []]));
   return {
@@ -33,7 +27,7 @@ function sink(names) {
     files() { return new Map([...chunks].map(([name, parts]) => [name, Buffer.concat(parts)])); },
   };
 }
-async function fixture(rows = 600, suffix = '', longLengths) {
+async function fixture(rows = 600, suffix = '', longLengths, publicIndex = false) {
   const directory = mkdtempSync(join(tmpdir(), 'public-remapped-'));
   try {
     const original = Array.from({ length: rows }, (_, row) => ({
@@ -52,48 +46,31 @@ async function fixture(rows = 600, suffix = '', longLengths) {
     }
     const count = original.length, newToOld = new Uint32Array(count), oldToNew = new Uint32Array(count);
     for (let row = 0; row < count; row++) newToOld[row] = oldToNew[row] = count - row - 1;
-    const indexRows = Array.from(newToOld, old => ({ id: original[old].key,
-      title: original[old].lines[0], body: original[old].lines[1] }));
-    const index = buildIndex(indexRows, { positions: true, chunkRows: 128,
-      analyzer: longLengths ? createFullTextAnalyzer('character-bigram') : undefined });
-    const source = writePagedIndex(index, number => index.pages[number], join(directory, 'paged'));
-    const native = new Map(pagedFiles.map(name => [name, readFileSync(join(directory, 'paged', name))]));
-    const reorderedLengths = new Uint32Array(count), originalLengths = new Uint32Array(count);
-    for (let row = 0; row < count; row++) {
-      reorderedLengths[row] = native.get('documents.bin').readUInt32LE(row * 16);
-      originalLengths[newToOld[row]] = reorderedLengths[row];
+    const options = { getId, getFields, generation: 'public-remapped-fixture',
+      analyzer: longLengths ? createFullTextAnalyzer('character-bigram') : createFullTextAnalyzer() };
+    const current = original.filter(row => row.key !== 'missing').map(row =>
+      row.key === 'stale' ? { ...row, lines: ['changed', 'no match'] } : row);
+    const base = await buildFixtureIndex(original, directory, options);
+    if (publicIndex) {
+      const withRaw = await buildFixtureIndex(original, directory, { ...options, persistDocumentLengths: true });
+      const control = await buildFixtureIndex(original, directory, { ...options, compressPositions: false });
+      return { ...base, original, current, withRaw, control };
     }
+    // Identity-only probes exercise a known reverse permutation independently of
+    // the builder's choice of posting order. These fixtures never run a search.
+    const originalLengths = new Uint32Array(count);
     const encoded = original.map(row => Buffer.from(JSON.stringify(row.key))), offsets = new Uint32Array(count + 1);
     for (let row = 0; row < count; row++) offsets[row + 1] = offsets[row] + encoded[row].length;
     const mirror = { lengths: originalLengths, offsets, identities: Buffer.concat(encoded) };
-    const baseSink = sink(BASE_GROUP_FILES);
-    const base = await repackHybrid({ manifest: source, store: memoryStore(native), sink: baseSink, limits,
-      sourceManifestSha256: sha(Buffer.from(JSON.stringify(source) + '\n')) });
     const identitySink = sink(REMAPPED_DOCUMENT_FILES);
     const budget = new ReorderingBudget();
     const remapped = await writeRemappedDocuments({ mirror, permutation: { newToOld, oldToNew },
       files: identitySink, budget, check: () => {} });
     assert.equal(budget.snapshot().activeBytes, 0);
-    const packed = encodePackedDocumentLengths(reorderedLengths), pin = { bytes: packed.length, sha256: sha(packed) };
-    const layout = { ...base.manifest, format: 'hybrid-document-groups-v1', documents: count,
-      remappedDocuments: { ...remapped.remappedDocuments,
-        lengths: { encoding: PACKED_DOCUMENT_LENGTH_ENCODING, file: pin } },
-      metadata: base.manifest.metadata.map(record =>
-        record.name === 'documents.bin' || record.name === 'identities.bin' ?
-          { name: record.name, virtual: true, firstSlot: base.manifest.directory.bytes / 16,
-            pageCount: 0, storedBytes: 0, decodedBytes: record.name === 'documents.bin' ? count * 16 : mirror.identities.length } :
-          record) };
-    const files = new Map([...baseSink.files(), ...identitySink.files(), [PACKED_DOCUMENT_LENGTH_FILE, packed]]);
-    const raw = Buffer.alloc(count * 2);
-    for (let row = 0; row < count; row++) raw.writeUInt16LE(Math.min(reorderedLengths[row], 65535), row * 2);
-    const withRaw = { ...layout, documentLengths: { encoding: 'uint16-le-65535-overflow',
-      file: { bytes: raw.length, sha256: sha(raw) } } };
-    const current = original.filter(row => row.key !== 'missing').map(row =>
-      row.key === 'stale' ? { ...row, lines: ['changed', 'no match'] } : row);
-    const envelope = value => ({ generation: 'public-remapped-fixture', source, layout: value });
-    return { original, current, manifest: envelope(layout), files, inventory: remapped.inventory,
-      withRaw: { manifest: envelope(withRaw), files: new Map([...files, ['document-lengths.u16', raw]]) },
-      control: { manifest: envelope(base.manifest), files: baseSink.files() } };
+    const layout = { ...base.manifest.layout, remappedDocuments: { ...remapped.remappedDocuments,
+      lengths: base.manifest.layout.remappedDocuments.lengths } };
+    return { original, current, manifest: { ...base.manifest, layout },
+      files: new Map([...base.files, ...identitySink.files()]), inventory: remapped.inventory };
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }
 function byteStore(data, before) {
@@ -133,7 +110,7 @@ function assertObjects(result, rows) {
   for (const hit of result.results) assert.strictEqual(hit.object, rows.find(row => row.key === hit.object.key));
 }
 let shared;
-const data = () => shared ??= fixture();
+const data = () => shared ??= fixture(600, '', undefined, true);
 
 test('public remapped constructor and opening preserve exact queries at zero and prepared budgets', { timeout: 20000 }, async () => {
   const f = await data();
@@ -284,7 +261,7 @@ test('bounded identity memo owns its bytes, survives collisions and retires on c
 });
 
 test('shortlist JSON owns multibyte and escaped identities across cache clear', async () => {
-  const f = await data(), cache = new PageCache(), store = memoryStore(f.files);
+  const f = await fixture(), cache = new PageCache(), store = memoryStore(f.files);
   const bytes = new RemappedDocumentBytes(store, f.manifest.layout, cache);
   const memo = bytes.identityMemo, find = memo.find.bind(memo);
   let probes = 0;
@@ -610,10 +587,11 @@ test('resident identity pages finish before a same-turn clear without sharing mu
 test('both public reader formats decode compressed identity pages above one workspace page', async () => {
   const { createRequire } = await import('node:module');
   const common = createRequire(import.meta.url)('../dist/fulltext.cjs');
-  const f = await fixture(256, 'x'.repeat(48));
-  assert.equal(f.inventory.groups, 1);
-  assert.equal(f.inventory.compressedPages, 1);
-  assert(f.inventory.maximumRawPageBytes > 8192);
+  const probe = await fixture(256, 'x'.repeat(48));
+  const f = await fixture(256, 'x'.repeat(48), undefined, true);
+  assert.equal(probe.inventory.groups, 1);
+  assert.equal(probe.inventory.compressedPages, 1);
+  assert(probe.inventory.maximumRawPageBytes > 8192);
   // Preparation enables a shortlist. Compare exact source requests for
   // like preparations, and require identical ranks across both budgets.
   let ranks;
@@ -1014,7 +992,7 @@ test('small grouped directories charge exact independent pages and leave oversiz
 });
 
 test('packed scoring uses exact full lengths across the sentinel and preserves overflow counts', { timeout: 20000 }, async () => {
-  const f = await fixture(128, '', [65534, 65535, 65536]);
+  const f = await fixture(128, '', [65534, 65535, 65536], true);
   const store = byteStore(f), raw = byteStore(f.withRaw);
   const prepared = await FullTextReader.open(f.manifest, store);
   const baseline = await FullTextReader.open(f.withRaw.manifest, raw);
@@ -1222,7 +1200,7 @@ test('ranked identity paths preserve arbitrary caller order and exact JSON bytes
 });
 
 test('public ranked identity reader needs no identity frames and preserves ties', { timeout: 30000 }, async () => {
-  const f = await fixture(24576);
+  const f = await fixture(24576, '', undefined, true);
   const profile = f.manifest.layout.remappedDocuments;
   assert.equal(profile.version, 2);
   assert.equal(profile.payload.bytes, 32);

@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildFullTextIndex, FullTextReader, createFullTextAnalyzer } from '../dist/fulltext.js';
 import { prepareDenseDocumentLengths } from '../src/fulltext/runtime/dense-document-lengths.mjs';
-import { createDocumentLengthWriter } from '../src/fulltext/runtime/repack-document-groups.mjs';
+import { createDocumentLengthWriter } from '../src/fulltext/runtime/repack-remapped-index.mjs';
 import { encodePackedDocumentLengths, PACKED_DOCUMENT_LENGTH_FILE,
   PACKED_DOCUMENT_LENGTH_ENCODING } from '../src/fulltext/runtime/packed-document-lengths-codec.mjs';
 import { BOUNDED_POSITION_FORMAT } from '../src/fulltext/runtime/bounded-position-codec.mjs';

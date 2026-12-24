@@ -30,7 +30,7 @@ export type DenseDocumentLengthOwner = {
   close(): void;
 };
 
-export function prepareDocumentGroupLengths(options: {
+export function prepareDenseDocumentLengths(options: {
   manifest: FullTextSourceManifest;
   compactManifest: FullTextLayoutManifest;
   store: InternalByteStore;
@@ -45,7 +45,7 @@ export function prepareDocumentGroupLengths(options: {
 
 export function createReadStats(): FullTextSearchStats;
 
-export class DocumentGroupTextReader {
+export class RemappedDocumentTextReader {
   readonly manifest: Pick<FullTextSourceManifest, 'analyzer' | 'documents' | 'totalTokens' | 'positions' | 'vocabulary'>;
   constructor(
     source: FullTextSourceManifest, store: InternalByteStore,
@@ -53,6 +53,7 @@ export class DocumentGroupTextReader {
       compactManifest: FullTextLayoutManifest;
       cache: PageCache;
       denseLengths?: DenseDocumentLengthOwner;
+      documentLengths: PackedDocumentLengthOwner;
     }
   );
   clear(): void;
@@ -98,15 +99,3 @@ export function createPackedDocumentLengthOwner(
 export function openPackedDocumentLengthOwner(
   options: PackedDocumentLengthOptions
 ): Promise<PackedDocumentLengthOwner>;
-
-export class RemappedDocumentTextReader extends DocumentGroupTextReader {
-  constructor(
-    source: FullTextSourceManifest, store: InternalByteStore,
-    options: {
-      compactManifest: FullTextLayoutManifest;
-      cache: PageCache;
-      denseLengths?: DenseDocumentLengthOwner;
-      documentLengths: PackedDocumentLengthOwner;
-    }
-  );
-}

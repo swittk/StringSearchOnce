@@ -1,4 +1,4 @@
-import type { DocumentGroupTextReader } from './fulltext/runtime/public-reader.mjs';
+import type { RemappedDocumentTextReader } from './fulltext/runtime/public-reader.mjs';
 import type { FullTextAnalyzer, FullTextByteStore, FullTextManifest, FullTextSearchStats } from './fulltext';
 import type { CompactFullTextIndexOptions, CreateFullTextIndexOptions, FullTextIndexCompaction, FullTextIndexExtent,
   FullTextIndexManifest, FullTextIndexSliceEntry, FullTextIndexWriteStats } from './fulltextIndex';
@@ -86,7 +86,7 @@ export type FullTextCompactionResult = { manifest: FullTextManifest; stats: Full
 
 /** Internal handoff to the deferred builder; readers and counters belong to one call. */
 export type FullTextCompactionInput = {
-  generation: string; reader: DocumentGroupTextReader; stats: FullTextSearchStats;
+  generation: string; reader: RemappedDocumentTextReader; stats: FullTextSearchStats;
 };
 export async function compactFullTextSegments<T>(
   inputs: readonly FullTextCompactionInput[], options: CompactFullTextOptions<T>, sink: FullTextByteSink,

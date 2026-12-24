@@ -1,7 +1,7 @@
+import { PagedBytes, DiskMetadata } from '../../src/fulltext/runtime/query-pages.mjs';
+import { CompactTextReader } from '../../src/fulltext/runtime/paged-compact.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { deflateRawSync } from 'node:zlib';
-import { encodeLeaf, encodeBlockGroup, BLOCK_ROWS } from '../../src/fulltext/runtime/descriptor-codec.mjs';
 import { decodePage } from '../../src/fulltext/runtime/index.mjs';
 import { DocumentWriter, PagedIndexWriter, assertUnpublishedOutput } from '../../src/fulltext/runtime/paged-build.mjs';
 import { finishCleanup } from '../../src/fulltext/runtime/owned-resources.mjs';
@@ -43,40 +43,33 @@ export function writePagedIndex(index, readPage, directory, provenance = {}, onP
 }
 
 export { pagedFiles } from '../../src/fulltext/runtime/paged-build.mjs';
-export { BASE_GROUP_FILES as hybridFiles } from '../../src/fulltext/runtime/repack-document-groups.mjs';
-
-export function compactFixture(files, manifest) {
-  const chunks = [], slots = [], metadata = [], scratch = Buffer.allocUnsafeSlow(8192);
-  let position = 0, pageCount = 0;
-  for (const name of ['lexicon.bin', 'blocks.bin', 'terms.bin', 'documents.bin', 'identities.bin']) {
-    const original = files.get(name), stride = name === 'blocks.bin' ? BLOCK_ROWS * 48 : 8192;
-    const record = { name, firstSlot: pageCount, pageCount: 0 };
-    for (let at = 0; at < original.length; at += stride) {
-      const source = original.subarray(at, Math.min(at + stride, original.length));
-      let raw = source;
-      if (name === 'lexicon.bin' && source.readUInt32LE(0) === 0) raw = encodeLeaf(source, scratch);
-      else if (name === 'blocks.bin') raw = encodeBlockGroup(source, at / 48, scratch);
-      const zipped = deflateRawSync(raw, { level: 6 }), compressed = zipped.length < raw.length;
-      const stored = Buffer.from(compressed ? zipped : raw), slot = Buffer.alloc(16);
-      slot.writeBigUInt64LE(BigInt(position)); slot.writeUInt32LE(stored.length, 8);
-      slot.writeUInt32LE((raw.length | (compressed ? 0x80000000 : 0)) >>> 0, 12);
-      chunks.push(stored); slots.push(slot); position += stored.length; pageCount++; record.pageCount++;
-    }
-    metadata.push(record);
-  }
-  const payload = Buffer.concat(chunks), directory = Buffer.concat(slots);
-  return {
-    files: new Map([['metadata.pages', payload], ['metadata.offsets', directory], ['postings.bin', files.get('postings.bin')]]),
-    manifest: {
-      format: 'private-compact-fts-descriptors-1', identityEncoding: 'json-string-v1',
-      pages: { maximumDecodedBytes: 8192, directorySlotBytes: 16 }, metadata,
-      payload: { bytes: payload.length, sha256: sha256(payload) },
-      directory: { bytes: directory.length, sha256: sha256(directory) },
-      vocabulary: manifest.vocabulary, blocks: manifest.blocks,
-      rootPage: manifest.rootPage, lexiconPages: manifest.lexiconPages,
-    },
-  };
+/** Produce a real immutable generation through the packaged builder. */
+export async function buildFixtureIndex(rows, scratchDirectory, options = {}) {
+  const { buildFullTextIndex } = await import('../../dist/fulltext.js');
+  const chunks = new Map();
+  const manifest = await buildFullTextIndex(rows, {
+    generation: 'fixture', scratchDirectory, getId: row => row.id,
+    getFields: row => [row.title, row.body], compressPositions: true, ...options,
+  }, { async write(_, name, offset, bytes) {
+    if (!offset) chunks.set(name, []);
+    chunks.get(name).push(Buffer.from(bytes));
+  } });
+  return { manifest, files: new Map([...chunks].map(([name, parts]) => [name, Buffer.concat(parts)])) };
 }
+
+// Use the builder's native pages to force tiny blocks for traversal stress.
+class NativeBytes extends PagedBytes {
+  documentPage(number, stats) { return this.page('documents.bin', number, stats); }
+  documentLength(page, byteAt) { return page.readUInt32LE(byteAt); }
+  documentIdentityBytes(page, byteAt, stats) {
+    return this.range('identities.bin', page.readDoubleLE(byteAt + 8), page.readUInt32LE(byteAt + 4), stats);
+  }
+}
+export class NativeFixtureReader extends CompactTextReader {
+  createBytes(store, _, cache) { return new NativeBytes(store, cache); }
+  createMetadata(manifest, bytes) { return new DiskMetadata(manifest, bytes); }
+}
+
 
 
 

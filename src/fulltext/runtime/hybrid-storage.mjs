@@ -3,8 +3,7 @@ import { readBuffer } from './byte-view.mjs';
 import { PAGE_BYTES } from './query-pages.mjs';
 import { CompactBytes, CompactMetadata } from './compact-storage.mjs';
 import { positionPageRecord, POSITION_FILE } from './position-pages.mjs';
-import { SynchronousMetadataInflater } from './synchronous-metadata-inflater.mjs';
-import { HYBRID_FORMAT, HYBRID_GROUP_ROWS, HYBRID_FRAME_HEADER, HYBRID_RECORD_BYTES,
+import { HYBRID_GROUP_ROWS, HYBRID_FRAME_HEADER, HYBRID_RECORD_BYTES,
   SHORT_FRAME_TAG, SHORT_RECORD_BYTES, decodeHybridGroup, hybridAnchor } from './hybrid-descriptors.mjs';
 import { SCORE_FILE, validateScoreManifest, validateScoreHeader, resolveScoreFrame } from './score-dictionary.mjs';
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
@@ -25,9 +24,6 @@ export class HybridBytes extends CompactBytes {
       this.files.set(POSITION_FILE, this.positionPages);
       this.postingSizes = { 'postings.heads': store.sizes['postings.heads'],
         'postings.positions': this.positionPages.decodedBytes };
-      // Document-group readers create their shared prefixed workspace themselves.
-      if (manifest.format === HYBRID_FORMAT)
-        this.metadataInflater = new SynchronousMetadataInflater(this.cache, this.scope);
     }
     validateScoreManifest(manifest.scores, manifest.blocks, store.sizes);
     validatePacketManifest(manifest);
@@ -35,7 +31,6 @@ export class HybridBytes extends CompactBytes {
       idFrames: 0, idBackingBytes: 0, maximumIdBackingBytes: 0, activeFrames: 0, peakActiveFrames: 0 };
     this.scoreHeaderValidated = false; this.scoreHeaderPending = undefined;
   }
-  get format() { return HYBRID_FORMAT; }
   directFile(file) {
     return file === 'metadata.offsets' || file === 'postings.heads' ||
       (file === POSITION_FILE && !this.positionPages) || file === SCORE_FILE;

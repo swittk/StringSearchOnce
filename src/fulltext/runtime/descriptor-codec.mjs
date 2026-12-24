@@ -1,5 +1,5 @@
 // Private compact descriptor format; no selected reader or public API changes.
-export const PAGE_BYTES = 8192, HEADER_BYTES = 32, LEAF_ROWS = 170, BLOCK_ROWS = 256;
+export const PAGE_BYTES = 8192, HEADER_BYTES = 32, LEAF_ROWS = 170;
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 function integer(value) {
   assert(Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0), 'Invalid integer anchor');
@@ -68,26 +68,6 @@ export function encodeLeaf(source, output) {
   assert(at <= PAGE_BYTES, 'Compact leaf exceeds page bound');
   return output.subarray(0, at);
 }
-export function encodeBlockGroup(source, firstOrdinal, output) {
-  const count = source.length / 48;
-  assert(Number.isInteger(count) && count > 0 && count <= BLOCK_ROWS, 'Invalid source block group');
-  output.fill(0, 0, HEADER_BYTES);
-  output.writeUInt32LE(2, 0); output.writeUInt32LE(count, 4);
-  output.writeBigUInt64LE(BigInt(integer(firstOrdinal)), 8);
-  output.writeBigUInt64LE(BigInt(integer(source.readDoubleLE(8))), 16);
-  let at = HEADER_BYTES;
-  const fields = [0, 4, 16, 36];
-  for (let field = 0; field < fields.length; field++) {
-    for (let row = 0; row < count; row++) at = put(output, at, source.readUInt32LE(row * 48 + fields[field]));
-    output.writeUInt16LE(at, 24 + field * 2);
-  }
-  for (let row = 0; row < count; row++) {
-    assert(at + 8 <= output.length, 'Compact score column overflow');
-    source.copy(output, at, row * 48 + 40, row * 48 + 48); at += 8;
-  }
-  assert(at <= PAGE_BYTES, 'Compact block group exceeds page bound');
-  return output.subarray(0, at);
-}
 export function leafView(bytes) {
   assert(bytes.length >= HEADER_BYTES && bytes.length <= PAGE_BYTES && bytes.readUInt32LE(0) === 0,
     'Invalid compact leaf');
@@ -103,20 +83,6 @@ export function leafView(bytes) {
   return { count, keyAt: anchor(bytes, 8), blockAt: anchor(bytes, 16),
     keys: cursor(start, keysEnd), dfs: cursor(keysEnd, dfsEnd),
     extras: cursor(dfsEnd, extrasEnd), scoreAt: extrasEnd, scoreEnd };
-}
-export function blockView(bytes) {
-  assert(bytes.length >= HEADER_BYTES && bytes.length <= PAGE_BYTES && bytes.readUInt32LE(0) === 2,
-    'Invalid compact block group');
-  const count = bytes.readUInt32LE(4);
-  assert(count > 0 && count <= BLOCK_ROWS, 'Invalid compact block count');
-  const firstEnd = bytes.readUInt16LE(24), lastEnd = bytes.readUInt16LE(26);
-  const lengthsEnd = bytes.readUInt16LE(28), rawEnd = bytes.readUInt16LE(30);
-  assert(HEADER_BYTES <= firstEnd && firstEnd <= lastEnd && lastEnd <= lengthsEnd &&
-    lengthsEnd <= rawEnd && rawEnd <= bytes.length, 'Invalid compact column boundary');
-  assert(rawEnd + count * 8 === bytes.length, 'Compact block score length or tail mismatch');
-  return { count, firstOrdinal: anchor(bytes, 8), postingAt: anchor(bytes, 16),
-    first: cursor(HEADER_BYTES, firstEnd), last: cursor(firstEnd, lastEnd),
-    lengths: cursor(lastEnd, lengthsEnd), rawLengths: cursor(lengthsEnd, rawEnd), scoreAt: rawEnd };
 }
 export function consumed(...cursors) {
   for (const state of cursors) assert(state.at === state.end, 'Compact column was not completely consumed');

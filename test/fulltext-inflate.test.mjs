@@ -4,7 +4,6 @@ import { createDeflateRaw, deflateRawSync, inflateRawSync, constants } from 'nod
 import { SynchronousInflate, SYNC_INFLATE_CONSTANT_BYTES, SYNC_INFLATE_WORKSPACE_BYTES } from '../src/fulltext/runtime/synchronous-inflate.mjs';
 import { PageCache, PAGE_BYTES } from '../src/fulltext/runtime/paged-storage.mjs';
 import { QueryInflater } from '../src/fulltext/runtime/query-inflater.mjs';
-import { inflateDocumentPage } from '../src/fulltext/runtime/document-groups-codec.mjs';
 import { SynchronousMetadataInflater } from '../src/fulltext/runtime/synchronous-metadata-inflater.mjs';
 import { BoundedInflate as FrozenBoundedInflate } from './helpers/fulltext-inflate-reference.mjs';
 
@@ -573,16 +572,6 @@ test('synchronous decoder reservoir read-ahead preserves truncation and exact co
         Buffer.alloc(count, 0xa5), 'reservoir trailing byte ' + count + '/' + byte);
     checkVector(decoder, compressed, Buffer.alloc(count, 200), 'reservoir recovery ' + count);
   }
-});
-
-test('document fallback checks exact raw and compressed page extents', () => {
-  const page = Buffer.alloc(8192, 0x51);
-  const wire = deflateRawSync(page);
-  assert.strictEqual(inflateDocumentPage(page, 0, page.length), page);
-  assert.deepEqual(inflateDocumentPage(wire, 1, page.length), page);
-  assert.throws(() => inflateDocumentPage(page, 0, page.length - 1));
-  assert.throws(() => inflateDocumentPage(wire, 1, page.length - 1));
-  assert.throws(() => inflateDocumentPage(Buffer.concat([wire, Buffer.of(0)]), 1, page.length));
 });
 
 test('stream decoder opens after bounds checks and reuses the stream for exact pages', async () => {

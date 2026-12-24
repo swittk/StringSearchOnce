@@ -2,7 +2,7 @@ import { addStats, readPages } from './fulltextInternal';
 import { compactFullTextSegments, type CompactFullTextOptions, type FullTextCompactionResult,
   type FullTextByteSink } from './fulltextBuilder';
 import {
-  DocumentGroupTextReader, RemappedDocumentTextReader, PageCache, analyzerProfile, prepareDocumentGroupLengths,
+  RemappedDocumentTextReader, PageCache, analyzerProfile, prepareDenseDocumentLengths,
   createPackedDocumentLengthOwner, createReadStats, type PackedDocumentLengthOwner,
   type DenseDocumentLengthOwner, type InternalByteStore,
 } from './fulltext/runtime/public-reader.mjs';
@@ -75,7 +75,6 @@ type FullTextLayoutBase = Readonly<{
   streams: Readonly<{ heads: FullTextFilePin; positions: FullTextFilePin }>;
   scores: Readonly<{ [field: string]: unknown; file: FullTextFilePin }>;
   documentLengths?: FullTextDocumentLengths;
-  remappedDocuments?: FullTextRemappedDocuments;
   /** Optional positional transport; streams.positions remains its physical pin. */
   positionPages?: Readonly<{
     encoding: 'raw-deflate-pages-v1';
@@ -86,31 +85,14 @@ type FullTextLayoutBase = Readonly<{
   }>;
 }>;
 
-type FullTextDocumentGroups = Readonly<{
-  [field: string]: unknown;
-  directory: FullTextFilePin;
-  payload: FullTextFilePin;
-  overflowDirectory: FullTextFilePin;
-  overflowPayload: FullTextFilePin;
-}>;
-
-/** Exact existing binary layout. Extra codec metadata remains builder-owned. */
-export type FullTextLayoutManifest = FullTextLayoutBase & (
-  Readonly<{ format: 'private-hybrid-fts-postings-5'; remappedDocuments?: undefined }> |
-  Readonly<{
-    format: 'hybrid-remapped-packets-v2';
-    documents: number;
-    documentGroups?: undefined;
-    remappedDocuments: FullTextRemappedDocuments;
+export type FullTextLayoutManifest = FullTextLayoutBase & Readonly<{
+  documents: number;
+  remappedDocuments: FullTextRemappedDocuments;
+}> & (
+  Readonly<{ format: 'hybrid-remapped-packets-v2';
     packet: Readonly<{ [field: string]: unknown; version: 4 | 8; offsetBytes: 4 | 8 }>;
   }> |
-  (Readonly<{
-    format: 'hybrid-document-groups-v1' | 'hybrid-document-groups-bounded-positions-v1';
-    documents: number;
-  }> & (
-    Readonly<{ documentGroups: FullTextDocumentGroups; remappedDocuments?: undefined }> |
-    Readonly<{ documentGroups?: undefined; remappedDocuments: FullTextRemappedDocuments }>
-  ))
+  Readonly<{ format: 'hybrid-document-groups-bounded-positions-v1' }>
 );
 
 /** Publish this envelope only after every generation write has settled. */
@@ -218,20 +200,11 @@ function streamSizes(layout: FullTextLayoutManifest): Record<string, number> {
     'postings.positions': layout.streams.positions.bytes,
     'scores.bin': layout.scores.file.bytes,
   };
-  if (layout.remappedDocuments) {
-    const documents = layout.remappedDocuments;
-    sizes['document-identities.offsets'] = documents.directory.bytes;
-    sizes['document-identities.pages'] = documents.payload.bytes;
-    sizes['document-permutation.bin'] = documents.permutation.bytes;
-    sizes['document-lengths.packed'] = documents.lengths.file.bytes;
-  } else if (layout.format === 'hybrid-document-groups-v1' ||
-      layout.format === 'hybrid-document-groups-bounded-positions-v1') {
-    const groups = layout.documentGroups;
-    sizes['document-groups.offsets'] = groups.directory.bytes;
-    sizes['document-groups.pages'] = groups.payload.bytes;
-    sizes['identity-overflow.offsets'] = groups.overflowDirectory.bytes;
-    sizes['identity-overflow.pages'] = groups.overflowPayload.bytes;
-  }
+  const documents = layout.remappedDocuments;
+  sizes['document-identities.offsets'] = documents.directory.bytes;
+  sizes['document-identities.pages'] = documents.payload.bytes;
+  sizes['document-permutation.bin'] = documents.permutation.bytes;
+  sizes['document-lengths.packed'] = documents.lengths.file.bytes;
   if (layout.documentLengths !== undefined)
     sizes['document-lengths.u16'] = layout.documentLengths.file.bytes;
   return sizes;
@@ -246,7 +219,7 @@ export class FullTextReader {
   private readonly storeAdapter: InternalByteStore;
   private readonly totalCacheBytes: number;
   private cache: PageCache;
-  private reader: DocumentGroupTextReader;
+  private reader: RemappedDocumentTextReader;
   private lengths: DenseDocumentLengthOwner | undefined;
   private lengthPages: PackedDocumentLengthOwner | undefined;
 
@@ -257,6 +230,8 @@ export class FullTextReader {
   ) {
     const { pageCacheBytes = 8 * 1024 * 1024 } = options;
     const generation = manifest.generation;
+    if (!manifest.layout.remappedDocuments?.lengths)
+      throw new TypeError('Full-text generation requires remapped documents and packed lengths');
     this.generation = generation;
     this.cache = new PageCache(pageCacheBytes);
     this.totalCacheBytes = pageCacheBytes;
@@ -268,19 +243,13 @@ export class FullTextReader {
         return store.read(generation, stream, offset, length);
       },
     };
-    const packed = manifest.layout.remappedDocuments?.lengths;
-    if (packed) {
-      this.lengthPages = createPackedDocumentLengthOwner({
-        store: this.storeAdapter, pin: packed.file, documents: manifest.source.documents, cache: this.cache,
-      });
-      this.reader = new RemappedDocumentTextReader(manifest.source, this.storeAdapter, {
-        compactManifest: manifest.layout, cache: this.cache, documentLengths: this.lengthPages,
-      });
-    } else {
-      this.reader = new DocumentGroupTextReader(manifest.source, this.storeAdapter, {
-        compactManifest: manifest.layout, cache: this.cache,
-      });
-    }
+    const packed = manifest.layout.remappedDocuments.lengths;
+    this.lengthPages = createPackedDocumentLengthOwner({
+      store: this.storeAdapter, pin: packed.file, documents: manifest.source.documents, cache: this.cache,
+    });
+    this.reader = new RemappedDocumentTextReader(manifest.source, this.storeAdapter, {
+      compactManifest: manifest.layout, cache: this.cache, documentLengths: this.lengthPages,
+    });
   }
 
   /**
@@ -297,7 +266,7 @@ export class FullTextReader {
     let lengths: DenseDocumentLengthOwner | undefined;
     let lengthPages: PackedDocumentLengthOwner | undefined;
     try {
-      lengths = await prepareDocumentGroupLengths({
+      lengths = await prepareDenseDocumentLengths({
         manifest: manifest.source, compactManifest: manifest.layout,
         store: result.storeAdapter, budgetBytes: result.totalCacheBytes, signal,
         generationIdentity: {
@@ -307,24 +276,17 @@ export class FullTextReader {
       });
       if (signal?.aborted) throw signal.reason;
       if (lengths.enabled) {
-        const packed = manifest.layout.remappedDocuments?.lengths;
-        let prepared: DocumentGroupTextReader;
-        if (packed) {
-          lengthPages = createPackedDocumentLengthOwner({
-            store: result.storeAdapter, pin: packed.file, documents: manifest.source.documents,
-            cache: lengths.cache, denseLengths: lengths,
-          });
-          await lengthPages.ensureHeader();
-          if (signal?.aborted) throw signal.reason;
-          prepared = new RemappedDocumentTextReader(manifest.source, result.storeAdapter, {
-            compactManifest: manifest.layout, cache: lengths.cache, denseLengths: lengths,
-            documentLengths: lengthPages,
-          });
-        } else {
-          prepared = new DocumentGroupTextReader(manifest.source, result.storeAdapter, {
-            compactManifest: manifest.layout, cache: lengths.cache, denseLengths: lengths,
-          });
-        }
+        const packed = manifest.layout.remappedDocuments.lengths;
+        lengthPages = createPackedDocumentLengthOwner({
+          store: result.storeAdapter, pin: packed.file, documents: manifest.source.documents,
+          cache: lengths.cache, denseLengths: lengths,
+        });
+        await lengthPages.ensureHeader();
+        if (signal?.aborted) throw signal.reason;
+        const prepared = new RemappedDocumentTextReader(manifest.source, result.storeAdapter, {
+          compactManifest: manifest.layout, cache: lengths.cache, denseLengths: lengths,
+          documentLengths: lengthPages,
+        });
         result.reader.clear();
         result.lengthPages?.close();
         result.cache = lengths.cache;

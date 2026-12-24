@@ -10,11 +10,6 @@ import { createHash } from 'node:crypto';
 import { inflateRawSync } from 'node:zlib';
 import { buildFullTextIndex, FullTextReader, createFullTextAnalyzer } from '../dist/fulltext.js';
 import { buildIndex, TextReader } from '../src/fulltext/runtime/index.mjs';
-import { writePagedIndex, pagedFiles } from './helpers/fulltext-fixtures.mjs';
-import { repackHybrid } from '../src/fulltext/runtime/repack-hybrid.mjs';
-import { repackDocumentGroupFiles } from './helpers/fulltext-document-output.mjs';
-import { BASE_GROUP_FILES } from '../src/fulltext/runtime/repack-document-groups.mjs';
-import { createDocumentGroupBytes } from '../src/fulltext/runtime/document-groups-reader.mjs';
 import { RemappedDocumentBytes } from '../src/fulltext/runtime/remapped-document-storage.mjs';
 import { PageCache } from '../src/fulltext/runtime/paged-storage.mjs';
 import { repackPositionPages, positionPageLayout } from '../src/fulltext/runtime/repack-position-pages.mjs';
@@ -148,10 +143,6 @@ function physicalPins(layout) {
     pins['document-identities.pages'] = documents.payload;
     pins['document-permutation.bin'] = documents.permutation;
     pins['document-lengths.packed'] = documents.lengths.file;
-  } else if (layout.documentGroups) {
-    const groups = layout.documentGroups;
-    pins['document-groups.offsets'] = groups.directory; pins['document-groups.pages'] = groups.payload;
-    pins['identity-overflow.offsets'] = groups.overflowDirectory; pins['identity-overflow.pages'] = groups.overflowPayload;
   }
   if (layout.documentLengths) pins['document-lengths.u16'] = layout.documentLengths.file;
   return pins;
@@ -220,9 +211,7 @@ function context(data, budget = 300000, before) {
       return underlying.read(name, offset, length);
     } };
   const cache = new PageCache(budget);
-  const bytes = data.manifest.layout.remappedDocuments
-    ? new RemappedDocumentBytes(store, data.manifest.layout, cache)
-    : createDocumentGroupBytes(store, data.manifest.layout, cache);
+  const bytes = new RemappedDocumentBytes(store, data.manifest.layout, cache);
   return { store, cache, bytes };
 }
 function clear(c) {
@@ -434,7 +423,7 @@ test('a canceled positional read and clear leave concurrent public queries exact
   assert.equal(reader.cacheUsage().bytes, 0);
 });
 
-test('empty generations and persisted full projections use the same optional transport', async () => {
+test('empty generations have no position pages', async () => {
   const output = sink();
   const empty = await buildFullTextIndex(source([]), {
     generation: 'empty-position-pages', scratchDirectory: scratch, getId, getFields, compressPositions: true,
@@ -448,52 +437,4 @@ test('empty generations and persisted full projections use the same optional tra
     assert.equal((await reader.search({ text: 'alpha', getId, getFields, fetchSources: async () => [] })).results.length, 0);
   } finally { reader.clear(); }
 
-  const rows = [{ id: 'a', title: 'alpha beta', body: 'zeta zulu' },
-    { id: 'b', title: 'alpha red beta', body: 'zeta zulu' }];
-  const index = buildIndex(rows, { positions: true, chunkRows: 2, analyzer: createFullTextAnalyzer() });
-  const paged = join(scratch, 'projection-input');
-  const sourceManifest = writePagedIndex(index, number => index.pages[number], paged);
-  const originals = new Map(pagedFiles.map(name => [name, readFileSync(join(paged, name))]));
-  const parts = new Map(BASE_GROUP_FILES.map(name => [name, []]));
-  const sourceManifestBytes = json(sourceManifest);
-  const base = await repackHybrid({ manifest: sourceManifest, store: memoryStore(originals),
-    sourceManifestSha256: hash(sourceManifestBytes), sink: { write(name, bytes) { parts.get(name).push(Buffer.from(bytes)); } },
-    limits: { maximumInputGroupBytes: 65536, maximumInputRawBytes: 65536,
-      scoreDictionary: { maximumRows: 16384, maximumHashSlots: 32768, maximumWorkspaceBytes: 2097152,
-        maximumProbe: 4096, maximumProbes: 2097152, maximumSortComparisons: 2097152 } } });
-  const baseFiles = new Map([...parts].map(([name, chunks]) => [name, Buffer.concat(chunks)]));
-  const hybrid = await transform({ manifest: { generation: 'hybrid-position-pages',
-    source: sourceManifest, layout: base.manifest }, files: baseFiles });
-  const hybridStore = publicStore(hybrid), hybridReader = new FullTextReader(hybrid.manifest, hybridStore);
-  const current = new Map(rows.map(row => [row.id, row]));
-  try {
-    for (const request of [{ text: 'alpha beta', mode: 'or' },
-      { text: 'alpha beta', mode: 'phrase' }, { text: 'alpha beta', mode: 'near', slop: 1 }]) {
-      const before = hybridStore.calls.length;
-      const result = await hybridReader.search({ ...request, getId: row => row.id,
-        getFields: row => [row.title, row.body], fetchSources: async ids => ids.map(id => current.get(id)) });
-      assert.deepEqual(result.results.map(hit => hit.object.id).sort(), request.mode === 'phrase' ? ['a'] : ['a', 'b']);
-      for (const hit of result.results) assert.strictEqual(hit.object, current.get(hit.object.id));
-      if (request.mode === 'or') assert.equal(hybridStore.calls.slice(before).filter(call => call.name === POSITIONS).length, 0);
-    }
-  } finally { hybridReader.clear(); }
-  assert.deepEqual(decodedPages(hybrid), baseFiles.get(POSITIONS));
-  const baseManifestBytes = json(base.manifest), baseProofBytes = json(base.report);
-  const directory = join(scratch, 'projection-output');
-  const result = await repackDocumentGroupFiles({
-    directory, sourceManifestBytes, baseManifestBytes, baseProofBytes, store: memoryStore(baseFiles), compressPositions: true,
-    inputPins: { sourceManifest: pin(sourceManifestBytes), baseManifest: pin(baseManifestBytes), baseProof: pin(baseProofBytes) },
-    limits: { maximumDocuments: 8192, maximumInputFileBytes: 2097152, maximumOutputFileBytes: 2097152 },
-  });
-  const proof = result.report.persistedProjection.positionProjection;
-  assert.equal(proof.sha256, base.manifest.streams.positions.sha256);
-  assert.equal(proof.pages, result.manifest.positionPages.pageCount);
-  assert.equal(proof.logicalBytes, baseFiles.get(POSITIONS).length);
-  let physicalBytes = 0;
-  for (const [name, expected] of Object.entries(result.report.files)) {
-    const actual = readFileSync(join(directory, name));
-    assert.deepEqual(pin(actual), expected); physicalBytes += actual.length;
-  }
-  assert.equal(result.report.physicalOutputBytes, physicalBytes);
-  assert.equal(result.report.persistedProjection.cacheRetainedAfterClear, 0);
 });

@@ -1,34 +1,10 @@
+import { BOUNDED_POSITION_FORMAT } from './bounded-position-codec.mjs';
 import { readBuffer } from './byte-view.mjs';
 import { nodeInflate } from './node-inflate.mjs';
 import { constants as bufferConstants } from 'node:buffer';
 import { PagedBytes, DiskMetadata, PAGE_BYTES, sharedPageCache } from './query-pages.mjs';
-import { leafView, blockView, readVarint, multi, consumed, BLOCK_ROWS, HEADER_BYTES } from './descriptor-codec.mjs';
+import { leafView, readVarint, multi, consumed, HEADER_BYTES } from './descriptor-codec.mjs';
 
-const FORMAT = 'private-compact-fts-descriptors-1';
-const BLOCK_HEADER_BYTES = 16, BLOCK_RECORD_BYTES = 32;
-// Cache representation only: the exact six exposed fields, with literal score
-// bytes. No materialized bytes are written to the on-disk compact container.
-function materializeBlockPage(bytes, group, blocks, postingBytes) {
-  const view = blockView(bytes), firstOrdinal = group * BLOCK_ROWS;
-  assert(view.firstOrdinal === firstOrdinal && view.count === Math.min(BLOCK_ROWS, blocks - firstOrdinal),
-    'Compact block ordinal/count differs');
-  const result = Buffer.allocUnsafeSlow(BLOCK_HEADER_BYTES + view.count * BLOCK_RECORD_BYTES);
-  bytes.copy(result, 0, 0, BLOCK_HEADER_BYTES);
-  let offset = view.postingAt;
-  for (let row = 0; row < view.count; row++) {
-    const at = BLOCK_HEADER_BYTES + row * BLOCK_RECORD_BYTES;
-    const first = readVarint(bytes, view.first), last = readVarint(bytes, view.last);
-    const length = readVarint(bytes, view.lengths), rawBytes = readVarint(bytes, view.rawLengths);
-    result.writeUInt32LE(first, at); result.writeUInt32LE(last, at + 4);
-    result.writeDoubleLE(offset, at + 8); result.writeUInt32LE(length, at + 16);
-    result.writeUInt32LE(rawBytes, at + 20);
-    bytes.copy(result, at + 24, view.scoreAt + row * 8, view.scoreAt + (row + 1) * 8);
-    offset += length;
-  }
-  consumed(view.first, view.last, view.lengths, view.rawLengths);
-  assert(Number.isSafeInteger(offset) && offset <= postingBytes, 'Materialized posting extent differs');
-  return result;
-}
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 function add(stats, key, value = 1) { if (stats) stats[key] = (stats[key] ?? 0) + value; }
 function peak(stats, key, value) { if (stats) stats[key] = Math.max(stats[key] ?? 0, value); }
@@ -61,21 +37,8 @@ export class CompactBytes extends PagedBytes {
     };
     this.directory = new CompactDirectory(this);
   }
-  documentPage(number, stats) { return this.page('documents.bin', number, stats); }
-  assertDocumentRows(page, rows) {
-    assert(page.length === rows * 16, 'Dense length source extent differs');
-  }
-  documentPageBackingBytes(page) { return page.buffer.byteLength; }
-  documentLength(page, byteAt) { return page.readUInt32LE(byteAt); }
-  documentIdentityBytes(page, byteAt, stats) {
-    return this.range('identities.bin', page.readDoubleLE(byteAt + 8), page.readUInt32LE(byteAt + 4), stats);
-  }
-  get format() { return FORMAT; }
-  acceptsFormat(format) { return format === this.format; }
+  acceptsFormat(format) { return format === BOUNDED_POSITION_FORMAT; }
   directFile(file) { return file === 'postings.bin' || file === 'metadata.offsets'; }
-  materializeBlocks(decoded, number) {
-    return materializeBlockPage(decoded, number, this.manifest.blocks, this.store.sizes['postings.bin']);
-  }
   page(file, number, stats, epoch = this.cacheEpoch, cacheEpoch = this.cache.epoch) {
     if (this.directFile(file)) return super.page(file, number, stats, epoch, cacheEpoch);
     const record = this.files.get(file);
@@ -588,19 +551,5 @@ export class CompactMetadata extends DiskMetadata {
         blockAt += blocks; if (multiple) scoreAt += 8;
       }
     }
-  }
-  async block(ordinal, stats) {
-    const group = Math.floor(ordinal / BLOCK_ROWS);
-    const node = await this.bytes.page('blocks.bin', group, stats);
-    const count = node.readUInt32LE(4), firstOrdinal = Number(node.readBigUInt64LE(8));
-    assert(node.readUInt32LE(0) === 2 && count > 0 && count <= BLOCK_ROWS &&
-      node.length === BLOCK_HEADER_BYTES + count * BLOCK_RECORD_BYTES &&
-      firstOrdinal === group * BLOCK_ROWS && ordinal >= firstOrdinal && ordinal < firstOrdinal + count,
-    'Materialized block ordinal differs');
-    const at = BLOCK_HEADER_BYTES + (ordinal - firstOrdinal) * BLOCK_RECORD_BYTES;
-    add(stats, 'compactBlockLookups');
-    return { first: node.readUInt32LE(at), last: node.readUInt32LE(at + 4),
-      offset: node.readDoubleLE(at + 8), bytes: node.readUInt32LE(at + 16),
-      rawBytes: node.readUInt32LE(at + 20), maxScore: node.readDoubleLE(at + 24) };
   }
 }

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FullTextReader, buildFullTextIndex, createFullTextAnalyzer } from '../dist/fulltext.js';
 import { BlockCursor } from '../src/fulltext/runtime/paged-compact.mjs';
-import { prepareDocumentGroupLengths } from '../src/fulltext/runtime/document-groups-reader.mjs';
+import { prepareDenseDocumentLengths } from '../src/fulltext/runtime/dense-document-lengths.mjs';
 import { RemappedDocumentTextReader } from '../src/fulltext/runtime/remapped-document-storage.mjs';
 import { createPackedDocumentLengthOwner } from '../src/fulltext/runtime/packed-document-lengths-storage.mjs';
 import { PageCache } from '../src/fulltext/runtime/paged-storage.mjs';
@@ -238,7 +238,7 @@ async function observed(reader, view, extra = {}) {
 }
 async function runtime(data, dense = true) {
   const store = memoryStore(data.files);
-  const lengths = dense ? await prepareDocumentGroupLengths({
+  const lengths = dense ? await prepareDenseDocumentLengths({
     manifest: data.manifest.source, compactManifest: data.manifest.layout, store, budgetBytes: MIB,
   }) : undefined;
   if (dense) assert.equal(lengths.enabled, true);

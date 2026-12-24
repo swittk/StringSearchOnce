@@ -1,4 +1,3 @@
-import { CompactBytes, CompactMetadata } from './compact-storage.mjs';
 import { sharedPageCache, PAGE_BYTES, DOCUMENT_BYTES, decodeIdentity } from './query-pages.mjs';
 import { compileAnalyzer, compileSourceProbe, compileOrderedProbe, fold } from './analyzer.mjs';
 import { inverseDocumentFrequency, lengthNormalization, scorePreparedFrequency, orderedWithin } from './ranking.mjs';
@@ -1345,8 +1344,6 @@ export class CompactTextReader {
     this.sourceProbe = analyze == null ? compileSourceProbe(manifest.analyzer) : undefined;
     this.orderedProbe = analyze == null ? compileOrderedProbe(manifest.analyzer) : undefined;
   }
-  createBytes(store, manifest, cache) { return new CompactBytes(store, manifest, cache); }
-  createMetadata(manifest, bytes) { return new CompactMetadata(manifest, bytes); }
   beginQuery() {
     return { inflater: new QueryInflater({ maxRawBytes: 0xffffffff, maxCompressedBytes: 0xffffffff }),
       rawScratch: this.reuseRawBuffer ? { bytes: undefined } : undefined };

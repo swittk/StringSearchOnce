@@ -1,3 +1,4 @@
+import { BOUNDED_POSITION_FORMAT } from '../src/fulltext/runtime/bounded-position-codec.mjs';
 import { CompletedHeads } from '../src/fulltext/runtime/remapped-document-storage.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -65,7 +66,7 @@ test('paged cache hits and single-page ranges are synchronous while misses and s
 
   // CompactBytes overrides readPage for encoded metadata; its direct-file miss
   // must still use the PagedBytes adapter path.
-  const manifest = { format: 'private-compact-fts-descriptors-1', identityEncoding: 'json-string-v1',
+  const manifest = { format: BOUNDED_POSITION_FORMAT, identityEncoding: 'json-string-v1',
     pages: { maximumDecodedBytes: PAGE_BYTES, directorySlotBytes: 16 }, payload: { bytes: 0 },
     directory: { bytes: 0 }, metadata: ['blocks.bin', 'lexicon.bin', 'terms.bin', 'documents.bin', 'identities.bin']
       .map(name => ({ name, firstSlot: 0, pageCount: 0, decodedBytes: 0, storedBytes: 0 })) };
@@ -535,7 +536,7 @@ test('directory offsets survive restarts, partial groups, payload resets and non
     }
     const metadata = ['terms.bin', 'lexicon.bin', 'identities.bin', 'blocks.bin', 'documents.bin']
       .map((name, i) => ({ name, firstSlot: 0, pageCount: i ? 0 : count }));
-    const manifest = { format: 'private-compact-fts-descriptors-1', identityEncoding: 'json-string-v1',
+    const manifest = { format: BOUNDED_POSITION_FORMAT, identityEncoding: 'json-string-v1',
       pages: { maximumDecodedBytes: PAGE_BYTES, directorySlotBytes: 16 }, payload: { bytes: pages.length },
       directory: { bytes: offsets.length }, metadata };
     const calls = [], files = { 'metadata.pages': pages, 'metadata.offsets': offsets };
@@ -612,7 +613,7 @@ test('concurrent directory lookups use only complete spans and remain independen
     }
     const metadata = ['terms.bin', 'lexicon.bin', 'identities.bin', 'blocks.bin', 'documents.bin']
       .map((name, i) => ({ name, firstSlot: 0, pageCount: i ? 0 : count }));
-    const manifest = { format: 'private-compact-fts-descriptors-1', identityEncoding: 'json-string-v1',
+    const manifest = { format: BOUNDED_POSITION_FORMAT, identityEncoding: 'json-string-v1',
       pages: { maximumDecodedBytes: PAGE_BYTES, directorySlotBytes: 16 }, payload: { bytes: pages.length },
       directory: { bytes: offsets.length }, metadata };
     // A fixed position page needs its successor, across a raw page
@@ -923,7 +924,7 @@ test('independent term pages release all backing and never borrow reusable scrat
   }
   const metadata = ['terms.bin', 'lexicon.bin', 'identities.bin', 'blocks.bin', 'documents.bin']
     .map((name, i) => ({ name, firstSlot: 0, pageCount: i ? 0 : 2 }));
-  const manifest = { format: 'private-compact-fts-descriptors-1', identityEncoding: 'json-string-v1',
+  const manifest = { format: BOUNDED_POSITION_FORMAT, identityEncoding: 'json-string-v1',
     pages: { maximumDecodedBytes: PAGE_BYTES, directorySlotBytes: 16 }, payload: { bytes: payload.length },
     directory: { bytes: offsets.length }, metadata };
   const cache = new PageCache(256 * 1024), reads = [], bytes = new CompactBytes({
@@ -971,26 +972,23 @@ test('independent term pages release all backing and never borrow reusable scrat
   assert.equal(short.toString(), 'aaa');
 });
 
-test('compact leaf and block views reject decreasing and out-of-page column limits', async () => {
-  const { leafView, blockView } = await import('../src/fulltext/runtime/descriptor-codec.mjs');
-  for (const view of [leafView, blockView]) {
-    const leaf = view === leafView;
-    const raw = Buffer.alloc(leaf ? 44 : 52);
-    raw.writeUInt32LE(leaf ? 0 : 2, 0);
-    raw.writeUInt32LE(1, 4);
-    const limits = [35, 38, 41, 44];
-    for (let i = 0; i < limits.length; i++) raw.writeUInt16LE(limits[i], 24 + 2 * i);
-    assert.equal(view(raw).count, 1);
-    for (let i = 0; i < limits.length; i++) {
-      for (const bad of [i ? limits[i - 1] - 1 : 31, raw.length + 1]) {
-        const page = Buffer.from(raw);
-        page.writeUInt16LE(bad, 24 + 2 * i);
-        assert.throws(() => view(page), /Invalid compact column boundary/);
-      }
+test('compact leaf views reject decreasing and out-of-page column limits', async () => {
+  const { leafView } = await import('../src/fulltext/runtime/descriptor-codec.mjs');
+  const raw = Buffer.alloc(44);
+  raw.writeUInt32LE(0, 0);
+  raw.writeUInt32LE(1, 4);
+  const limits = [35, 38, 41, 44];
+  for (let i = 0; i < limits.length; i++) raw.writeUInt16LE(limits[i], 24 + 2 * i);
+  assert.equal(leafView(raw).count, 1);
+  for (let i = 0; i < limits.length; i++) {
+    for (const bad of [i ? limits[i - 1] - 1 : 31, raw.length + 1]) {
+      const page = Buffer.from(raw);
+      page.writeUInt16LE(bad, 24 + 2 * i);
+      assert.throws(() => leafView(page), /Invalid compact column boundary/);
     }
-    raw.writeUInt16LE(43, 30);
-    assert.throws(() => view(raw), leaf ? /trailing bytes/ : /score length/);
   }
+  raw.writeUInt16LE(43, 30);
+  assert.throws(() => leafView(raw), /trailing bytes/);
 });
 
 test('recent spans require both coordinates and a live admission in the same scope', async () => {
@@ -1405,7 +1403,7 @@ test('large directory spans cover every slot once and allow a separate overlappi
     }
     const metadata = ['terms.bin', 'lexicon.bin', 'identities.bin', 'blocks.bin', 'documents.bin']
       .map((name, i) => ({ name, firstSlot: 0, pageCount: i ? 0 : count }));
-    const manifest = { format: 'private-compact-fts-descriptors-1', identityEncoding: 'json-string-v1',
+    const manifest = { format: BOUNDED_POSITION_FORMAT, identityEncoding: 'json-string-v1',
       pages: { maximumDecodedBytes: PAGE_BYTES, directorySlotBytes: 16 }, payload: { bytes: count },
       directory: { bytes: wire.length }, metadata };
     const calls = [], direct = [], entered = deferred(), release = deferred();
