@@ -1,0 +1,751 @@
+import { encodeRoot, decodeRoot } from '../src/fulltext/runtime/snapshot-wire.mjs';
+import { encodeVersions, decodeVersions } from '../src/fulltext/runtime/version-columns.mjs';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
+import { FullTextIndex, FullTextReader, buildFullTextIndex, createFullTextAnalyzer } from '../dist/fulltext.js';
+import { baseStreams, SliceReader } from '../src/fulltext/runtime/slices.mjs';
+import { ShortLists } from '../src/fulltext/runtime/packet-short-lists.mjs';
+import { PageCache } from '../src/fulltext/runtime/query-pages.mjs';
+import { newStats } from '../src/fulltext/runtime/paged-compact.mjs';
+import { openPackedDocumentLengths } from '../src/fulltext/runtime/resident-packed-document-lengths.mjs';
+import { decodeBranch, catalogStream } from '../src/fulltext/runtime/version-catalog.mjs';
+
+const turn = () => new Promise(resolve => setImmediate(resolve));
+const getId = row => row.id, getFields = row => row.fields;
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+let sequence = 0;
+function store() {
+  const files = new Map();
+  return {
+    files, generations: new Map(), streams: new Set(), heads: new Map(), head: null, reads: 0, writes: 0, publishes: 0, fail: undefined, beforePublish: undefined,
+    async read(generation, stream, offset, length) {
+      if (stream === 'postings.heads') this.heads.set(generation, (this.heads.get(generation) ?? 0) + 1);
+      this.reads++; this.streams.add(stream); this.generations.set(generation, (this.generations.get(generation) ?? 0) + 1); await turn();
+      const bytes = files.get(generation + '/' + stream);
+      assert(bytes && offset >= 0 && offset + length <= bytes.length);
+      return bytes.subarray(offset, offset + length);
+    },
+    async write(generation, stream, offset, bytes) {
+      this.writes++; await turn();
+      if (this.fail?.(generation, stream)) throw this.failure;
+      const key = generation + '/' + stream, previous = files.get(key);
+      assert.equal(offset, previous?.length ?? 0);
+      files.set(key, previous ? Buffer.concat([previous, bytes]) : Buffer.from(bytes));
+    },
+    async compareExchange(expected, next) {
+      this.publishes++;
+      await this.beforePublish?.(next); await turn();
+      const bytes = files.get(next.generation + '/index-manifest.json');
+      assert(bytes && bytes.length === next.manifest.bytes && hash(bytes) === next.manifest.sha256);
+      const root = JSON.parse(decodeRoot(bytes).toString());
+      const pinned = pin => {
+        const wire = files.get(pin.generation + '/catalog-' + pin.id);
+        assert.equal(wire.length, pin.bytes); assert.equal(hash(wire), pin.sha256);
+        return JSON.parse(inflateRawSync(wire).toString());
+      };
+      const base = pinned(root.anchor), slices = base.tables.flatMap(table => {
+        const rows = pinned(table);
+        assert.equal(rows.length, table.count); return rows;
+      });
+      assert.equal(root.pending.length, slices.length);
+      for (const { generation, stream } of baseStreams({ ...base, slices }))
+        assert(files.has(generation + '/' + stream), 'publication precedes its streams');
+      let ordinal = root.segments[0]?.[2];
+      for (const [, generation, first, documents, , , , , size, trailer, sha256] of root.segments) {
+        const raw = files.get(generation + '/postings.heads');
+        assert.equal(raw.length, size);
+        assert.equal(hash(raw.subarray(-trailer)), sha256);
+        assert.equal(first, ordinal); ordinal += documents;
+      }
+      if (root.segments.length) assert.equal(ordinal, root.ordinals);
+      const same = expected === null ? this.head === null : this.head?.generation === expected.generation &&
+        this.head.manifest.sha256 === expected.manifest.sha256 && this.head.manifest.bytes === expected.manifest.bytes;
+      if (!same) return false;
+      this.head = next; return true;
+    },
+  };
+}
+async function directory(t) {
+  const parent = await mkdtemp(join(tmpdir(), 'fulltext-index-'));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  return parent;
+}
+function options(parent, extra = {}) {
+  return { generation: 'generation-' + (++sequence), scratchDirectory: parent,
+    runBytes: 65536, mergeFanIn: 4, ...extra };
+}
+async function* input(rows) { yield* rows; }
+async function reference(t, parent, rows, analyzer) {
+  const bytes = store();
+  const manifest = await buildFullTextIndex(input(rows), { ...options(parent), getId, getFields, analyzer }, bytes);
+  const reader = await FullTextReader.open(manifest, bytes, { pageCacheBytes: 1024 * 1024 });
+  t.after(() => reader.clear()); return reader;
+}
+async function open(t, ref, bytes) {
+  const reader = await FullTextIndex.open(ref, bytes, { pageCacheBytes: 1024 * 1024 });
+  t.after(() => reader.clear());
+  assert(reader.cacheUsage().limit <= 1024 * 1024);
+  return reader;
+}
+function request(rows, extra = {}) {
+  return { text: 'alpha beta', mode: 'or', limit: 13, sourceBatch: 4, getId, getFields,
+    async fetchSources(ids) { await turn(); return ids.filter(id => rows.has(id)).map(id => rows.get(id)); }, ...extra };
+}
+function ranks(result) {
+  return result.results.map(hit => {
+    const bytes = Buffer.alloc(8); bytes.writeDoubleLE(hit.score); return [hit.object.id, bytes.toString('hex')];
+  });
+}
+function catalogBytes(bytes, root) {
+  const seen = new Set(),
+    pending = root ? [root] : [];
+  let total = 0;
+  while (pending.length) {
+    const ref = pending.pop();
+    const key = ref.generation + '/' + catalogStream(ref.id);
+    assert(!seen.has(key));
+    seen.add(key);
+    const data = bytes.files.get(key);
+    assert.equal(data.length, ref.bytes);
+    total += ref.bytes;
+    if (ref.height) for (const { child } of decodeBranch(data, ref.height)) pending.push(child);
+  }
+  return total;
+}
+/** Publish steps until the base lacks no changes but the last documents. */
+async function compact(t, parent, index, bytes, after = () => {}) {
+  for (let step; (step = await index.compact(options(parent), bytes));) {
+    const result = await index.publishCompaction(step, options(parent), bytes);
+    assert.equal(result.status, 'published');
+    index = await open(t, result.reference, bytes);
+    await after(index);
+  }
+  assert(index.manifest.pending.every(rows => rows === 0));
+  return index;
+}
+async function verify(t, parent, index, live, analyzer, bytes) {
+  assert.equal(index.manifest.documents, live.size);
+  assert.equal(index.manifest.catalogBytes, catalogBytes(bytes, index.manifest.catalog) +
+    index.manifest.base.tables.reduce((sum, { bytes }) => sum + bytes, index.manifest.anchor.bytes));
+  const full = await reference(t, parent, [...live.values()], analyzer);
+  for (const [text, mode] of [['alpha beta', 'or'], ['alpha beta', 'and'], ['alpha beta', 'phrase'],
+    ['beta alpha', 'near'], ['alpha alpha', 'phrase'], ['ภาษาไทย café', 'or']]) {
+    for (const weights of [[1, 1], [3, 1], [2, 4]]) {
+      const opts = request(live, { text, mode, weights, slop: 3 });
+      const expected = await full.search(opts);
+      const calls = []; const fetch = opts.fetchSources; const before = bytes.reads;
+      const actual = await index.search({ ...opts, async fetchSources(ids) { calls.push([...ids]); return fetch(ids); } });
+      assert.deepEqual(ranks(actual), ranks(expected), JSON.stringify({ text, mode, weights }));
+      assert.equal(actual.generation, index.reference.generation);
+      assert.equal(actual.stats.sourceCalls, calls.length);
+      assert.equal(actual.stats.readCalls, bytes.reads - before);
+      for (const [key, value] of Object.entries(actual.stats)) assert(Number.isFinite(value), key);
+      for (const hit of actual.results) assert.strictEqual(hit.object, live.get(hit.object.id));
+    }
+  }
+  return full;
+}
+
+test('published insert/update/delete/reinsert snapshots exactly match full live rebuilding', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const rows = [];
+  for (let i = 0; i < 140; i++) rows.push({ id: 'id-' + i,
+    fields: [i % 2 ? 'alpha beta' : 'alpha alpha beta',
+      'gamma '.repeat(i % 9) + 'ภาษาไทย café token' + i], payload: { i } });
+  const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields, analyzer }, bytes);
+  assert.equal(created.status, 'published'); assert.strictEqual(bytes.head, created.reference);
+  let index = await open(t, created.reference, bytes), live = new Map(rows.map(row => [row.id, row]));
+  await verify(t, parent, index, live, analyzer, bytes);
+  const firstSnapshot = index, firstLive = new Map(live);
+  const batches = [];
+  batches.push([
+    { id: 'added', before: null, after: ['alpha beta', 'gamma'] },
+    { id: 'empty', before: null, after: ['', ''] },
+    { id: '🦜', before: null, after: ['ภาษาไทย', 'alpha café'] },
+  ]);
+  batches.push(rows.slice(0, 70).map((row, i) => ({ id: row.id, before: row.fields,
+    after: [i % 3 ? 'beta alpha' : 'alpha', 'gamma '.repeat(i % 17) + ' newterm' + i] })));
+  for (const batch of batches) {
+    const updated = await index.update(batch, options(parent), bytes);
+    assert.equal(updated.status, 'published');
+    for (const change of batch) live.set(change.id, { id: change.id, fields: change.after, payload: { changed: true } });
+    index = await open(t, updated.reference, bytes); await verify(t, parent, index, live, analyzer, bytes);
+  }
+  const deleted = [...Array.from({ length: 20 }, (_, i) => 'id-' + i), 'added', 'empty', '🦜'];
+  const deletion = deleted.map(id => ({ id, before: live.get(id).fields, after: null }));
+  const removed = await index.update(deletion, options(parent), bytes);
+  assert.equal(removed.status, 'published');
+  for (const id of deleted) live.delete(id);
+  index = await open(t, removed.reference, bytes); await verify(t, parent, index, live, analyzer, bytes);
+  const reinsertion = ['id-0', 'empty'].map(id => ({ id, before: null, after: ['alpha beta', 'alpha alpha'] }));
+  const inserted = await index.update(reinsertion, options(parent), bytes);
+  for (const change of reinsertion) live.set(change.id, { id: change.id, fields: change.after });
+  index = await open(t, inserted.reference, bytes);
+  const latestReference = await verify(t, parent, index, live, analyzer, bytes);
+  const oldReference = await reference(t, parent, [...firstLive.values()], analyzer);
+  const [oldExpected, newExpected] = await Promise.all([oldReference.search(request(firstLive)), latestReference.search(request(live))]);
+  const pending = [firstSnapshot.search(request(firstLive)), index.search(request(live))];
+  await turn(); firstSnapshot.clear(); index.clear();
+  const actual = await Promise.all(pending);
+  assert.deepEqual(ranks(actual[0]), ranks(oldExpected)); assert.deepEqual(ranks(actual[1]), ranks(newExpected));
+  const empty = await index.update([...live].map(([id, row]) => ({ id, before: row.fields, after: null })), options(parent), bytes);
+  assert.equal(empty.status, 'published'); assert.equal(empty.manifest.documents, 0); assert.equal(empty.manifest.totalTokens, 0);
+  index = await open(t, empty.reference, bytes); await verify(t, parent, index, new Map(), analyzer, bytes);
+});
+
+test('publication conflicts and failed writes preserve the active snapshot and retirement rights', async t => {
+  const parent = await directory(t), bytes = store(), rows = [{ id: 'a', fields: ['alpha', 'beta'] }];
+  const initial = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields }, bytes);
+  let index = await open(t, initial.reference, bytes);
+  const added = await index.update([{ id: 'b', before: null, after: ['beta', 'alpha'] }], options(parent), bytes);
+  index = await open(t, added.reference, bytes);
+  const same = await index.update([{ id: 'b', before: ['beta', 'alpha'], after: ['beta', 'alpha'] }], options(parent), bytes);
+  assert.equal(same.status, 'unchanged'); assert.equal(same.stats.segmentWriteCalls, 0); assert.equal(same.stats.catalogWriteCalls, 0);
+  const [a, b] = await Promise.all([
+    index.update([{ id: 'a', before: rows[0].fields, after: ['alpha alpha', 'beta'] }], options(parent), bytes),
+    index.update([{ id: 'b', before: ['beta', 'alpha'], after: ['beta beta', 'alpha'] }], options(parent), bytes),
+  ]);
+  const winner = a.status === 'published' ? a : b, loser = a.status === 'conflict' ? a : b;
+  assert.equal(winner.status, 'published'); assert.equal(loser.status, 'conflict');
+  assert.strictEqual(bytes.head, winner.reference);
+  assert.deepEqual(loser.retiredCatalog, []); assert.deepEqual(loser.retiredStreams, []);
+  const active = await open(t, winner.reference, bytes), previous = bytes.head;
+  const error = new Error('catalog storage failed'); bytes.failure = error;
+  bytes.fail = (_generation, stream) => stream.startsWith('catalog-');
+  const publishes = bytes.publishes;
+  await assert.rejects(active.update([{ id: 'new', before: null, after: ['alpha', 'gamma'] }], options(parent), bytes), value => value === error);
+  assert.strictEqual(bytes.head, previous); assert.equal(bytes.publishes, publishes);
+  bytes.fail = undefined;
+  const oldLive = new Map([...rows, { id: 'b', fields: ['beta', 'alpha'] }].map(row => [row.id, row]));
+  const old = await index.search(request(oldLive));
+  assert(old.results.length > 0);
+});
+
+test('cancellation during successful atomic publication reports the committed snapshot', async t => {
+  const parent = await directory(t), bytes = store(), rows = [{ id: 'a', fields: ['alpha', 'beta'] }];
+  const initial = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields }, bytes);
+  const index = await open(t, initial.reference, bytes), controller = new AbortController();
+  let entered, release;
+  const started = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  bytes.beforePublish = async () => { entered(); await held; };
+  const pending = index.update([{ id: 'b', before: null, after: ['alpha', 'beta'] }],
+    options(parent, { signal: controller.signal }), bytes);
+  await started; controller.abort(new Error('cancelled')); release();
+  const result = await pending;
+  assert.equal(result.status, 'published'); assert.strictEqual(bytes.head, result.reference);
+  const committed = await open(t, result.reference, bytes);
+  assert.equal(committed.manifest.documents, 2);
+});
+
+
+test('merged runs stay exact, and updates read only the identities of the base', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const rows = Array.from({ length: 90 }, (_, i) => ({ id: 'base-' + i,
+    fields: ['alpha beta', 'gamma '.repeat(i % 7) + 'ภาษาไทย café'] }));
+  const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields, analyzer }, bytes);
+  let index = await open(t, created.reference, bytes), live = new Map(rows.map(row => [row.id, row]));
+  const first = index, initial = new Map(live); let compactions = 0;
+  for (let epoch = 0; epoch < 48; epoch++) {
+    const changes = [];
+    for (let row = 0; row < 5; row++) {
+      const id = row < 2 ? 'base-' + ((epoch * 3 + row) % 90) : 'delta-' + ((epoch * 5 + row) % 75);
+      const before = live.get(id)?.fields ?? null;
+      const after = epoch % 7 === 6 && before ? null
+        : ['alpha '.repeat(1 + epoch % 5) + 'beta', 'gamma token' + epoch + ' ภาษาไทย café'];
+      changes.push({ id, before, after });
+    }
+    bytes.streams.clear();
+    const result = await index.update(changes, options(parent), bytes);
+    assert.equal(result.status, 'published');
+    assert(![...bytes.streams].some(name => /slice-|lengths/.test(name)));
+    if (result.stats.compaction) { compactions++; assert.equal(result.stats.compaction.outputDocuments,
+      result.manifest.segments.at(-1).manifest.documents); }
+    for (const change of changes) {
+      if (change.after) live.set(change.id, { id: change.id, fields: change.after });
+      else live.delete(change.id);
+    }
+    const segments = result.manifest.segments;
+    for (let i = 1; i < segments.length; i++) {
+      assert(segments[i - 1].revision < segments[i].revision);
+      assert(segments[i - 1].manifest.rows > segments[i].manifest.rows);
+    }
+    const previous = index;
+    bytes.streams.clear();
+    index = await index.reopen(result.reference);
+    assert([...bytes.streams].every(name => name === 'index-manifest.json' || name === 'postings.heads'));
+    assert(index.cacheUsage().limit <= 1024 * 1024);
+    previous.clear();
+    if (epoch % 12 === 11) await verify(t, parent, index, live, analyzer, bytes);
+  }
+  assert(compactions > 10);
+  index = await compact(t, parent, index, bytes);
+  await verify(t, parent, index, live, analyzer, bytes);
+  // Earlier snapshots retain their own versions and statistics after compaction.
+  const initialReference = await reference(t, parent, [...initial.values()], analyzer);
+  const [old, expected] = await Promise.all([first.search(request(initial)), initialReference.search(request(initial))]);
+  assert.deepEqual(ranks(old), ranks(expected));
+  const id = 'base-8', before = live.get(id)?.fields ?? null, after = ['beta alpha alpha', 'café'];
+  const updated = await index.update([{ id, before, after }], options(parent), bytes);
+  live.set(id, { id, fields: after });
+  index = await open(t, updated.reference, bytes); await verify(t, parent, index, live, analyzer, bytes);
+});
+test('compaction steps rewrite one part at a time while updates continue', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  // Enough versions for a catalog of several pages, of which later updates change some.
+  const rows = Array.from({ length: 1500 }, (_, i) => ({ id: 'row-' + String(i).padStart(24, '0'),
+    fields: ['alpha beta '.repeat(1 + i % 3), 'gamma café ภาษาไทย token' + i % 40 + ' rare' + (i >> 3)] }));
+  const sliceBytes = 4096;
+  const created = await FullTextIndex.create(input(rows), { ...options(parent, { sliceBytes }), getId, getFields, analyzer }, bytes);
+  assert(created.manifest.base.slices.length > 3);
+  let index = await open(t, created.reference, bytes), work = 0, split = false;
+  const live = new Map(rows.map(row => [row.id, row]));
+  const change = async (ids, text) => {
+    const changes = ids.map(id => ({ id, before: live.get(id)?.fields ?? null,
+      after: text && [text, 'alpha gamma rare' + ids.length + ' ' + id] }));
+    const result = await index.update(changes, options(parent), bytes);
+    assert.equal(result.status, 'published');
+    for (const { id, after } of changes) if (after) live.set(id, { id, fields: after }); else live.delete(id);
+    index = await index.reopen(result.reference);
+  };
+  const ids = (from, to) => rows.slice(from, to).map(getId);
+  for (let round = 0; round < 2; round++) {
+    await change(ids(0, 900), 'beta alpha round' + round);
+    await change([...ids(20, 40), 'late-deleted', 'late-changed', 'gone'], 'alpha inserted');
+    await change([...ids(40, 60), 'gone'], null);
+    const steps = [], seen = new Set();
+    for (;;) {
+      const pinned = index;
+      // Another process can run a step and send its result.
+      const found = await pinned.compact(options(parent), bytes);
+      if (!found || steps.length > 30) break;
+      const prepared = JSON.parse(JSON.stringify(found)), before = pinned.manifest.base;
+      steps.push(prepared.stats.segmentWriteBytes);
+      // Each kind of change to rows of the base, of sealed runs and of earlier deletions.
+      const at = 100 * (++work % 9);
+      await change([...ids(at, at + 5), ...ids(1000 + work, 1005 + work), 'late-changed'], 'beta beta');
+      await change([...ids(at + 5, at + 10), ...ids(1100 + work, 1103 + work), 'late-deleted'], null);
+      await change([...ids(40, 45), ...ids(at + 5, at + 7), 'gone', 'late-deleted'], 'alpha again');
+      await change(['brief', 'late-changed'], 'alpha brief');
+      await change(['brief'], null);
+      const stale = await pinned.publishCompaction(prepared, options(parent), bytes);
+      assert.equal(stale.status, 'conflict'); assert.deepEqual(stale.retiredStreams, []);
+      const latest = index;
+      const result = await latest.publishCompaction(prepared, options(parent), bytes);
+      if (prepared.next && latest.manifest.next) { assert.equal(result.status, 'superseded'); continue; }
+      assert.equal(result.status, 'published');
+      const after = result.manifest.base, kept = new Set(after.slices.map(({ slice }) => slice.generation + slice.id));
+      if (prepared.slices) {
+        const { at, count, written } = prepared.slices;
+        assert.deepEqual(after.slices, [...before.slices.slice(0, at), ...written, ...before.slices.slice(at + count)]);
+        assert.strictEqual(after.extents, before.extents);
+      } else assert.strictEqual(after.slices, before.slices);
+      for (const { slice } of before.slices.slice(0, prepared.slices?.at)) assert(kept.has(slice.generation + slice.id));
+      index = await index.reopen(result.reference);
+      const expected = await verify(t, parent, index, live, analyzer, bytes);
+      assert.deepEqual(ranks(await latest.search(request(live))), ranks(await expected.search(request(live))));
+      if (!prepared.next) assert.equal((await index.publishCompaction(prepared, options(parent), bytes)).status, 'superseded');
+      for (const { generation, stream } of result.retiredStreams) {
+        assert(!seen.has(generation + stream)); seen.add(generation + stream);
+      }
+    }
+    assert(steps.length > 5);
+    const { slices } = index.manifest.base;
+    assert.equal(slices[0].first, '');
+    for (let i = 1; i < slices.length; i++) assert(slices[i - 1].first < slices[i].first ||
+      slices[i - 1].first === slices[i].first && (slices[i - 1].ordinal ?? -1) < slices[i].ordinal);
+    split ||= slices.some(({ ordinal }) => ordinal !== undefined);
+    // Nothing retired is needed again.
+    for (const name of [...bytes.files.keys()]) if (seen.has(name.replace('/', ''))) bytes.files.delete(name);
+    index = await FullTextIndex.open(index.reference, bytes, { pageCacheBytes: 1024 * 1024 });
+    await verify(t, parent, index, live, analyzer, bytes);
+    await change(ids(0, 60).filter(id => !live.has(id)), 'alpha restored');
+  }
+  assert(split);
+  index = await compact(t, parent, index, bytes);
+  await verify(t, parent, index, live, analyzer, bytes);
+});
+
+test('a compaction step reports storage failures and cancellation, and leaves no scratch files', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const rows = Array.from({ length: 300 }, (_, i) => ({ id: 'row-' + i, fields: ['alpha beta', 'gamma rare' + i] }));
+  const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields, analyzer }, bytes);
+  let index = await open(t, created.reference, bytes);
+  const changed = { id: 'row-7', fields: ['alpha changed', 'beta'] };
+  const updated = await index.update([{ id: 'row-7', before: rows[7].fields, after: changed.fields }], options(parent), bytes);
+  index = await index.reopen(updated.reference);
+  const live = new Map([...rows, changed].map(row => [row.id, row])), read = bytes.read, failure = { reason: 'unavailable' };
+  const publish = async step => {
+    const result = await index.publishCompaction(step, options(parent), bytes);
+    index = await index.reopen(result.reference);
+  };
+  await publish(await index.compact(options(parent), bytes));
+  while (index.manifest.next) {
+    bytes.read = async () => { throw failure; };
+    await assert.rejects(index.compact(options(parent), bytes), error => error === failure);
+    bytes.read = read; bytes.failure = failure; bytes.fail = () => true;
+    await assert.rejects(index.compact(options(parent), bytes), error => error === failure);
+    bytes.fail = undefined;
+    const controller = new AbortController();
+    bytes.read = function (...range) { controller.abort(failure); return read.apply(this, range); };
+    await assert.rejects(index.compact(options(parent, { signal: controller.signal }), bytes), error => error === failure);
+    bytes.read = read;
+    assert.deepEqual(await readdir(parent), []);
+    await publish(await index.compact(options(parent), bytes));
+  }
+  await verify(t, parent, index, live, analyzer, bytes);
+});
+
+test('slices share probability tables, also for frequencies which these have not seen', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const rows = Array.from({ length: 1200 }, (_, i) => ({ id: 'row-' + i, fields: ['alpha', 'beta word' + i % 7 + ' rare' + (i >> 2)] }));
+  const created = await FullTextIndex.create(input(rows), { ...options(parent, { sliceBytes: 2048 }), getId, getFields, analyzer }, bytes);
+  const models = new Set(created.manifest.base.slices.map(({ slice }) => slice.model.generation + slice.model.id));
+  assert(models.size < created.manifest.base.slices.length);
+  let index = await open(t, created.reference, bytes);
+  const live = new Map(rows.map(row => [row.id, row]));
+  // Two to seven in the body, some of them with a title, and far more.
+  for (let i = 0; i < 9; i++) live.set('row-' + 99 * i, { id: 'row-' + 99 * i,
+    fields: [i % 3 ? 'alpha '.repeat(i % 3) : 'title', 'beta '.repeat(i < 8 ? i : 5000) + 'alpha '.repeat(i + 1)] });
+  const changes = rows.filter(row => live.get(row.id) !== row)
+    .map(({ id, fields }) => ({ id, before: fields, after: live.get(id).fields }));
+  index = await index.reopen((await index.update(changes, options(parent), bytes)).reference);
+  index = await compact(t, parent, index, bytes);
+  assert(index.manifest.base.slices.some(({ slice }) => slice.generation !== slice.model.generation));
+  await verify(t, parent, index, live, analyzer, bytes);
+});
+
+test('short lists stay readable when lists between them replace the memory of their frame', async t => {
+  const parent = await directory(t), bytes = store();
+  // Every fourth word is in all documents, so its list is not in a frame.
+  const rows = Array.from({ length: 700 }, (_, i) => ({ id: 'row-' + i, fields: ['', Array.from({ length: 12 }, (_, k) =>
+    'w' + String(k * 4).padStart(3, '0') + ' w' + String(k * 4 + 1 + i % 3).padStart(3, '0')).join(' ')] }));
+  const { manifest } = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields }, bytes);
+  const { slices: [{ slice }], extents: [documents] } = manifest.base;
+  const lengths = openPackedDocumentLengths(bytes.files.get(documents.generation + '/document-lengths.packed'), rows.length);
+  const recent = [], windows = { find() {}, async read({ store }, file, start, size) {
+    const memory = Buffer.from(await store.read(file, start, size));
+    recent.push(memory); if (recent.length > 3) recent.shift().fill(0);
+    return memory;
+  } };
+  const stats = newStats(), reader = new SliceReader(slice, bytes, new PageCache(1048576), { denseLengths: lengths }, windows);
+  const lists = new ShortLists(reader, stats); let short = 0, long = 0;
+  for await (const group of reader.metadata.termGroups(stats, () => {})) for (const term of group) {
+    if (term.blocks === 1) {
+      await lists.read(term); short++;
+      const kind = Number(term.term.slice(1)) % 4 - 1;
+      assert.deepEqual([...lists.docs.subarray(0, term.df)].map(doc => lengths.readFullLength(doc)), Array(term.df).fill(24));
+      assert.equal(term.df, Math.ceil((700 - kind) / 3));
+    } else {
+      long++;
+      const query = reader.beginQuery(), cursor = reader.createCursor(term, stats, query);
+      await cursor.initialize(); await cursor.load(); await cursor.loadPositions();
+    }
+  }
+  assert.deepEqual([short, long], [36, 12]);
+});
+
+test('an index can lose all of its documents and grow from none', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const created = await FullTextIndex.create(input([]), { ...options(parent, { sliceBytes: 2048 }), getId, getFields, analyzer }, bytes);
+  let index = await open(t, created.reference, bytes);
+  const live = new Map();
+  for (const count of [700, 0, 30]) {
+    const changes = [...live.values()].map(({ id, fields }) => ({ id, before: fields, after: null }));
+    for (let i = 0; i < count; i++) changes.push({ id: count + '-' + i, before: null, after: ['alpha beta', 'gamma beta word' + i] });
+    live.clear();
+    for (const { id, after } of changes) if (after) live.set(id, { id, fields: after });
+    index = await open(t, (await index.update(changes, options(parent), bytes)).reference, bytes);
+    index = await compact(t, parent, index, bytes, index => verify(t, parent, index, live, analyzer, bytes));
+  }
+});
+
+test('reopening preserves old concurrent snapshots, cancellation and aggregate cache bounds', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const rows = Array.from({ length: 320 }, (_, i) => ({ id: 'row-' + i,
+    fields: ['alpha beta '.repeat(1 + i % 3), 'gamma café ภาษาไทย ' + (i % 5 ? 'beta' : 'alpha')] }));
+  const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields, analyzer }, bytes);
+  const initial = await open(t, created.reference, bytes), before = new Map(rows.map(row => [row.id, row]));
+  const changes = [
+    { id: 'row-0', before: rows[0].fields, after: ['beta alpha alpha', 'gamma café'] },
+    { id: 'row-1', before: rows[1].fields, after: null },
+    { id: 'new', before: null, after: ['alpha beta', 'gamma ภาษาไทย'] },
+  ];
+  const written = await initial.update(changes, options(parent), bytes);
+  const live = new Map(before); bytes.streams.clear();
+  for (const change of changes) {
+    if (change.after) live.set(change.id, { id: change.id, fields: change.after });
+    else live.delete(change.id);
+  }
+  const current = await initial.reopen(written.reference);
+  t.after(() => current.clear());
+  assert.deepEqual([...bytes.streams], ['index-manifest.json', 'postings.heads']);
+  assert(current.cacheUsage().limit <= 1024 * 1024);
+  const oldReference = await reference(t, parent, rows, analyzer);
+  const newReference = await reference(t, parent, [...live.values()], analyzer);
+  for (const mode of ['or', 'and', 'phrase', 'near']) {
+    let release, entered;
+    const pending = new Promise(resolve => { release = resolve; });
+    const fetched = new Promise(resolve => { entered = resolve; });
+    const options = request(before, { mode, slop: 2 });
+    const readOld = initial.search({ ...options, async fetchSources(ids) {
+      entered(); await pending; return options.fetchSources(ids);
+    } });
+    await fetched;
+    current.clear(); initial.clear();
+    const [actual, expected] = await Promise.all([
+      current.search(request(live, { mode, slop: 2 })),
+      newReference.search(request(live, { mode, slop: 2 })),
+    ]);
+    assert.deepEqual(ranks(actual), ranks(expected));
+    release();
+    const [old, oldExpected] = await Promise.all([readOld, oldReference.search(options)]);
+    assert.deepEqual(ranks(old), ranks(oldExpected));
+  }
+  const run = written.manifest.segments[0].manifest;
+  const generation = run.generation;
+  const loaded = bytes.heads.get(generation);
+  assert(loaded > 0);
+  const same = await current.reopen(written.reference);
+  t.after(() => same.clear());
+  await same.search(request(live));
+  assert.equal(bytes.heads.get(generation), loaded);
+  assert.equal(same.cacheUsage().limit, 1024 * 1024);
+  assert.deepEqual(same.cacheUsage(), current.cacheUsage());
+  same.clear();
+  await current.search(request(live));
+  assert(bytes.heads.get(generation) > loaded);
+  const retained = current.cacheUsage(), controller = new AbortController(), reason = new Error('stop opening');
+  const read = bytes.read;
+  bytes.read = async function(generation, stream, offset, length) {
+    const result = await read.call(this, generation, stream, offset, length);
+    if (stream === 'index-manifest.json') controller.abort(reason);
+    return result;
+  };
+  await assert.rejects(current.reopen(written.reference, { signal: controller.signal }), error => error === reason);
+  bytes.read = read;
+  assert.deepEqual(current.cacheUsage(), retained);
+  const paged = await current.reopen(written.reference, { pageCacheBytes: 0 });
+  t.after(() => paged.clear());
+  assert.deepEqual(paged.cacheUsage(), { bytes: 0, limit: 0 });
+  const [actual, expected] = await Promise.all([
+    paged.search(request(live)), newReference.search(request(live)),
+  ]);
+  assert.deepEqual(ranks(actual), ranks(expected));
+  assert.deepEqual(current.cacheUsage(), retained);
+});
+test('byte and ordinal limits, field positions and stale eligibility', async (t) => {
+  const parent = await directory(t),
+    bytes = store(),
+    analyzer = createFullTextAnalyzer();
+  const rows = Array.from({ length: 64 }, (_, i) => ({
+    id: 'b' + i,
+    fields: ['alpha beta', 'ภาษาไทย café'],
+  }));
+  const created = await FullTextIndex.create(
+    input(rows),
+    { ...options(parent), getId, getFields, analyzer },
+    bytes,
+  );
+  let index = await open(t, created.reference, bytes),
+    live = new Map(rows.map((r) => [r.id, r])),
+    seq = 0;
+  for (const [n, budget] of [
+    [128, 1048576],
+    [128, 1048576],
+    [256, 1048576],
+    [512, 1048576],
+    [80, 1048576],
+    [80, 1024],
+  ]) {
+    const changes = [];
+    for (let j = 0; j < n; j++) {
+      const i = ++seq;
+      const id = 'k' + i + (i % 29 ? '' : '\ud800');
+      const fields = [
+        i % 2 ? 'alpha beta' : 'beta alpha alpha',
+        'ภาษาไทย café ΣΣ 中華 ' + (i % 3 ? 'alpha beta ' : '') + 'token' + i,
+      ];
+      changes.push({ id, before: null, after: fields });
+      live.set(id, { id, fields });
+    }
+    const result = await index.update(changes, options(parent, { runBytes: budget }), bytes);
+    assert.equal(result.status, 'published');
+    index = await index.reopen(result.reference, { pageCacheBytes: 0 });
+    const full = await verify(t, parent, index, live, analyzer, bytes);
+    for (const mode of ['near', 'or', 'and', 'phrase']) {
+      const opts = request(live, {
+        mode,
+        text: 'alpha beta',
+        slop: 3,
+        weights: [0, 0],
+        limit: 70,
+        sourceBatch: 11,
+        async fetchSources(ids) {
+          return ids
+            .filter((id) => !id.endsWith('2'))
+            .map((id) => (id.endsWith('4') ? { id, fields: ['', ''] } : live.get(id)))
+            .reverse();
+        },
+      });
+      assert.deepEqual(ranks(await index.search(opts)), ranks(await full.search(opts)));
+    }
+  }
+  await verify(t, parent, await compact(t, parent, index, bytes), live, analyzer, bytes);
+});
+
+test('obsolete rows adjust term frequencies until a merge or retirement drops them', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const base = { id: 'root', fields: ['alpha', 'beta'] };
+  const created = await FullTextIndex.create(input([base]), { ...options(parent), getId, getFields, analyzer }, bytes);
+  let index = await open(t, created.reference, bytes);
+  const live = new Map([[base.id, base]]);
+  const mutate = async (changes, opts) => {
+    const result = await index.update(changes, options(parent, opts), bytes);
+    assert.equal(result.status, 'published');
+    assert.equal(result.manifest.format, 'fulltext-index-v6');
+    for (const { id, after } of changes) {
+      if (after) live.set(id, { id, fields: after });
+      else live.delete(id);
+    }
+    index = await FullTextIndex.open(result.reference, bytes, { pageCacheBytes: 0 });
+    await verify(t, parent, index, live, analyzer, bytes);
+    return result;
+  };
+  const added = Array.from({ length: 4 }, (_, i) => ({
+    id: 'run-' + i, before: null, after: ['alpha beta', 'alpha alpha beta'],
+  }));
+  await mutate(added);
+  await mutate([{ id: added[0].id, before: added[0].after, after: null }]);
+  const promoted = await mutate([
+    { id: added[1].id, before: added[1].after, after: ['alpha beta', 'beta '.repeat(36)] },
+  ]);
+  assert(promoted.stats.compaction);
+  const cached = await FullTextIndex.open(promoted.reference, bytes, { pageCacheBytes: 1048576 });
+  const first = await cached.search(request(live)), second = await cached.search(request(live));
+  assert(first.stats.readCalls > 0);
+  assert.equal(second.stats.readCalls, 0);
+  assert.deepEqual(ranks(first), ranks(second));
+  assert(cached.cacheUsage().bytes <= 1048576);
+  cached.clear();
+  assert((await cached.search(request(live))).stats.readCalls >= first.stats.readCalls);
+  await mutate([{ id: added[2].id, before: added[2].after, after: ['beta', 'alpha'] }]);
+  await mutate([...live.values()].filter(row => row !== base)
+    .map(({ id, fields }) => ({ id, before: fields, after: null })));
+});
+
+test('single-block run derives DF 256 and two-byte first ordinals with long keys', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const base = [{ id: 'base', fields: ['other', ''] }];
+  const created = await FullTextIndex.create(input(base), { ...options(parent), getId, getFields, analyzer }, bytes);
+  const index = await open(t, created.reference, bytes);
+  const long = 'x'.repeat(253), short = 'y'.repeat(252);
+  const rows = Array.from({ length: 256 }, (_, i) => ({
+    id: 'row-' + i, fields: ['common', i === 255 ? long + ' ' + short : i >= 128 ? short : ''],
+  }));
+  const result = await index.update(rows.map(({ id, fields }) => ({ id, before: null, after: fields })),
+    options(parent, { runBytes: 1048576 }), bytes);
+  const segment = result.manifest.segments[0].manifest;
+  assert.equal(segment.documents, 256);
+  const snapshot = await open(t, result.reference, bytes);
+  const all = [...base, ...rows], live = new Map(all.map(row => [row.id, row]));
+  const rebuilt = await reference(t, parent, all, analyzer);
+  for (const text of ['common', long, short, long + ' ' + short]) {
+    const query = request(live, { text, mode: 'phrase', limit: 300 });
+    const actual = await snapshot.search(query);
+    assert.deepEqual(ranks(actual), ranks(await rebuilt.search(query)));
+    assert.equal(actual.results.length, text === 'common' ? 256 : text === short ? 128 : 1);
+  }
+});
+
+test('snapshot roots decode independently of prior generations', () => {
+  const json = Buffer.from(JSON.stringify({ format: 'fulltext-index-v6', generation: 'ก😀', totalTokens: 987654,
+    ordinals: 2048, catalog: { generation: 'other', id: 7, bytes: 123, height: 0 } }));
+  const wire = encodeRoot(json);
+  for (const bytes of [json, wire]) {
+    const padded = Buffer.concat([Buffer.from([13]), bytes, Buffer.from([99])]);
+    const view = new Uint8Array(padded.buffer, padded.byteOffset + 1, bytes.length);
+    assert.deepEqual(decodeRoot(view), json);
+    assert.deepEqual(Buffer.from(view), bytes);
+  }
+});
+
+test('version columns restore exact sorted keys, flags and revision bits', () => {
+  const ids = ['', 'กข', 'ก', '😀', 'a'.repeat(8193), '\ud800', '\u0000', '"', '😀1', 'a', 'a1', 'ก9'];
+  const rows = ids.map((id, i) => {
+    const key = Buffer.concat([Buffer.from([0]), Buffer.from(JSON.stringify(id))]);
+    const value = Buffer.alloc(9);
+    value[0] = i % 4;
+    value.writeDoubleLE(i % 3 === 0 ? 0 : Number.MAX_SAFE_INTEGER - i, 1);
+    return { key, value };
+  }).sort((a, b) => Buffer.compare(a.key, b.key));
+  let at = 4 * (rows.length + 1);
+  const raw = Buffer.alloc(at + rows.reduce((n, row) => n + 10 + row.key.length, 0));
+  for (let i = 0; i < rows.length; i++) {
+    raw.writeUInt32LE(at, 4 * i);
+    raw[at++] = 9;
+    at += rows[i].key.copy(raw, at);
+    at += rows[i].value.copy(raw, at);
+  }
+  raw.writeUInt32LE(at, 4 * rows.length);
+  const starts = Array.from({ length: rows.length + 1 }, (_, i) => raw.readUInt32LE(4 * i));
+  const bytes = encodeVersions(raw, starts, 0, rows.length);
+  const padded = Buffer.concat([Buffer.from([1]), bytes, Buffer.from([2])]);
+  const view = new Uint8Array(padded.buffer, padded.byteOffset + 1, bytes.length);
+  assert.deepEqual(decodeVersions(view), raw);
+  assert.deepEqual(Buffer.from(view), bytes);
+  const bad = inflateRawSync(bytes);
+  bad.writeUInt32LE(0xffffffff, 4);
+  assert.throws(() => decodeVersions(deflateRawSync(bad)), /key length/);
+});
+
+test('carried postings cross the single-block boundary with repeated terms and obsolete rows', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const base = [{ id: 'base', fields: ['other', ''] }];
+  const created = await FullTextIndex.create(input(base), { ...options(parent), getId, getFields, analyzer }, bytes);
+  let index = await open(t, created.reference, bytes);
+  const live = new Map(base.map(row => [row.id, row]));
+  for (let round = 0; round < 3; round++) {
+    const changes = [];
+    for (let i = 0; i < 180; i++) {
+      const id = String(160 * round + i), before = live.get(id)?.fields ?? null;
+      const fields = ['one one two ' + round, 'ภาษาไทย one two two ' + i];
+      changes.push({ id, before, after: fields });
+      live.set(id, { id, fields });
+    }
+    const result = await index.update(changes, options(parent, { runBytes: 1048576 }), bytes);
+    index = await open(t, result.reference, bytes);
+  }
+  const segment = index.manifest.segments[0].manifest;
+  assert(segment.documents > 256);
+  const rebuilt = await reference(t, parent, [...live.values()], analyzer);
+  for (const text of ['one one two', 'one two two', 'ภาษาไทย', 'two 0', 'two 1', 'two 2']) {
+    const query = request(live, { text, mode: 'phrase', limit: 600 });
+    assert.deepEqual(ranks(await index.search(query)), ranks(await rebuilt.search(query)));
+  }
+});
+
+test('a reopened snapshot does not keep the earlier ones in memory', async t => {
+  setFlagsFromString('--expose-gc');
+  const collect = runInNewContext('gc'), parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const rows = Array.from({ length: 40 }, (_, i) => ({ id: String(i).padStart(2, '0'), fields: ['alpha ' + i, ''] }));
+  const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields, analyzer }, bytes);
+  const live = new Map(rows.map(row => [row.id, row])), earlier = [];
+  let index = await FullTextIndex.open(created.reference, bytes);
+  for (const { id, fields } of rows.slice(0, 8)) {
+    const after = ['beta ' + id, ''], result = await index.update([{ id, before: fields, after }], options(parent), bytes);
+    live.set(id, { id, fields: after }); earlier.push(new WeakRef(index.reader));
+    index = await index.reopen(result.reference);
+  }
+  for (let i = 0; i < 20 && earlier.some(ref => ref.deref()); i++) { await turn(); collect(); }
+  assert.equal(earlier.filter(ref => ref.deref()).length, 0);
+  const found = await index.search(request(live, { text: 'beta', limit: 20 }));
+  assert.deepEqual(found.results.map(({ object }) => object.id).sort(), rows.slice(0, 8).map(({ id }) => id));
+});

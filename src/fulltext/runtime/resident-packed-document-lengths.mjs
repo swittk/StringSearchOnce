@@ -1,0 +1,319 @@
+import { readBuffer } from './byte-view.mjs';
+import { createHash } from 'node:crypto';
+import { FullHeadDecoder } from './full-head-decoder.mjs';
+import { performance } from 'node:perf_hooks';
+import { PageCache, PAGE_BYTES } from './query-pages.mjs';
+import {
+  PACKED_DOCUMENT_LENGTH_ENCODING, PACKED_DOCUMENT_LENGTH_FILE, PACKED_DOCUMENT_LENGTH_ROWS,
+  readPackedDocumentLengthHeader, decodePackedDocumentLengthPage
+} from './packed-document-lengths-codec.mjs';
+
+// Keep small cancellation intervals when the plane cannot be loaded
+// in a single bounded request. Never require an adapter-specific API.
+const LOAD_BYTES = 4 * PAGE_BYTES;
+const VALIDATION_PAGES = 32, VALIDATION_INPUT_BYTES = 18432;
+const PAGE_SHIFT = Math.log2(PACKED_DOCUMENT_LENGTH_ROWS);
+const BOOKKEEPING_BYTES = 256, OVERFLOW_SENTINEL = 65535;
+const require = (condition, message) => {
+  if (!condition) throw new Error('Resident packed document lengths: ' + message);
+};
+
+/** Retain exactly the validated immutable wire representation when it is smaller
+ * than a uint16 plane. Bounded scratch validates every canonical varint
+ * and computes the same logical uint16 hash without allocating another plane.
+ * Lengths below 255 are direct byte lookups; only exception rows scan the
+ * independently bounded page. Cache clear retains this explicit owner.
+ */
+export async function prepareResidentPackedDocumentLengths({
+  manifest, compactManifest, store, budgetBytes, generationIdentity = {}, signal, persisted
+}) {
+  const check = () => { if (signal?.aborted) throw signal.reason; };
+  check();
+  const documents = manifest.documents, file = PACKED_DOCUMENT_LENGTH_FILE;
+  const pin = persisted.file, retainedBytes = pin.bytes;
+  require(persisted.encoding === PACKED_DOCUMENT_LENGTH_ENCODING &&
+    Number.isSafeInteger(retainedBytes) && retainedBytes >= 36 &&
+    retainedBytes + BOOKKEEPING_BYTES <= budgetBytes &&
+    store.sizes[file] === retainedBytes, 'immutable extent or budget');
+  // Larger single requests must fit both the absolute limit and a
+  // quarter of this reader's budget. Validation still yields by row count.
+  const span = retainedBytes <= Math.min(budgetBytes / 4, 128 * PAGE_BYTES) ? retainedBytes : LOAD_BYTES;
+  const cache = new PageCache(budgetBytes - retainedBytes - BOOKKEEPING_BYTES);
+  const begin = performance.now(), cpu = process.cpuUsage();
+  const stats = { readCalls: 0, bytes: 0, metadataPages: 0, cacheHits: 0 };
+  let wire, preparedRows = 0, maximumBorrowedLengthRangeBackingBytes = 0;
+  let overflowRows = 0, maximumLength = 0, sourceLengthSum = 0, exceptionRows = 0;
+  let storedPlaneSha256, planeSha256, shape;
+  let validationScratchBytes = Math.min(documents, PACKED_DOCUMENT_LENGTH_ROWS) * 2;
+  let openingCodec, validationReservationBytes = 0;
+  try {
+    // Do the packed page owner's header read first. This lets an abort
+    // scheduled by an immediate store stop the large request entirely.
+    if (span > LOAD_BYTES) {
+      const header = readBuffer(await store.read(file, 0, 32));
+      check();
+      require(header.byteLength === 32, 'inexact read');
+      readPackedDocumentLengthHeader(header, documents, retainedBytes);
+      stats.readCalls++; stats.bytes += header.byteLength;
+      maximumBorrowedLengthRangeBackingBytes = header.buffer.byteLength;
+      await new Promise(resolve => setImmediate(resolve));
+      check();
+    }
+    const storedHash = createHash('sha256');
+    for (let offset = 0; offset < retainedBytes; offset += span) {
+      if (offset > 0)
+        await new Promise(resolve => setImmediate(resolve));
+      check();
+      const length = Math.min(span, retainedBytes - offset);
+      // Hash and byte copies accept the immutable Uint8Array directly.
+      const bytes = await store.read(file, offset, length);
+      check();
+      require(bytes.byteLength === length, 'inexact read');
+      if (length > LOAD_BYTES) {
+        await new Promise(resolve => setImmediate(resolve));
+        check();
+      }
+      // The public byte store promises immutable ranges. A fixed exact
+      // ArrayBuffer cannot pin any surrounding bytes through this view.
+      if (length === retainedBytes && bytes.buffer instanceof ArrayBuffer &&
+          !bytes.buffer.resizable && !bytes.byteOffset && bytes.buffer.byteLength === retainedBytes) {
+        wire = Buffer.from(bytes.buffer, 0, retainedBytes);
+      } else {
+        wire ??= Buffer.allocUnsafeSlow(retainedBytes);
+        wire.set(bytes, offset);
+      }
+      storedHash.update(bytes);
+      stats.readCalls++; stats.bytes += bytes.byteLength;
+      maximumBorrowedLengthRangeBackingBytes = Math.max(
+        maximumBorrowedLengthRangeBackingBytes, bytes.buffer.byteLength);
+    }
+    storedPlaneSha256 = storedHash.digest('hex');
+    require(storedPlaneSha256 === pin.sha256, 'SHA-256 mismatch');
+    shape = readPackedDocumentLengthHeader(wire.subarray(0, 32), documents, retainedBytes);
+    require(wire.readUInt32LE(32) === shape.payloadOffset &&
+      wire.readUInt32LE(32 + 4 * shape.pages) === retainedBytes, 'directory endpoints');
+    // Amortize compilation only across at least one full validation interval.
+    // The private opening cache already excludes the resident wire charge.
+    if (documents >= 64 * PACKED_DOCUMENT_LENGTH_ROWS) {
+      const codec = new FullHeadDecoder({ cache, scope: 'length-preparation', directoryScoreReservationBytes: 0 });
+      if (codec.prepare()) {
+        openingCodec = codec;
+        validationReservationBytes = codec.token.charge;
+        validationScratchBytes = codec.api.memory.buffer.byteLength;
+      }
+    }
+    // Opening owns this decoder exclusively until release. The same fixed
+    // memory provides input, little-endian output and a temporary directory.
+    // The decoder replaces the directory with totals only after validation.
+    const scratch = openingCodec
+      ? Buffer.from(openingCodec.docs.buffer, openingCodec.docs.byteOffset,
+        VALIDATION_PAGES * PACKED_DOCUMENT_LENGTH_ROWS * 2)
+      : Buffer.allocUnsafeSlow(validationScratchBytes);
+    const input = openingCodec && new Uint8Array(openingCodec.input.buffer,
+      openingCodec.input.byteOffset, VALIDATION_INPUT_BYTES);
+    const directory = openingCodec && new Uint8Array(openingCodec.counts.buffer,
+      openingCodec.counts.byteOffset, (VALIDATION_PAGES + 1) * 4);
+    const planeHash = createHash('sha256');
+    const options = { elementBytes: 2 };
+    for (let page = 0; page < shape.pages;) {
+      if (page > 0 && page % 64 === 0)
+        await new Promise(resolve => setImmediate(resolve));
+      check();
+      const first = page * PACKED_DOCUMENT_LENGTH_ROWS, at = 32 + page * 4;
+      const start = wire.readUInt32LE(at);
+      let pages = openingCodec ? Math.min(VALIDATION_PAGES, shape.pages - page, 64 - page % 64) : 1;
+      let end = wire.readUInt32LE(at + pages * 4);
+      // Dense exception streams can exceed the input window. A single page
+      // always fits. Never cross a cooperative cancellation interval.
+      while (pages > 1 && end - start > VALIDATION_INPUT_BYTES) {
+        pages >>>= 1;
+        end = wire.readUInt32LE(at + pages * 4);
+      }
+      let rows = Math.min(pages * PACKED_DOCUMENT_LENGTH_ROWS, documents - first);
+      let decodedGroup = false, pageSum;
+      if (openingCodec && start >= shape.payloadOffset && end <= retainedBytes &&
+          end - start >= rows && end - start <= rows * 6) {
+        wire.copy(input, 0, start, end);
+        if (pages > 1) wire.copy(directory, 0, at, at + (pages + 1) * 4);
+        decodedGroup = openingCodec.api.decode_lengths(end - start, rows);
+      }
+      if (decodedGroup) {
+        const totals = openingCodec.counts;
+        exceptionRows += totals[0]; overflowRows += totals[1];
+        maximumLength = Math.max(maximumLength, totals[2]);
+        pageSum = totals[3] + totals[4] * 0x100000000;
+      } else {
+        // On a rejected group advance only through its first valid page.
+        // The portable decoder still reports the original first error.
+        pages = 1; rows = Math.min(PACKED_DOCUMENT_LENGTH_ROWS, documents - first);
+        end = wire.readUInt32LE(at + 4);
+        require(start >= shape.payloadOffset && end <= retainedBytes &&
+          end - start >= rows && end - start <= rows * 6, 'page directory extent');
+        const decoded = decodePackedDocumentLengthPage(wire.subarray(start, end), rows, scratch, options);
+        exceptionRows += decoded.exceptionRows; overflowRows += decoded.overflowRows;
+        maximumLength = Math.max(maximumLength, decoded.maximumLength);
+        pageSum = decoded.sourceLengthSum;
+      }
+      if (sourceLengthSum !== null) {
+        const sum = sourceLengthSum + pageSum;
+        sourceLengthSum = Number.isSafeInteger(sum) ? sum : null;
+      }
+      planeHash.update(rows * 2 === scratch.length ? scratch : scratch.subarray(0, rows * 2));
+      preparedRows += rows; page += pages;
+    }
+    planeSha256 = planeHash.digest('hex');
+    check();
+  } catch (reason) {
+    wire = undefined; cache.clear(); throw reason;
+  } finally {
+    openingCodec?.retire();
+    openingCodec = undefined;
+  }
+  const identity = Object.freeze({
+    generation: generationIdentity.generation,
+    sourceManifestSha256: generationIdentity.sourceManifestSha256,
+    compactManifestSha256: generationIdentity.compactManifestSha256,
+    documents, planeEncoding: PACKED_DOCUMENT_LENGTH_ENCODING, planeElementBytes: null,
+    logicalPlaneEncoding: 'uint16-le-65535-overflow', overflowSentinel: OVERFLOW_SENTINEL,
+    metadataPayloadBytes: compactManifest.payload.bytes,
+    metadataPayloadSha256: compactManifest.payload.sha256,
+    metadataDirectoryBytes: compactManifest.directory.bytes,
+    metadataDirectorySha256: compactManifest.directory.sha256,
+    lengthFileBytes: retainedBytes, lengthFileSha256: storedPlaneSha256,
+  });
+  const preparation = Object.freeze({
+    mode: 'resident-packed', generationIdentity: identity,
+    elapsedMs: performance.now() - begin, cpu: process.cpuUsage(cpu),
+    preparedRows, logicalDocumentPages: 0, planeSha256, storedPlaneSha256,
+    planeElementBytes: null, logicalPlaneElementBytes: 2, overflowSentinel: OVERFLOW_SENTINEL,
+    overflowRows, exceptionRows, maximumLength, sourceLengthSum,
+    sourceLengthSumExact: sourceLengthSum !== null,
+    lengthSumMatchesManifest: sourceLengthSum !== null && sourceLengthSum === manifest.totalTokens,
+    planeAllocations: 1, planeBackingBytes: wire.buffer.byteLength,
+    maximumBorrowedPageBackingBytes: 0, maximumBorrowedLengthRangeBackingBytes,
+    planeSource: 'persisted', representation: PACKED_DOCUMENT_LENGTH_ENCODING,
+    validationScratchBytes, validationReservationBytes,
+    stats: Object.freeze(stats), transport: null,
+  });
+  return new ResidentPackedRows(wire, cache, identity, preparation, {
+    manifest, compactManifest, store, budgetBytes, pin, shape, allowShape: span > LOAD_BYTES,
+  });
+}
+
+/** The lengths of a complete stored file. */
+export function openPackedDocumentLengths(wire, documents) {
+  readPackedDocumentLengthHeader(wire.subarray(0, 32), documents, wire.length);
+  return new ResidentPackedRows(wire, undefined, { documents }, undefined, {});
+}
+
+// Readers share the scalar access code. Each owner has its own validated
+// wire, page hints and generation references, retired independently.
+class ResidentPackedRows {
+  #wire; #documents; #binding; #budgetBytes; #cache;
+  // The hint points to the first byte for its row. A scan in either
+  // direction can resume there on the same page. Interleaved searches
+  // can displace the hint but cannot change a result.
+  #hintPage = -1; #hintRow = 0; #hintAt = 0;
+  // One scalar address for the current page, independent of exception scans.
+  // Only the validated immutable wire is retained, regardless of corpus size.
+  #primaryPage = -1; #primaryStart = 0;
+  constructor(wire, cache, identity, preparation, binding) {
+    this.#wire = wire; this.#documents = identity.documents; this.#binding = binding;
+    this.#budgetBytes = binding.budgetBytes;
+    this.#cache = cache; this.identity = identity; this.preparation = preparation;
+  }
+  ownsPackedLengths(bytes, name, expected, count) {
+    const binding = this.#binding;
+    return !!binding && bytes === binding.store && name === PACKED_DOCUMENT_LENGTH_FILE &&
+      expected === binding.pin && count === this.#documents;
+  }
+  preparedShape(bytes, name, expected, count) {
+    if (this.#binding?.allowShape && this.ownsPackedLengths(bytes, name, expected, count))
+      return { ...this.#binding.shape };
+  }
+  get cache() { return this.#cache; }
+  get enabled() { return this.#wire !== undefined; }
+  get retained() {
+    return (this.#wire ? this.#wire.buffer.byteLength + BOOKKEEPING_BYTES : 0) + this.cache.retained;
+  }
+  assertGeneration(source, compact, bytes) {
+    const binding = this.#binding;
+    if (!binding || source !== binding.manifest || compact !== binding.compactManifest || bytes !== binding.store)
+      throw new Error('Dense length owner belongs to another generation or is closed');
+  }
+  // Only the encoded view saturates. A single lookup always
+  // decodes the complete ordinal value, including an exception.
+  readEncodedLength(ordinal) { return Math.min(this.readFullLength(ordinal), OVERFLOW_SENTINEL); }
+  readFullLength(ordinal) {
+    const wire = this.#wire, documents = this.#documents;
+    require(wire && Number.isInteger(ordinal) && ordinal >= 0 && ordinal < documents, 'ordinal or closed owner');
+    // The header validates uint32 document count and 512 rows per page.
+    // Range checking must precede conversion to an unsigned ordinal.
+    const page = ordinal >>> PAGE_SHIFT;
+    const row = ordinal & (PACKED_DOCUMENT_LENGTH_ROWS - 1);
+    if (page !== this.#primaryPage) {
+      this.#primaryStart = wire.readUInt32LE(32 + page * 4);
+      this.#primaryPage = page;
+    }
+    const start = this.#primaryStart, primary = wire[start + row];
+    if (primary !== 255) return primary;
+    return this.#readException(wire, page, row, start);
+  }
+  // Keep varint scanning off the ordinary byte lookup path.
+  #readException(wire, page, row, start) {
+    const rows = Math.min(PACKED_DOCUMENT_LENGTH_ROWS, this.#documents - page * PACKED_DOCUMENT_LENGTH_ROWS);
+    let at = start + rows, previous = 0;
+    if (page === this.#hintPage && Math.abs(row - this.#hintRow) <= row) {
+      at = this.#hintAt; previous = this.#hintRow;
+    }
+    // A checked page ends just past its last complete varint. When the
+    // end is nearer, walk back over one varint per marker, including the
+    // requested row. Stop before the primary bytes even if their top bit is set.
+    if (rows - row < Math.abs(row - previous)) {
+      at = wire.readUInt32LE(36 + page * 4);
+      previous = rows;
+    }
+    while (previous > row) {
+      previous--;
+      if (wire[start + previous] !== 255) continue;
+      at--;
+      while (at > start + rows && (wire[at - 1] & 128)) at--;
+    }
+    for (; previous + 4 <= row; previous += 4) {
+      // The high bit of each sum is set exactly for a low seven-bit
+      // value of 127. No byte addition can carry into its neighbor.
+      const word = wire.readUInt32LE(start + previous);
+      const marks = ((word & 0x7f7f7f7f) + 0x01010101) & word & 0x80808080;
+      if (!marks) continue;
+      for (let i = 0; i < 4; i++) {
+        if (wire[start + previous + i] !== 255) continue;
+        while (wire[at++] & 128) {}
+      }
+    }
+    for (; previous < row; previous++) {
+      if (wire[start + previous] !== 255) continue;
+      while (wire[at++] & 128) {}
+    }
+    this.#hintPage = page; this.#hintRow = row; this.#hintAt = at;
+    let value = 255, factor = 1, byte;
+    do { byte = wire[at++]; value += (byte & 127) * factor; factor *= 128; } while (byte & 128);
+    return value;
+  }
+  snapshot() {
+    const wire = this.#wire, cache = this.cache, closed = !wire;
+    const planeBackingBytes = wire?.buffer.byteLength ?? 0;
+    const bookkeepingBytes = wire ? BOOKKEEPING_BYTES : 0;
+    return {
+      state: closed ? 'closed' : 'resident-packed-ready', closed, documents: this.#documents,
+      totalBudgetBytes: this.#budgetBytes, planeElementBytes: null,
+      representation: PACKED_DOCUMENT_LENGTH_ENCODING, overflowSentinel: OVERFLOW_SENTINEL,
+      planeBackingBytes, bookkeepingBytes, reservationBytes: planeBackingBytes + bookkeepingBytes,
+      pageCacheBudgetBytes: cache.maxBytes, pageCacheRetainedBytes: cache.retained,
+      totalRetainedBytes: planeBackingBytes + bookkeepingBytes + cache.retained,
+    };
+  }
+  close() {
+    this.cache.clear();
+    this.#wire = this.#binding = undefined;
+  }
+}

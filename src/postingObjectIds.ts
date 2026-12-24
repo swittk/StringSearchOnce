@@ -1,26 +1,52 @@
-import { packPostingPage } from './postingFormat';
-
 export type PostingObjectIdPage = { bytes: Buffer; offsets: Uint32Array };
 
-/** One length byte per ID, followed by its printable ASCII bytes. */
-export function packPostingObjectIds(ids: readonly string[]): Uint8Array {
-  let size = ids.length;
-  for (const id of ids) size += id.length;
-  const bytes = new Uint8Array(size);
-  let offset = ids.length;
-  for (let index = 0; index < ids.length; index++) {
-    const id = ids[index]!;
-    bytes[index] = id.length;
-    for (let character = 0; character < id.length; character++)
-      bytes[offset++] = id.charCodeAt(character);
+/** Collects one page: a length byte per ID, followed by their printable ASCII bytes. */
+export class PostingObjectIdWriter {
+  private readonly lengths: Uint8Array;
+  private bytes: Uint8Array;
+  private page = new Uint8Array(0);
+  private used = 0;
+  count = 0;
+  constructor(idsPerPage: number) {
+    this.lengths = new Uint8Array(idsPerPage);
+    this.bytes = new Uint8Array(16 * idsPerPage);
   }
-  return packPostingPage(bytes);
+  /** Take room for the next ID and return where it starts. */
+  private next(length: number): number {
+    const start = this.used, end = this.used += length;
+    if (end > this.bytes.length) {
+      const larger = new Uint8Array(2 * end);
+      larger.set(this.bytes);
+      this.bytes = larger;
+    }
+    this.lengths[this.count++] = length;
+    return start;
+  }
+  add(id: string): void {
+    const start = this.next(id.length);
+    for (let at = 0; at < id.length; at++) this.bytes[start + at] = id.charCodeAt(at);
+  }
+  addBytes(from: ArrayLike<number>, first: number, end: number): void {
+    const start = this.next(end - first);
+    for (let at = first; at < end; at++) this.bytes[start + at - first] = from[at]!;
+  }
+  /** Return the page, which is valid until the next call, and start the next one. */
+  take(): Uint8Array {
+    const size = this.count + this.used;
+    if (this.page.length < size) this.page = new Uint8Array(this.lengths.length + this.bytes.length);
+    const page = this.page.subarray(0, size);
+    page.set(this.lengths.subarray(0, this.count));
+    page.set(this.bytes.subarray(0, this.used), this.count);
+    this.count = this.used = 0;
+    return page;
+  }
 }
 
 /** Read length offsets; builders already validate ASCII IDs and their strict order. */
-export function decodePostingObjectIds(raw: Uint8Array, count: number): PostingObjectIdPage {
+export function decodePostingObjectIds(
+  raw: Uint8Array, count: number, offsets: Uint32Array = new Uint32Array(count + 1)
+): PostingObjectIdPage {
   if (raw.byteLength < count) throw new Error('POSTING_OBJECT_IDS_INVALID');
-  const offsets = new Uint32Array(count + 1);
   let offset = count;
   offsets[0] = offset;
   for (let index = 0; index < count; index++) {

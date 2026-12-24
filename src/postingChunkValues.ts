@@ -1,3 +1,4 @@
+import type { CacheBlocks } from './postingCache';
 import type { PostingChunk } from './postingFormat';
 
 /**
@@ -9,24 +10,32 @@ import type { PostingChunk } from './postingFormat';
  */
 export type PostingChunkValues = Uint16Array | Uint32Array;
 
-export function compactPostingChunk(ids: Uint32Array, chunk: PostingChunk): PostingChunkValues {
-  const first = chunk[4], span = chunk[5] - first;
+/** `ids` starts with the ordinals of the chunk and can be reused afterwards. */
+export function compactPostingChunk(ids: Uint32Array, chunk: PostingChunk, memory?: CacheBlocks): PostingChunkValues {
+  const count = chunk[3], first = chunk[4], span = chunk[5] - first;
   const short = span <= 0xffff;
   const words = Math.floor(span / 32) + 1;
-  if (words * 4 < ids.length * (short ? 2 : 4)) {
-    const bits = new Uint32Array(words);
-    for (const id of ids) {
-      const offset = id - first, word = offset >>> 5;
+  if (words * 4 < count * (short ? 2 : 4)) {
+    const bits = numbers32(words, memory).fill(0);
+    for (let index = 0; index < count; index++) {
+      const offset = ids[index]! - first, word = offset >>> 5;
       bits[word] = bits[word]! | (1 << (offset & 31));
     }
     return bits;
   }
   if (short) {
-    const offsets = new Uint16Array(ids.length);
-    for (let index = 0; index < ids.length; index++) offsets[index] = ids[index]! - first;
+    const room = memory?.take(2 * count);
+    const offsets = room ? new Uint16Array(room.buffer, room.byteOffset, count) : new Uint16Array(count);
+    for (let index = 0; index < count; index++) offsets[index] = ids[index]! - first;
     return offsets;
   }
-  return ids;
+  const ordinals = numbers32(count, memory);
+  for (let index = 0; index < count; index++) ordinals[index] = ids[index]!;
+  return ordinals;
+}
+function numbers32(count: number, memory: CacheBlocks | undefined): Uint32Array {
+  const room = memory?.take(4 * count);
+  return room ? new Uint32Array(room.buffer, room.byteOffset, count) : new Uint32Array(count);
 }
 
 /** Return a monotone element index, or a bit offset for a bitmap. */
