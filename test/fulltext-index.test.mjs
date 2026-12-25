@@ -358,6 +358,12 @@ test('compaction steps rewrite one part at a time while updates continue', async
         const again = await index.publishCompaction(prepared, options(parent), bytes);
         assert.equal(again.status, 'superseded'); assert.deepEqual(again.retiredStreams, []);
         assert(prepared.written.length);
+        // An earlier snapshot does not use them, but the head lists them.
+        const early = await (await open(t, created.reference, bytes)).publishCompaction(prepared, options(parent), bytes);
+        if (early.status === 'superseded') {
+          const used = new Set((await index.streams()).map(({ generation, stream }) => generation + '/' + stream));
+          assert(early.retiredStreams.length && early.retiredStreams.every(({ generation, stream }) => used.has(generation + '/' + stream)));
+        }
         const overtaken = await index.publishCompaction({ ...prepared, written: [{ generation: 'other', stream: 'dead' }] }, options(parent), bytes);
         assert.deepEqual(overtaken.retiredStreams, [{ generation: 'other', stream: 'dead' }]);
       }
@@ -964,6 +970,30 @@ test('a slice keeps correcting the count of a list after its own rows of it are 
   // The slice before the rest of the list changes again, but not the list.
   await change(Array.from({ length: 300 }, (_, i) => ({ id: 'new-' + i, before: null, after: ['', 'before' + i] })));
   index = await compact(t, parent, index, bytes, async latest => { index = latest; await check(); });
+  await verify(t, parent, index, live, analyzer, bytes);
+});
+
+test('a slice which continues a list drops the obsolete rows of its other terms', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer(), live = new Map();
+  for (let i = 0; i < 2500; i++) live.set('row-' + i, { id: 'row-' + i, fields: ['middle '.repeat(1 + i % 7), i % 50 ? '' : 'zeta'] });
+  for (let i = 0; i < 40; i++) live.set('other-' + i, { id: 'other-' + i, fields: ['', 'zeta'] });
+  const created = await FullTextIndex.create(input(live.values()), { ...options(parent, { sliceBytes: 4096 }), getId, getFields, analyzer }, bytes);
+  let index = await open(t, created.reference, bytes), unguarded = 0;
+  const last = index.manifest.base.slices.at(-1), { read } = bytes, { cache } = index.reader;
+  assert.equal(last.first, 'middle'); assert(last.ordinal > 0);
+  const changes = Array.from({ length: 30 }, (_, i) => ({ id: 'other-' + i, before: ['', 'zeta'], after: null }));
+  // Pages of identities stay in memory while a row is found in them.
+  bytes.read = function(generation, stream, ...range) {
+    if (generation === created.reference.generation && stream !== 'index-manifest.json' && !cache.running.size) unguarded++;
+    return read.call(this, generation, stream, ...range);
+  };
+  const updated = await index.update(changes, options(parent), bytes);
+  bytes.read = read;
+  assert.equal(unguarded, 0);
+  for (const { id } of changes) live.delete(id);
+  assert.equal(updated.manifest.pending.at(-1), 30);
+  index = await compact(t, parent, await index.reopen(updated.reference), bytes);
+  assert.equal((await index.reader.slices.at(-1).metadata.term('zeta', newStats())).df, 60);
   await verify(t, parent, index, live, analyzer, bytes);
 });
 

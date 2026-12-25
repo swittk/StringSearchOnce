@@ -358,7 +358,7 @@ async function collectChanges(
   slices.forEach(({ first, ordinal }, i) => { if (ordinal !== undefined) split.set(first, i); });
   const addPending = () => batch.eachTerm(keys, (slice, added, obsolete) => {
     rows += added + obsolete;
-    pending[slice]! += slices[slice]!.ordinal === undefined ? added + obsolete : added;
+    pending[slice]! += added + obsolete;
   });
   for (let i = 0; i < changes.length; i++) {
     check();
@@ -378,12 +378,13 @@ async function collectChanges(
       const title = analyzed[field++]!, body = analyzed[field++]!, tokens = title.length + body.length;
       documents--; totalTokens -= tokens; stats.analyzedTokens += tokens;
       removed.push(ordinal); batch.remove(title, body);
-      // The slice which holds the obsolete row of a long list has it to remove.
+      // The slice which holds the obsolete row of a long list has it to remove, not the last one.
       if (split.size) for (const token of new Set([...title, ...body])) {
-        let part = split.get(token);
-        if (part === undefined) continue;
+        const last = split.get(token);
+        if (last === undefined) continue;
+        let part = last;
         while (slices[part]!.first === token && (slices[part]!.ordinal ?? 0) > ordinal) part--;
-        pending[part]!++;
+        pending[last]!--; pending[part]!++;
       }
     }
     if (after) {
@@ -509,9 +510,10 @@ export class FullTextIndex {
     const basisOf = (documents: number, average: number) => ({ documents, totalTokens: Math.max(1, Math.round(documents * average)) });
     const parts = new RunParts(options.scratchDirectory, basisOf(root.ordinals + effective.length, average), options.mergeFanIn ?? 32, check);
     const revision = root.revision + 1;
+    const { cache } = this.reader, find = this.reader.finder(catalogStore);
     let collected: CollectedChanges, run: Awaited<ReturnType<typeof writeRun>>, first: number;
     try {
-      collected = await collectChanges(root, effective, versionKeys, oldVersions, this.reader.finder(catalogStore), keys,
+      collected = await collectChanges(root, effective, versionKeys, oldVersions, key => readPages([cache], () => find(key)), keys,
         options.runBytes ?? 524288, parts, stats, check);
       const { batch, removed } = collected, ordinals = batch.first + batch.documents.length;
       stats.changedDocuments = effective.length;
