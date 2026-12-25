@@ -225,10 +225,10 @@ generation name. Each `PostingIndex` is a pinned
 snapshot; `PostingIndex.open(reference, store)` reads the current one after a
 restart and `index.reopen(reference)` keeps the segments both snapshots share.
 
-An update of up to about 2,000 rows writes one segment and a small root. It reads
-nothing, unless it merges a backlog (see below), and joins only short row lists,
-which stay in memory and are scanned by searches. The rest happens in steps of
-`compact` while updates and searches continue:
+An update of up to about 2,000 rows and 1 MiB of packed names writes one segment
+and a small root. It reads nothing, unless it merges a backlog (see below), and
+joins only short row lists, which stay in memory and are scanned by searches. The
+rest happens in steps of `compact` while updates and searches continue:
 
 ```ts
 if (index.compactionDue) {
@@ -270,8 +270,8 @@ requests keep running.
 If compaction does not run or falls behind, an update merges the backlog of row
 lists itself once about 8,000 rows are pending. That update takes much longer,
 and a step it overtakes returns `superseded`. Await the running step before
-writing more when updates arrive faster than it finishes. An update of more than
-about 2,000 rows builds its posting pages directly.
+writing more when updates arrive faster than it finishes. A larger update builds
+its posting pages directly.
 
 A `conflict` result means another writer won: reopen its reference and retry. A
 step can be published again there. Each result lists `retired` streams, which can

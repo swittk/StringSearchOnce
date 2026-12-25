@@ -185,7 +185,7 @@ export class IndexReader extends CompactTextReader {
       base.extents.every(({ generation }) => known.has(generation));
     let cache = previous?.bytes.cache, extents = previous?.bytes.extents;
     if (!same) {
-      let size = LENGTHS_RESERVE;
+      let size = base.extents.length ? LENGTHS_RESERVE : 0;
       for (const { stored } of base.extents) size += stored.lengths.file.bytes;
       const dense = size <= pageCacheBytes;
       cache = new PageCache(pageCacheBytes - (dense ? size : 0)); extents = [];

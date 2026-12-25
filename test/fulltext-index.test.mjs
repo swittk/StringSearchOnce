@@ -920,9 +920,12 @@ test('opening an index stops after the read during which it was cancelled', asyn
   await assert.rejects(FullTextIndex.open(index.reference, bytes, { signal: controller.signal }), error => error === reason);
   assert.equal(after, 0);
   bytes.read = read;
-  // The lengths in memory have a fixed charge besides their files.
+  // The lengths in memory, if there are any, have a fixed charge besides their files.
   const opened = await open(t, index.reference, bytes); opened.clear();
   assert.equal(opened.cacheUsage().bytes, 256 + index.manifest.base.extents.reduce((sum, { stored }) => sum + stored.lengths.file.bytes, 0));
+  const none = store(), empty = await FullTextIndex.create(input([]), { ...options(parent), getId, getFields, analyzer }, none);
+  const { reader } = await open(t, empty.reference, none);
+  assert.deepEqual([reader.retained, reader.cache.maxBytes], [0, 1024 * 1024]);
 });
 
 test('an update fails before it writes anything when no ordinals are left', async t => {
