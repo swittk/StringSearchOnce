@@ -203,6 +203,10 @@ query against the returned current fields before accepting each hit. Returned
 only the current source batch and accepted top-k objects, alongside its traversal
 state. `sourceBatch` defaults to 64.
 
+Scores and `stats` come from the whole index, including rows that `fetchSources`
+withholds. Where they must not reveal anything about such rows, do not pass them
+on, or keep an index per audience.
+
 Request order and grouping depend on the traversal. A search may request an ID
 again when it needs another exact pass; callbacks must not depend on a particular
 request count or order. An error from a callback rejects the operation and never
@@ -298,8 +302,9 @@ application footprint.
 Both build and search accept `signal`. Cancellation is cooperative at source,
 traversal, conversion, and storage boundaries. Callback errors and abort reasons
 propagate; outstanding caller callbacks must settle before their operation can
-finish. A search which has begun to load the score table of a generation into the
-page cache, for all later searches, also finishes that load first.
+finish. A search which has begun to load the score table or the compact page
+directory of a generation into the page cache, for all later searches, also
+finishes that load first.
 
 ## Package deployment
 
@@ -513,9 +518,10 @@ A run is a single `postings.heads` stream of independently deflated pages:
 - The last page is a directory of page sizes and the first term of each term page.
   The manifest pins its length and SHA-256.
 
-A search reads the directory and the pages of its terms, and caches the lists of
-those terms rather than whole pages. It reads a run of up to
-128 KiB at once. Runs share the ordinary scoring, positional and source
+Opening a run reads its last page. The reader keeps that directory, and four bytes
+per document of the run, outside the page cache. A search reads the pages of its
+terms, and caches the lists of those terms rather than whole pages. A run of up
+to 128 KiB is read at once. Runs share the ordinary scoring, positional and source
 verification code.
 
 A merge streams the pages of its inputs, without scratch or reanalysis. It keeps

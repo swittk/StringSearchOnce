@@ -473,7 +473,7 @@ export class FullTextIndex {
   /** Every stream of the snapshot. It reads only the inner pages of the version tree. */
   async streams(signal?: AbortSignal): Promise<FullTextIndexStream[]> {
     const { anchor, base, segments, catalog } = this.manifest, objects: CatalogRef[] = [anchor, ...base.tables];
-    for await (const ref of versionReferences(this.store, catalog, () => checkSignal(signal))) objects.push(ref);
+    for await (const ref of versionReferences(this.catalogStore(writeStats(), signal), catalog, () => checkSignal(signal))) objects.push(ref);
     return [{ generation: this.reference.generation, stream: ROOT_STREAM },
       ...objects.map(({ generation, id }) => ({ generation, stream: 'catalog-' + id })),
       ...segments.map(({ manifest }) => runStream(manifest)), ...baseStreams(base)];
@@ -532,7 +532,12 @@ export class FullTextIndex {
         length: ordinal => lengths?.readFullLength(ordinal),
         basis: basisOf(ordinals, collected.documents ? collected.totalTokens / collected.documents : 1),
         generation, sink: segmentSink(store, stats), check });
-    } finally { await parts.close(); }
+    } catch (error) {
+      // A failure to remove scratch files must not replace the first error.
+      await parts.close().catch(() => {});
+      throw error;
+    }
+    await parts.close();
     const retired = segments.slice(first).map(({ manifest }) => manifest), { batch, catalogChanges, pending, documents, totalTokens } = collected;
     if (retired.length) stats.compaction = run.stats;
     check();

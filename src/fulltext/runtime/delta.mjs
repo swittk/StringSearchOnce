@@ -103,7 +103,7 @@ export const runScope = ({ generation, delta }) => 'run:' + delta.sha256 + ':' +
 class RunBytes {
   constructor(manifest, store, cache) {
     this.run = manifest; this.store = store; this.cache = cache;
-    this.key = runScope(manifest) + ':';
+    this.key = runScope(manifest) + ':'; this.directory = this.epoch = undefined;
     // One read serves every page of a small run.
     this.whole = manifest.delta.bytes <= SPAN && 8 * manifest.delta.bytes <= cache.maxBytes;
   }
@@ -112,39 +112,43 @@ class RunBytes {
     return readBuffer(await this.store.read(this.run.generation, RUN_STREAM, from, size));
   }
   admit(key, raw, epoch) { return epoch === this.cache.epoch ? this.cache.set(this.key + key, raw) ?? raw : raw; }
-  directory(stats) {
-    const raw = this.cache.get(this.key);
-    if (!raw) return this.open(stats).then(({ directory }) => directory);
-    stats.cacheHits++;
-    return new Directory(raw);
-  }
+  /** Read the trailer, whose directory is kept. */
   async open(stats) {
     const { whole, run } = this, { epoch } = this.cache, { bytes, trailer } = run.delta, from = whole ? 0 : bytes - trailer;
     const wire = await this.read(from, bytes - from, stats);
-    const opened = decodeTrailer(wire.subarray(bytes - trailer - from), run), result = opened.directory = new Directory(opened.directory);
-    if (whole) for (let page = 0; page < result.pages; page++)
-      this.admit(page, decodePage(wire.subarray(result.offset(page), result.offset(page + 1)), page, run.documents), epoch);
-    this.admit('', result.raw, epoch);
+    const { directory, ...opened } = decodeTrailer(wire.subarray(bytes - trailer - from), run);
+    this.directory = new Directory(directory);
+    if (whole) this.admitPages(wire, epoch);
     return opened;
   }
-  page(directory, page, stats, keep = true) {
+  /** Cache every page of a small run, and return one of them. */
+  admitPages(wire, epoch, wanted) {
+    const { directory, run } = this;
+    let result;
+    for (let page = 0; page < directory.pages; page++) {
+      const raw = this.admit(page, decodePage(wire.subarray(directory.offset(page), directory.offset(page + 1)), page, run.documents), epoch);
+      if (page === wanted) result = raw;
+    }
+    this.epoch = epoch;
+    return result;
+  }
+  page(page, stats, keep = true) {
     const raw = this.cache.get(this.key + page);
-    if (!raw) return this.readPage(directory, page, stats, keep);
+    if (!raw) return this.readPage(page, stats, keep);
     stats.cacheHits++;
     return raw;
   }
-  async readPage(directory, page, stats, keep) {
-    const { epoch } = this.cache;
+  async readPage(page, stats, keep) {
+    const { directory } = this, { epoch } = this.cache;
+    // The cache has been cleared since it received the pages of a small run.
+    if (this.whole && epoch !== this.epoch)
+      return this.admitPages(await this.read(0, directory.offset(directory.pages), stats), epoch, page);
     const bytes = await this.read(directory.offset(page), directory.size(page), stats);
     stats.pages++;
     const raw = decodePage(bytes, page, this.run.documents);
     return keep ? this.admit(page, raw, epoch) : raw;
   }
-  blockPage(i, stats) {
-    const directory = this.directory(stats);
-    return directory instanceof Promise ? directory.then(value => this.page(value, value.blockPage(i), stats))
-      : this.page(directory, directory.blockPage(i), stats);
-  }
+  blockPage(i, stats) { return this.page(this.directory.blockPage(i), stats); }
 }
 
 const NONE = Buffer.alloc(0);
@@ -191,15 +195,15 @@ class RunMetadata {
   constructor(bytes) { this.bytes = bytes; }
   /** The entry of a term, which has at least one new or obsolete row. */
   async term(name, stats) {
-    // The pages of a small run stay cached with its directory. A page of a
+    // The pages of a small run are cached together. A page of a
     // larger run holds many terms, so keep only the requested list. An empty
     // one records an absent term.
     const { bytes } = this, { cache } = bytes, key = 'term:' + name, { epoch } = cache;
     let list = cache.get(bytes.key + key);
     if (list) stats.cacheHits++;
     else {
-      const term = Buffer.from(name), directory = await bytes.directory(stats), page = directory.find(term);
-      const raw = page < 0 ? undefined : await bytes.page(directory, directory.termPage(page), stats, bytes.whole);
+      const term = Buffer.from(name), { directory } = bytes, page = directory.find(term);
+      const raw = page < 0 ? undefined : await bytes.page(directory.termPage(page), stats, bytes.whole);
       list = raw && findTerm(raw, term) || NONE;
       if (raw && !bytes.whole) list = bytes.admit(key, list, epoch);
     }
@@ -207,10 +211,10 @@ class RunMetadata {
   }
   /** Terms in order, beginning at `from`. */
   async *terms(stats, check, from = '') {
-    const directory = await this.bytes.directory(stats), term = new ByteWriter(256);
+    const { directory } = this.bytes, term = new ByteWriter(256);
     for (let i = Math.max(0, directory.find(Buffer.from(from))); i < directory.terms; i++) {
       check();
-      const raw = await this.bytes.page(directory, directory.termPage(i), stats, false), input = new ByteReader(raw);
+      const raw = await this.bytes.page(directory.termPage(i), stats, false), input = new ByteReader(raw);
       while (input.at < raw.length) {
         term.at = input.integer();
         const size = input.integer(), bytes = input.integer(), at = input.at += size;
@@ -330,7 +334,7 @@ export class RunReader {
     this.run = manifest; this.manifest = manifest.basis; this.documents = undefined;
     this.bytes = new RunBytes(manifest, store, cache); this.metadata = new RunMetadata(this.bytes);
   }
-  /** Read the lengths of the new documents and the removed ordinals, which are kept. */
+  /** Read the lengths of the new documents, the removed ordinals and the directory, which are kept. */
   async open(stats) {
     const { lengths, removed } = await this.bytes.open(stats);
     this.lengths = lengths; this.removed = removed;
@@ -344,8 +348,8 @@ export class RunReader {
   }
   /** The JSON identity of a new document, which is empty if it was removed since. */
   async identity(ordinal, stats) {
-    const row = ordinal - this.run.first, directory = await this.bytes.directory(stats);
-    return identityAt(await this.bytes.page(directory, Math.floor(row / DOCUMENTS), stats), row % DOCUMENTS);
+    const row = ordinal - this.run.first;
+    return identityAt(await this.bytes.page(Math.floor(row / DOCUMENTS), stats), row % DOCUMENTS);
   }
   beginQuery() { return {}; }
   createCursor(term, stats, query, signal, constant) {

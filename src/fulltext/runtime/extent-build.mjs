@@ -113,9 +113,10 @@ export class LengthPages {
         generation, PACKED_DOCUMENT_LENGTH_FILE, 4 * (pages + 1), this.check);
       this.directories.set(extent, directory);
     }
-    directory = await directory;
+    directory = await directory; this.check();
     const start = directory.readUInt32LE(4 * from), size = directory.readUInt32LE(4 * end) - start;
     const bytes = readBuffer(await this.store.read(generation, PACKED_DOCUMENT_LENGTH_FILE, start, size)), out = Buffer.allocUnsafe(4 * PACKED_DOCUMENT_LENGTH_ROWS);
+    this.check();
     for (let page = from; page < end; page++) {
       const rows = Math.min(PACKED_DOCUMENT_LENGTH_ROWS, stored.documents - page * PACKED_DOCUMENT_LENGTH_ROWS);
       decodePackedDocumentLengthPage(bytes.subarray(directory.readUInt32LE(4 * page) - start, directory.readUInt32LE(4 * page + 4) - start), rows, out);

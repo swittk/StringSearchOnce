@@ -5,8 +5,9 @@ import {
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import promises, { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { setFlagsFromString } from 'node:v8';
@@ -1065,4 +1066,49 @@ test('length pages stay within their limit when wider ones replace narrow ones',
     assert(lengths.bytes <= 16384);
   }
   for (let page = 0; page < 6; page++) for (const row of [0, 77, 4095]) assert.equal(lengths.get(4096 * page + row), value(page, row));
+});
+
+test('length pages stop after the read during which they were cancelled', async () => {
+  const reason = new Error('stop');
+  for (const last of [1, 2]) {
+    let reads = 0;
+    const store = { async read(_, stream, offset, length) { reads++; return Buffer.alloc(length); } };
+    const lengths = new LengthPages([], store, tmpdir(), () => { if (reads === last) throw reason; });
+    await assert.rejects(lengths.readPages({ generation: 'g', stored: { documents: 512 } }, 0, 1, () => assert.fail()), error => error === reason);
+    assert.equal(reads, last);
+  }
+});
+
+test('a search without a page cache does not read the trailer of a run again', async t => {
+  const parent = await directory(t), bytes = store();
+  const created = await FullTextIndex.create(input([{ id: 'root', fields: ['alpha', 'beta'] }]), { ...options(parent), getId, getFields }, bytes);
+  const rows = Array.from({ length: 1500 }, (_, i) => ({ id: 'row-' + i, fields: ['alpha', 'beta'] }));
+  const written = await (await open(t, created.reference, bytes)).update(rows.map(({ id, fields }) => ({ id, before: null, after: fields })), options(parent), bytes);
+  const index = await FullTextIndex.open(written.reference, bytes, { pageCacheBytes: 0 });
+  const { generation, delta } = written.manifest.segments[0].manifest, { read } = bytes;
+  let runs = 0;
+  bytes.read = function(from, stream, offset, length) {
+    if (from === generation && stream === 'postings.heads') { runs++; assert(offset + length <= delta.bytes - delta.trailer); }
+    return read.call(this, from, stream, offset, length);
+  };
+  const { results } = await index.search(request(new Map(rows.map(row => [row.id, row]))));
+  assert.equal(results.length, 13); assert(runs > 6);
+  // Nor does an index keep the pages which list its streams.
+  bytes.reads = 0; await index.streams();
+  const { reads } = bytes; assert(reads > 0);
+  await index.streams(); assert.equal(bytes.reads, 2 * reads);
+});
+
+test('an update reports its own failure when its scratch files cannot be removed either', async t => {
+  const parent = await directory(t), bytes = store(), { rm: remove } = promises, stuck = new Error('scratch is busy');
+  const created = await FullTextIndex.create(input([{ id: 'root', fields: ['alpha', 'beta'] }]), { ...options(parent), getId, getFields }, bytes);
+  const index = await open(t, created.reference, bytes), change = { id: 'row', before: null, after: ['alpha', 'beta'] };
+  const update = () => index.update([change, { ...change, id: 'other' }], options(parent, { runBytes: 1 }), bytes);
+  const replace = rm => { promises.rm = rm; syncBuiltinESMExports(); };
+  try {
+    replace(async () => { throw stuck; });
+    await assert.rejects(update(), error => error === stuck);
+    bytes.failure = new Error('store is full'); bytes.fail = (_, stream) => stream === 'postings.heads';
+    await assert.rejects(update(), error => error === bytes.failure);
+  } finally { replace(remove); }
 });

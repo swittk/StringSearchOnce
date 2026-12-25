@@ -67,6 +67,14 @@ test('ordered source probes agree with full analysis across scripts and slop', (
     }
   }
 });
+test('source probes read a long stretch a bounded number of times', () => {
+  let reads = 0;
+  class Counted extends String { charCodeAt(at) { reads++; return super.charCodeAt(at); } }
+  const profile = analyzerProfile(), text = new Counted('北京市'.repeat(2000) + ' 北京'), term = '北京';
+  assert.equal(compileSourceProbe(profile)(text, [[{ term }]]), true);
+  assert.equal(compileOrderedProbe(profile)(text, [term], 0), true);
+  assert(reads < 40 * text.length, reads + ' reads');
+});
 async function* documents(rows) { yield* rows; }
 async function fixture(rows) {
   const parts = new Map();

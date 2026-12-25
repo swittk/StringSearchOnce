@@ -69,9 +69,9 @@ function stretchEnd(text, at) {
   do at++; while (kindAt(text, at) !== SEPARATOR);
   return at;
 }
-/** The last certain boundary at or before a place. */
-function stretchStart(text, at) {
-  while (at && (kindAt(text, at - 1) !== SEPARATOR || !startsSegment(text.charCodeAt(at)))) at--;
+/** The last certain boundary at or before a place, or `least` without one after it. */
+function stretchStart(text, at, least) {
+  while (at > least && (kindAt(text, at - 1) !== SEPARATOR || !startsSegment(text.charCodeAt(at)))) at--;
   return at;
 }
 /** 1 when the text at this place is certainly one word, 0 when it is
@@ -178,7 +178,7 @@ export function compileAnalyzer(profile = defaultAnalyzer) {
     analyze = text => analyzeAll([text])[0];
     // Move forward to the first word that ends after a place.
     const reachWord = (cursor, at) => {
-      const from = stretchStart(cursor.text, at);
+      const from = stretchStart(cursor.text, at, cursor.at);
       if (from > cursor.at) cursor.moveTo(from);
       while (cursor.end <= at) if (!cursor.next()) return false;
       return true;
