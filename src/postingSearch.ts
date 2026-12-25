@@ -489,22 +489,27 @@ function rankedRowFinder(rows: PostingRows, kinds: readonly string[], query: Pre
   };
 }
 
+/** A row list, or pages with a list of the rows they delete from older segments. */
+export type PostingSearchSegment = Readonly<{ rows?: PostingRows; reader?: PostingReader; deletions?: PostingRows }>;
+
 /** Search every segment, oldest first, as one ID-ordered candidate stream per tier. */
 export function openPostingSegmentSession(
-  segments: readonly (PostingRows | PostingReader)[], kinds: readonly string[],
+  segments: readonly PostingSearchSegment[], kinds: readonly string[],
   query: PreparedPostingQuery, tick: () => void
 ): PostingSearchSession<string> {
   const newer: PostingRows[] = [];
   const lists: { rows: PostingRows; newer: readonly PostingRows[]; ranked?: (tier: number) => RowFinder }[] = [];
   const pages: { reader: PostingReader; session: PostingSearchSession<number>; newer: readonly PostingRows[] }[] = [];
   for (let index = segments.length - 1; index >= 0; index--) {
-    const segment = segments[index]!;
-    if (segment instanceof PostingRows) {
-      if (query.caseSensitive)
-        lists.push({ rows: segment, newer: newer.slice(), ranked: rankedRowFinder(segment, kinds, query) });
-      else if (segment.finder(query.words)(0) >= 0) lists.push({ rows: segment, newer: newer.slice() });
-      newer.push(segment);
-    } else pages.push({ reader: segment, session: segment['openSession'](query, tick), newer: newer.slice() });
+    const { rows, reader, deletions } = segments[index]!;
+    if (rows) {
+      if (query.caseSensitive) lists.push({ rows, newer: newer.slice(), ranked: rankedRowFinder(rows, kinds, query) });
+      else if (rows.finder(query.words)(0) >= 0) lists.push({ rows, newer: newer.slice() });
+      newer.push(rows);
+    } else {
+      pages.push({ reader: reader!, session: reader!['openSession'](query, tick), newer: newer.slice() });
+      if (deletions) newer.push(deletions);
+    }
   }
   return {
     openTier: async (tier, rank, after) => {

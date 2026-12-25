@@ -1082,7 +1082,7 @@ export class PostingReader {
     if (block && block !== previous) this.idCache.put(key, block, postingObjectIdBlockBytes(block));
   }
 
-  private async objectIds(ordinals: readonly number[]): Promise<string[]> {
+  private async objectIds(ordinals: ArrayLike<number>): Promise<string[]> {
     const result = new Array<string>(ordinals.length);
     let pages: Map<number, PostingObjectIdPage | undefined> | undefined;
     let blockNumber = -1;

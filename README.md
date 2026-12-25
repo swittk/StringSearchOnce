@@ -232,7 +232,10 @@ happens in steps of `compact` while updates and searches continue:
 ```ts
 if (index.compactionDue) {
   const step = await index.compact({ generation: 'c1' });
-  if (step) await current.publishCompaction(step, { generation: 'r1' });
+  if (step) {
+    const published = await current.publishCompaction(step, { generation: 'r1' });
+    if (published.status === 'published') current = published.index;
+  }
 }
 ```
 
@@ -275,6 +278,9 @@ be deleted once searches and compactions on earlier snapshots finish, and the
 streams the call has `written`, which are unreferenced after a `conflict`. When a
 step is `superseded`, also because it was published before, `written` lists its
 streams that the current snapshot does not use. Delete them like `retired` ones.
+If storage fails so that it is unknown whether a call published, open the current
+reference first. If it is the one of the call, the `streams` of the snapshot before
+that the new one does not list are retired.
 
 Search order and eligibility match a complete rebuild. Every segment nominates
 IDs, and current names from `fetchSources` decide the rank. Cursors contain the

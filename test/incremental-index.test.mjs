@@ -29,12 +29,13 @@ const idOf = (number) => 'row-' + String(number).padStart(5, '0');
 async function* ordered(rows) {
   for (const id of [...rows.keys()].sort()) yield { id, names: rows.get(id) };
 }
-function source(rows, fetched = { rows: 0 }) {
+/** Rows deleted from the index only are still found when they are in `kept`. */
+function source(rows, fetched = { rows: 0 }, kept = new Map()) {
   return {
     getId: (row) => row.id,
     getNames: (row) => row.names,
     fetchSources: async (ids) => {
-      const found = ids.filter((id) => rows.has(id)).map((id) => ({ id, names: rows.get(id) }));
+      const found = ids.filter((id) => rows.has(id) || kept.has(id)).map((id) => ({ id, names: rows.get(id) ?? kept.get(id) }));
       fetched.rows += ids.length;
       return found;
     },
@@ -51,10 +52,10 @@ function rebuilt(rows, generation) {
 async function outcome(search) {
   try { return summary(await search()); } catch (error) { return error.message; }
 }
-async function assertSameSearch(index, rows, generation) {
+async function assertSameSearch(index, rows, generation, kept) {
   const oracle = rebuilt(rows, generation);
   for (const text of queries) for (const caseSensitive of [false, true]) {
-    const options = { text, caseSensitive, limit: 40, ...source(rows) };
+    const options = { text, caseSensitive, limit: 40, ...source(rows, undefined, kept) };
     assert.deepEqual(await outcome(() => index.search(options)), await outcome(() => oracle.search(options)), `${text} ${caseSensitive}`);
   }
 }
@@ -72,7 +73,7 @@ async function allPages(index, rows, text, limit) {
 for (const [seed, initial, batches, largest, maxMergeDocuments] of [
   [1, 0, 60, 6, undefined], [2, 700, 40, 40, undefined], [3, 1500, 12, 900, undefined], [4, 300, 25, 200, 400],
 ]) test(`random updates match a rebuilt generation (${initial} rows, batches up to ${largest})`, async () => {
-  const random = randomSource(seed), rows = new Map(), store = new MemoryPostingStore();
+  const random = randomSource(seed), rows = new Map(), kept = new Map(), store = new MemoryPostingStore();
   for (let number = 0; number < initial; number++) rows.set(idOf(random(3000)), randomNames(random));
   let { index } = await PostingIndex.create({
     generation: 'g0', kinds, ...(initial ? { initial: { documents: ordered(rows), ...buildLimits } } : {}),
@@ -83,6 +84,7 @@ for (const [seed, initial, batches, largest, maxMergeDocuments] of [
       const known = [...rows.keys()], id = known.length && random(2) ? known[random(known.length)] : idOf(random(3000));
       const names = random(4) ? randomNames(random) : null;
       changed.set(id, names);
+      if (rows.has(id)) kept.set(id, rows.get(id));
       if (names) rows.set(id, names); else rows.delete(id);
     }
     const written = await index.update([...changed].map(([id, names]) => ({ id, names })), { generation: 'g' + batch });
@@ -90,17 +92,16 @@ for (const [seed, initial, batches, largest, maxMergeDocuments] of [
     store.remove(written.retired);
     index = written.index;
     if (batch % 6 === 0 || batch === batches) {
-      await assertSameSearch(index, rows, 'oracle');
-      await assertSameSearch(await PostingIndex.open(store.current, store), rows, 'oracle');
+      await assertSameSearch(index, rows, 'oracle', kept);
+      await assertSameSearch(await PostingIndex.open(store.current, store), rows, 'oracle', kept);
     }
   }
   // Only the published root and its segments remain.
   assert.equal(store.streams.size, streamCount(index));
   for (const text of ['al', 'na', 'banana'])
     assert.deepEqual(await allPages(index, rows, text, 7), await allPages(index, rows, text, 100));
-  index = await compactAll(index, store);
+  index = await compactAll(index, store, undefined, (next) => assertSameSearch(next, rows, 'oracle', kept));
   assert.equal(index.segmentEntries.length, 0);
-  await assertSameSearch(index, rows, 'oracle');
   assert.equal(store.streams.size, streamCount(index));
 });
 
@@ -258,6 +259,39 @@ test('a merge that was overtaken by the base does not bring its segments back', 
   await assertSameSearch(await PostingIndex.open(store.current, store), rows, 'oracle');
 });
 
+test('compaction leaves nothing of rows that were all deleted', async () => {
+  const rows = new Map(), store = new MemoryPostingStore(), ids = Array.from({ length: 9000 }, (_, number) => idOf(number));
+  let { index } = await PostingIndex.create({ generation: 'g0', kinds }, store);
+  const write = async (generation, names) => {
+    const written = await index.update(ids.map((id) => ({ id, names })), { generation });
+    store.remove(written.retired);
+    index = written.index;
+  };
+  await write('g1', title('alpha'));
+  await write('g2', null);
+  index = await compactAll(index, store);
+  assert.equal(index.baseEntry, undefined);
+  assert.equal(store.streams.size, streamCount(index));
+  await assertSameSearch(index, rows, 'oracle');
+  for (const id of ids) rows.set(id, title('beta'));
+  await write('g3', title('beta'));
+  index = await compactAll(index, store);
+  await assertSameSearch(await PostingIndex.open(store.current, store), rows, 'oracle');
+});
+
+test('the streams of two snapshots tell which ones a lost result retired', async () => {
+  const state = await indexed(5, {}, 700), { store } = state;
+  for (let index = state.index, step = 0; ; step++) {
+    const compaction = await index.compact({ generation: 'c' + step });
+    if (!compaction) break;
+    const { retired } = await index.publishCompaction(compaction, { generation: 'r' + step });
+    const head = await PostingIndex.open(store.current, store), used = new Set(head.streams.map(({ generation, stream }) => store.key(generation, stream)));
+    assert.deepEqual(index.streams.filter(({ generation, stream }) => !used.has(store.key(generation, stream))), retired);
+    assert.ok([...used].every((name) => store.streams.has(name)));
+    index = head;
+  }
+});
+
 test('a short list below a large segment is converted without merging both', async () => {
   const rows = new Map(), store = new MemoryPostingStore();
   let { index } = await PostingIndex.create({ generation: 'g0', kinds }, store, { maxMergeDocuments: 400 });
@@ -323,6 +357,7 @@ test('merging posting segments keeps replacements and deletions across chunks', 
 test('compaction rewrites one slice of the base at a time while updates continue', async () => {
   const random = randomSource(5), text = () => random(60000).toString(36) + ' ' + random(900).toString(36) + (random(4) ? '' : ' café');
   const rows = new Map(Array.from({ length: 4000 }, (_, number) => [idOf(3 * number), title(text())])), store = new MemoryPostingStore();
+  const kept = new Map();
   const sliceBytes = 32768;
   let { index } = await PostingIndex.create({
     generation: 'g0', kinds, initial: { documents: ordered(rows), ...buildLimits }, sliceBytes,
@@ -332,7 +367,7 @@ test('compaction rewrites one slice of the base at a time while updates continue
     const oracle = rebuilt(rows, 'oracle');
     const texts = ['caf', 'a1', 'b2 ca', 'zz', ...[...rows.values()].slice(0, 9).map(([{ text }]) => text.slice(0, 4))];
     for (const text of texts) for (const limit of [5, 100]) {
-      const options = { text, limit, ...source(rows) };
+      const options = { text, limit, ...source(rows, undefined, kept) };
       assert.deepEqual(await outcome(() => index.search(options)), await outcome(() => oracle.search(options)), text);
     }
   };
@@ -346,7 +381,10 @@ test('compaction rewrites one slice of the base at a time while updates continue
       const id = idOf(random(13000));
       changes.set(id, random(4) ? title(text()) : null);
     }
-    for (const [id, names] of changes) if (names) rows.set(id, names); else rows.delete(id);
+    for (const [id, names] of changes) {
+      if (rows.has(id)) kept.set(id, rows.get(id));
+      if (names) rows.set(id, names); else rows.delete(id);
+    }
     const written = await index.update([...changes].map(([id, names]) => ({ id, names })), { generation: 'u' + ++batch });
     store.remove(written.retired);
     index = written.index;

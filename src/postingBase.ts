@@ -378,12 +378,13 @@ type InsertedRow = { row: number; id: Uint8Array };
 
 /**
  * Give the rows of the next `segments` ordinals in the base. Only the slices of
- * IDs that gain or lose rows are rewritten.
+ * IDs that gain or lose rows are rewritten. Without a base there is nothing to
+ * return when no row is left.
  */
 export async function numberPostingSegments(
   base: PostingBase | undefined, segments: readonly PostingPageSegment[],
   { generation, kinds, pause }: PostingFoldOptions, store: PostingMergeStore, memory: PostingMergeMemory
-): Promise<PostingBaseEntry> {
+): Promise<PostingBaseEntry | undefined> {
   const pace = new Pace(pause), writer = new IdSliceWriter(generation, kinds, store, memory.writes);
   const inputs = segments.map((segment) => new PageInput(segment, memory, segments.length)), positions = new Uint32Array(inputs.length);
   const ordinals = inputs.map(({ documents }) => new Uint32Array(documents).fill(dropped));
@@ -463,10 +464,11 @@ export async function numberPostingSegments(
         }
         await writer.end('');
         ids.push(...writer.slices.slice(written));
-      } else ids.push(entry!);
+      } else if (entry) ids.push(entry);
     } else if (entry) ids.push(entry);
     start += documents;
   }
+  if (!ids.length && !previous?.slices.length) return undefined;
   if (ids[0]?.first) ids[0] = { ...ids[0], first: '' };
   const { revision } = segments.at(-1)!.entry, step = map.finish(), renumbered = step.starts.length > 0;
   const maps = new Map<number, OrdinalMap>(), moved = new Map<number, Uint32Array>();
