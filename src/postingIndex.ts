@@ -228,12 +228,12 @@ export class PostingIndex {
     const stored = await store.read(generation, 'root', 0, bytes);
     if (createHash('sha256').update(stored).digest('hex') !== sha256) throw new Error('POSTING_INDEX_ROOT_INVALID');
     const root = JSON.parse(inflateRawSync(stored).toString('utf8')) as Root;
-    const [base, segments] = await Promise.all([
-      root.base && loadBase(root.base, root.kinds, store, options, shared.cache, known?.base),
-      completeReads(root.segments.map(async (entry) =>
-        known?.segments.find((segment) => segment.entry.generation === entry.generation) ??
-          openSegment(entry, root.kinds, store, options, shared.cache))),
-    ]);
+    const older = root.base && loadBase(root.base, root.kinds, store, options, shared.cache, known?.base);
+    const newer = root.segments.map(async (entry) =>
+      known?.segments.find((segment) => segment.entry.generation === entry.generation) ??
+        openSegment(entry, root.kinds, store, options, shared.cache));
+    await completeReads<unknown>([...older ? [older] : [], ...newer]);
+    const base = await older, segments = await Promise.all(newer);
     return new PostingIndex(reference, root, base, segments, store, options, shared);
   }
 

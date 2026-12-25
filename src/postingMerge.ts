@@ -6,7 +6,7 @@ import {
   type PostingPageKind, PostingReadMemory,
 } from './postingFormat';
 import { PostingRowTerms, PostingTermRun, PostingRows } from './postingRows';
-import { PostingLexiconEntries } from './postingCache';
+import { PostingLexiconEntries, completeReads } from './postingCache';
 import { decodePostingObjectIds } from './postingObjectIds';
 import {
   PostingPageSegment, PostingSegmentWriter, PostingWriteMemory, postingSegmentPageSizes,
@@ -432,7 +432,7 @@ async function mergePostings(
   // The inputs whose current row has the least ID.
   const equal = new Uint32Array(sources.length);
   for (const input of inputs) input.remap = new Uint32Array(input.documents).fill(dropped);
-  await Promise.all(inputs.map((input) => input.advanceId()));
+  await completeReads(inputs.map(async (input) => input.advanceId()));
   for (;;) {
     let count = 0;
     for (let source = 0; source < sources.length; source++) {

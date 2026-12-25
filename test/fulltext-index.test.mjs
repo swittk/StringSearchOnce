@@ -967,6 +967,7 @@ test('a slice keeps correcting the count of a list after its own rows of it are 
   await change(first.map(id => ({ id, before: live.get(id).fields, after: null })));
   index = await compact(t, parent, index, bytes, async latest => { index = latest; await check(); });
   assert(index.manifest.base.slices.some(({ adjust }) => adjust?.some(([term]) => term === 'middle')));
+  assert.equal(index.manifest.segments.length, 0);
   // The slice before the rest of the list changes again, but not the list.
   await change(Array.from({ length: 300 }, (_, i) => ({ id: 'new-' + i, before: null, after: ['', 'before' + i] })));
   index = await compact(t, parent, index, bytes, async latest => { index = latest; await check(); });
@@ -993,6 +994,8 @@ test('a slice which continues a list drops the obsolete rows of its other terms'
   for (const { id } of changes) live.delete(id);
   assert.equal(updated.manifest.pending.at(-1), 30);
   index = await compact(t, parent, await index.reopen(updated.reference), bytes);
+  // Also the counts of rows which other parts of the split list have lost.
+  assert.equal(index.manifest.segments.length, 0);
   assert.equal((await index.reader.slices.at(-1).metadata.term('zeta', newStats())).df, 60);
   await verify(t, parent, index, live, analyzer, bytes);
 });

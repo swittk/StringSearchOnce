@@ -440,6 +440,45 @@ test('merging posting segments keeps replacements and deletions across chunks', 
   index = await compactAll(index, store, { sliceBytes: 65536 }, (index) => assertSameSearch(index, rows, 'oracle'));
 });
 
+test('a failed read ends an operation only once its other reads have ended', async () => {
+  const rows = new Map(Array.from({ length: 6000 }, (_, number) => [idOf(number), title('alpha ' + number.toString(36) + ' beta' + number % 90)]));
+  const store = new MemoryPostingStore(), { read } = store, failure = new Error('read failed');
+  let { index, reference } = await PostingIndex.create({
+    generation: 'g0', kinds, initial: { documents: ordered(rows), ...buildLimits }, sliceBytes: 16384,
+  }, store);
+  assert.ok(index.baseEntry.slices.length > 4);
+  for (let batch = 0; batch < 3; batch++) {
+    const changes = Array.from({ length: 5000 - 2400 * batch }, (_, at) => ({ id: idOf(7000 + 7 * at + batch), names: title('alpha gamma' + at) }));
+    for (const { id, names } of changes) rows.set(id, names);
+    ({ index } = await index.update(changes, { generation: 'u' + batch }));
+  }
+  reference = index.reference;
+  let calls = 0, active = 0, failing = 0, together = 0;
+  store.read = async function (...range) {
+    active++;
+    try {
+      if (++calls === failing) { together = Math.max(together, active); throw failure; }
+      for (let turn = 0; turn < 3; turn++) await new Promise(setImmediate);
+      return await read.apply(this, range);
+    } finally { active--; }
+  };
+  const open = () => PostingIndex.open(reference, store);
+  const operations = [open,
+    async () => (await open()).search({ text: 'alpha beta1', limit: 5, ...source(rows) }),
+    async () => (await open()).compact({ generation: 'c' + calls + '-' + failing })];
+  for (const run of operations) {
+    failing = calls = 0;
+    await run();
+    const last = calls, step = Math.max(1, Math.floor(last / 60));
+    together = 0;
+    for (let at = 1; at <= last; at += step) {
+      calls = 0; failing = at;
+      await assert.rejects(run(), (error) => error === failure);
+      assert.equal(active, 0, 'read ' + at + ' of ' + last);
+    }
+  }
+});
+
 test('a slice can end at a name of any length', async () => {
   const rows = new Map([['id-1', title('z'.repeat(200000))], ['id-2', title('alpha')]]), store = new MemoryPostingStore();
   let { index } = await PostingIndex.create({ generation: 'g0', kinds }, store);

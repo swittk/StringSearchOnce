@@ -3,6 +3,7 @@ import {
   POSTING_INDEX_COMPATIBILITY_VERSION, packPostingPage, releasePostingPage, type PostingBytes,
   type PostingManifest, type PostingPageKind, type PostingPageStore, PostingReadMemory,
 } from './postingFormat';
+import { completeReads } from './postingCache';
 import { deflatePage } from './postingDeflate';
 import { PostingRows } from './postingRows';
 
@@ -124,7 +125,7 @@ export class PostingPageSegment implements PostingPageStore {
     }
     const room = memory?.open(total), result = new Map<number, Uint8Array>();
     let used = 0;
-    await Promise.all(ranges.map(async ({ from, to, offset, length }) => {
+    await completeReads(ranges.map(async ({ from, to, offset, length }) => {
       const target = room?.subarray(used, used += length);
       const bytes = await this.store.read(this.entry.generation, this.entry.stream, offset, length, target);
       memory?.add(bytes);

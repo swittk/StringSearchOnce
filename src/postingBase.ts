@@ -8,7 +8,7 @@ import {
   POSTING_DESCRIPTOR_BYTES, packPostingPage, uint32At, type PostingDocument, type PostingManifest,
   type PostingPageKind, type PostingPageStore,
 } from './postingFormat';
-import type { PostingLexiconPage } from './postingCache';
+import { completeReads, type PostingLexiconPage } from './postingCache';
 import {
   Pace, PageInput, compareId, compareTerm, dropped, mergeTerms, postingCodes, postingText, type PostingMergeMemory,
   type PostingMergeStore,
@@ -194,9 +194,7 @@ export class PostingBase implements PostingPageStore {
       maps: new Map([...numbers.maps].filter(([from]) => used.has(from) && from !== numbering)),
       moved: new Map([...numbers.moved].filter(([revision]) => !slices.length || revision > oldest)),
     };
-    const [ids, pages] = await Promise.all([
-      Promise.all(entry.ids.map(({ entry }) => open(entry))), Promise.all(slices.map(({ entry }) => open(entry))),
-    ]);
+    const pages = await completeReads([...entry.ids, ...slices].map(({ entry }) => open(entry))), ids = pages.splice(0, entry.ids.length);
     const parts: Part[] = [], next = { directory: 0, lexicon: 0, descriptors: 0, postings: 0 };
     for (const [index, slice] of pages.entries()) {
       const { manifest } = slice;
@@ -257,7 +255,7 @@ export class PostingBase implements PostingPageStore {
       else groups.set(segment, { first, numbers: [page - first] });
     }
     // One group of pages can use the memory.
-    await Promise.all([...groups].map(async ([segment, { first, numbers }], index) => {
+    await completeReads([...groups].map(async ([segment, { first, numbers }], index) => {
       for (const [page, bytes] of await segment.readPages(generation, kind, numbers, index ? undefined : memory))
         result.set(page + first, bytes);
     }));
@@ -422,7 +420,7 @@ export async function numberPostingSegments(
   const ordinals = inputs.map(({ documents }) => new Uint32Array(documents).fill(dropped));
   const previous = base?.entry, total = base?.manifest.documents ?? 0, map = new OrdinalMapWriter(), kept = memory.walked;
   const ids: PostingIdSliceEntry[] = [];
-  await Promise.all(inputs.map((input) => input.advanceId()));
+  await completeReads(inputs.map(async (input) => input.advanceId()));
   /** The input with the newest version of the least ID. */
   const newestChange = () => {
     let newest = -1;

@@ -298,7 +298,8 @@ application footprint.
 Both build and search accept `signal`. Cancellation is cooperative at source,
 traversal, conversion, and storage boundaries. Callback errors and abort reasons
 propagate; outstanding caller callbacks must settle before their operation can
-finish.
+finish. A search which has begun to load the score table of a generation into the
+page cache, for all later searches, also finishes that load first.
 
 ## Package deployment
 

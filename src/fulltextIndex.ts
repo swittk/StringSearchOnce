@@ -289,6 +289,9 @@ async function publish(
 // A run stays apart from the base until a slice lacks enough of its rows. That
 // is a share of the slice, so the work follows the changes, not the size of the index.
 const DUE_ROWS = 4096, DUE_SHARE = 48, MOST_RUNS = 12;
+/** Whether the base has the documents of a run and its removed ordinals. */
+const hasMoved = ({ revision, manifest: { first, documents } }: FullTextIndexSegment, base: FullTextIndexBase) =>
+  revision <= base.revision && (!documents || first + documents <= extentsEnd(base.extents));
 /** The step which has the most to do, if it is due or a caller asks for one. */
 function schedule(root: FullTextIndexManifest, due: boolean): FullTextIndexStep | undefined {
   const { base, segments, revision, documents, pending } = root;
@@ -301,6 +304,11 @@ function schedule(root: FullTextIndexManifest, due: boolean): FullTextIndexStep 
   for (let i = 0; i < pending.length; i++) {
     const share = pending[i]! / Math.max(DUE_ROWS, base.slices[i]!.rows / DUE_SHARE);
     if (share > most || due && share === most) { slice = i; most = share; }
+  }
+  if (slice < 0 && !due) {
+    // Slices which begin within a list can still lack counts of its obsolete rows.
+    const newest = Math.max(-1, ...segments.filter(segment => hasMoved(segment, base)).map(({ revision }) => revision));
+    slice = base.slices.findIndex(({ ordinal, revision }) => ordinal !== undefined && revision < newest);
   }
   if (slice < 0) return;
   // Small slices take the next ones with them.
@@ -315,8 +323,7 @@ function finishedRuns({ base, segments, pending }: FullTextIndexManifest): FullT
   // Slices without pending rows lack nothing, unless their first list goes on
   // from another slice. Its counts of obsolete rows belong to the last one.
   base.slices.forEach(({ revision, ordinal }, i) => { if (pending[i] || ordinal !== undefined) least = Math.min(least, revision); });
-  const end = extentsEnd(base.extents);
-  return segments.filter(({ revision, manifest: { first, documents } }) => revision <= least && first + documents <= end);
+  return segments.filter(segment => segment.revision <= least && hasMoved(segment, base));
 }
 /** Which runs an update merges, given the size of its changes. Each older run which
  * remains has twice the size of all newer ones. Rows already in the base do not count. */
