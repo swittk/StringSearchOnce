@@ -163,9 +163,7 @@ Otherwise, when it fits, opening prepares a uint16 plane of two bytes per
 document plus a 256-byte accounting reserve. It loads the optional raw stream
 when present or decodes the required packed stream into that plane. Preparation
 uses bounded input ranges, validates extents, and verifies the persisted
-stream's SHA-256. No second full-width length array is retained. An older layout
-without either persisted length stream is prepared by scanning its indexed
-document metadata once.
+stream's SHA-256. No second full-width length array is retained.
 
 A dense value of 65,535 triggers an exact lookup through the generation's
 full-width document metadata. Packed length pages decode independently, so

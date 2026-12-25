@@ -600,6 +600,8 @@ test('paging continues by rank and ID after an update', async () => {
 
 test('invalid changes and an aborted update leave the snapshot current', async () => {
   const { store, index } = await indexed(1);
+  for (const kinds of [[], ['title', 'title'], ['']])
+    await assert.rejects(PostingIndex.create({ generation: 'x', kinds }, new MemoryPostingStore()), /POSTING_BUILD_OPTIONS/);
   const { generation } = store.current;
   await assert.rejects(index.update([{ id: 'a', names: [] }, { id: 'a', names: null }], { generation: 'x' }), /POSTING_SOURCE_ID_INVALID/);
   await assert.rejects(index.update([{ id: 'a', names: [{ kind: 'other', text: 'x' }] }], { generation: 'x' }), /POSTING_UNKNOWN_NAME_KIND/);

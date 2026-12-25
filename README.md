@@ -261,11 +261,12 @@ step does the first of these which is worthwhile:
 A slice that lacks nothing is neither read nor written. If rows were inserted or
 deleted since it was written, a small map translates its ordinals. Changes to all
 kinds of terms still rewrite every slice, each once its own share is reached. No
-step rewrites the whole index or needs memory for every row. Called when nothing is
-due, `compact` still continues until all rows are in the base, and then returns
-`undefined`. Steps read IDs and postings, never source rows. They work a few
-milliseconds at a time and pause while a short update is being written, so other
-requests keep running.
+step rewrites the whole index. Memory besides that of a slice grows with the rows
+that move into the base: each has a 32-bit ordinal until every slice includes it.
+Called when nothing is due, `compact` still continues until all rows are in the
+base, and then returns `undefined`. Steps read IDs and postings, never source rows.
+They work a few milliseconds at a time and pause while a short update is being
+written, so other requests keep running.
 
 If compaction does not run or falls behind, an update merges the backlog of row
 lists itself once about 8,000 rows are pending. That update takes much longer,

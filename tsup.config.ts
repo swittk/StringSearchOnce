@@ -11,6 +11,10 @@ const shared: Options = {
     const entry = './fulltextBuilderRuntime' + (format === 'cjs' ? '.cjs' : '.js');
     options.define = { ...options.define, __SSO_FULLTEXT_BUILDER_ENTRY__: JSON.stringify(entry) };
     options.external = [...options.external ?? [], entry];
+    if (format !== 'cjs') return;
+    // The URL of tsup's own shim is wrong for paths with characters such as # or %.
+    options.define['import.meta.url'] = 'moduleUrl';
+    options.banner = { js: '"use strict";const moduleUrl=require("node:url").pathToFileURL(__filename).href;' };
   },
 };
 

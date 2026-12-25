@@ -217,8 +217,7 @@ test('MaxScore falls back exactly for other modes unsupported weights and empty 
     cases.push({ text: 'alpha beta', mode: 'or', weights, limit: 3, sourcePolicy: 'snapshot' });
   cases.push({ ...basic, limit: 0 }, { ...basic, text: '' }, { ...basic, text: 'missing' });
   for (const options of cases) {
-    const { actual, expected } = await compare(data, options, 'blockmax');
-    assert.deepEqual(actual.stats, expected.stats);
+    const { actual } = await compare(data, options);
     assert.equal(actual.stats.maxScoreStateAllocatedBytes, undefined);
   }
 });

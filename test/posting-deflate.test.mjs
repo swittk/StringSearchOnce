@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { readFileSync } from 'node:fs';
+import { transformSync } from 'esbuild';
 import { packPostingPage, unpackPostingPage } from '../dist/index.js';
+
+// Index pages use a compressor of their own, which the package does not export.
+const { code } = transformSync(readFileSync(new URL('../src/postingDeflate.ts', import.meta.url), 'utf8'), { loader: 'ts', format: 'esm' });
+const { deflatePage } = await import('data:text/javascript,' + encodeURIComponent(code));
 
 let state = 1;
 function random(limit) {
@@ -10,10 +16,14 @@ function random(limit) {
 }
 /** Both the platform's decoder and the one readers use must return the page. */
 function roundTrip(raw, label) {
-  const packed = packPostingPage(raw);
-  assert.ok(Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).equals(inflateRawSync(packed)), label + ': platform');
-  assert.ok(Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).equals(unpackPostingPage(packed, Math.max(1, raw.length))), label + ': reader');
-  return packed.length;
+  let size;
+  for (const pack of [packPostingPage, deflatePage]) {
+    const packed = pack(raw);
+    assert.ok(Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).equals(inflateRawSync(packed)), label + ': platform');
+    assert.ok(Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).equals(unpackPostingPage(packed, Math.max(1, raw.length))), label + ': reader');
+    size = packed.length;
+  }
+  return size;
 }
 /** Bytes of a small alphabet with copies from up to `reach` bytes earlier. */
 function generated(length, alphabet, copies, reach) {

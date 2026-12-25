@@ -191,6 +191,8 @@ export class PostingIndex {
     create: CreatePostingIndexOptions, store: PostingIndexStore, options: PostingIndexOptions = {}
   ): Promise<PostingIndexWriteResult> {
     const { generation, kinds, initial, sliceBytes, signal } = create;
+    // Compaction needs what the builder checks, also if the index starts empty.
+    if (!kinds.length || new Set(kinds).size !== kinds.length || kinds.includes('')) throw new Error('POSTING_BUILD_OPTIONS');
     const operation = new OperationStore(store, signal), shared = shareState(options);
     const entry = initial && await createPostingBase(
       initial.documents, { ...postingSegmentPageSizes, ...initial, generation, kinds, sliceBytes }, operation

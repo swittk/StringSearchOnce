@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -230,5 +231,30 @@ async function consumeFulltext() {
     writeFileSync(join(dir,'typed.mts'), imports + fulltextImports + typed + typedFulltext);
     writeFileSync(join(dir,'typed.cts'), imports + fulltextImports + typed + typedFulltext);
     run(process.execPath, [resolve(root,'node_modules/typescript/bin/tsc'),'--noEmit','--strict','--module','NodeNext','--moduleResolution','NodeNext','--target','ES2022','--skipLibCheck','typed.mts','typed.cts']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the CJS package compacts from a path with characters that URLs escape', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stringsearchonce #1 %20?-'));
+  try {
+    cpSync(new URL('../dist/', import.meta.url), join(dir, 'dist'), { recursive: true });
+    const { FullTextIndex, createFullTextAnalyzer } = createRequire(import.meta.url)(join(dir, 'dist', 'fulltext.cjs'));
+    const files = new Map(), options = generation => ({ generation, scratchDirectory: dir });
+    const store = {
+      async read(generation, stream, offset, length) { return files.get(generation + '/' + stream).subarray(offset, offset + length); },
+      async write(generation, stream, offset, bytes) {
+        const name = generation + '/' + stream;
+        files.set(name, Buffer.concat([files.get(name) ?? Buffer.alloc(0), bytes]));
+      },
+      async compareExchange() { return true; },
+    };
+    const rows = (async function* () { yield { id: 'a', fields: ['alpha', 'beta'] }; })();
+    const created = await FullTextIndex.create(rows, { ...options('g0'), getId: row => row.id, getFields: row => row.fields,
+      analyzer: createFullTextAnalyzer() }, store);
+    let index = await FullTextIndex.open(created.reference, store), steps = 0;
+    index = await index.reopen((await index.update([{ id: 'a', before: ['alpha', 'beta'], after: ['gamma', 'beta'] }], options('g1'), store)).reference);
+    for (let step; (step = await index.compact(options('c' + steps), store)); steps++)
+      index = await index.reopen((await index.publishCompaction(step, options('r' + steps), store)).reference);
+    assert(steps > 1);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

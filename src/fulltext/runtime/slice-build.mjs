@@ -167,6 +167,8 @@ async function writeSlices(options, { parts, runs, until, dead, cut, count }) {
   const base = new BaseTerms(parts.map(({ source }) => source), check);
   await base.next();
   const { first: from, ordinal: start } = parts[0];
+  // Terms whose rows here are all gone can still correct the counts of other parts of their lists.
+  const adjusted = parts.flatMap(({ adjust = [] }) => adjust.map(([term]) => term)).sort((a, b) => a < b ? -1 : Number(a > b));
   let writer = new SliceWriter(context, 0), head = { first: from, ordinal: start }, adjust = [], work = 0, tail = 0;
   const end = async () => {
     const { slice, rows } = await writer.finish();
@@ -181,7 +183,9 @@ async function writeSlices(options, { parts, runs, until, dead, cut, count }) {
       let term = base.term?.term;
       for (const { term: next } of heads) if (next && (until === undefined || next.term < until) &&
         (term === undefined || next.term < term)) term = next.term;
+      if (adjusted.length && (term === undefined || adjusted[0] < term)) term = adjusted[0];
       if (term === undefined) break;
+      while (adjusted[0] === term) adjusted.shift();
       check();
       if (writer.bytes >= cut && (written.length + 1 < count || writer.bytes >= 1.5 * cut)) {
         await end();

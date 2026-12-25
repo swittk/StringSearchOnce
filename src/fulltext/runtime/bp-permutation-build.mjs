@@ -298,7 +298,8 @@ export class BPPermutation {
   }
   async finish() {
     assert(this.built && !this.finished, 'BP graph must be built exactly once');
-    await this.partition(0, this.documents, 0);
+    // Without terms every document already has its place.
+    if (this.graphTerms) await this.partition(0, this.documents, 0);
     for (let first = 0; first < this.documents; first += COOPERATIVE_WORK) {
       this.inverse.fill(0xffffffff, first, Math.min(this.documents, first + COOPERATIVE_WORK));
       await this.yield();

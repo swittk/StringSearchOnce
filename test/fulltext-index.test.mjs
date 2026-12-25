@@ -1,6 +1,6 @@
 import { encodeRoot, decodeRoot } from '../src/fulltext/runtime/raw-deflate.mjs';
 import {
-  encodeVersions, decodeVersions, decodeBranch, catalogStream,
+  encodeVersions, decodeVersions, decodeBranch, catalogStream, versionKey,
 } from '../src/fulltext/runtime/version-catalog.mjs';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import assert from 'node:assert/strict';
@@ -936,4 +936,32 @@ test('an update fails before it writes anything when no ordinals are left', asyn
   const insert = id => ({ id, before: null, after: ['beta', ''] });
   await assert.rejects(index.update([insert('b'), insert('c')], options(parent), bytes), /No ordinals are left/);
   assert.equal(bytes.writes, writes);
+});
+
+test('a slice keeps correcting the count of a list after its own rows of it are gone', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer(), live = new Map();
+  for (let i = 0; i < 2500; i++) live.set('row-' + i, { id: 'row-' + i, fields: ['middle '.repeat(1 + i % 7), 'before' + i + ' zeta' + i % 9] });
+  const created = await FullTextIndex.create(input(live.values()), { ...options(parent, { sliceBytes: 4096 }), getId, getFields, analyzer }, bytes);
+  let index = await open(t, created.reference, bytes);
+  const { slices } = index.manifest.base, next = slices.findIndex(({ first, ordinal }) => first === 'middle' && ordinal !== undefined);
+  assert(next > 0 && slices[next - 1].first < 'middle');
+  const find = index.reader.finder(bytes), first = [];
+  for (const id of live.keys()) if (await find(versionKey(id)) < slices[next].ordinal) first.push(id);
+  assert(first.length > 100 && first.length < 2400);
+  const change = async changes => {
+    index = await index.reopen((await index.update(changes, options(parent), bytes)).reference);
+    for (const { id, after } of changes) if (after) live.set(id, { id, fields: after }); else live.delete(id);
+  };
+  const check = async () => {
+    const full = await reference(t, parent, [...live.values()], analyzer);
+    for (const text of ['middle', 'middle zeta1'])
+      assert.deepEqual(ranks(await index.search(request(live, { text }))), ranks(await full.search(request(live, { text }))));
+  };
+  await change(first.map(id => ({ id, before: live.get(id).fields, after: null })));
+  index = await compact(t, parent, index, bytes, async latest => { index = latest; await check(); });
+  assert(index.manifest.base.slices.some(({ adjust }) => adjust?.some(([term]) => term === 'middle')));
+  // The slice before the rest of the list changes again, but not the list.
+  await change(Array.from({ length: 300 }, (_, i) => ({ id: 'new-' + i, before: null, after: ['', 'before' + i] })));
+  index = await compact(t, parent, index, bytes, async latest => { index = latest; await check(); });
+  await verify(t, parent, index, live, analyzer, bytes);
 });
