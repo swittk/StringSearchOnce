@@ -997,6 +997,29 @@ test('a slice which continues a list drops the obsolete rows of its other terms'
   await verify(t, parent, index, live, analyzer, bytes);
 });
 
+test('a cancelled search looks a term up in no further slices or runs', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer(), reason = new Error('stop lookups');
+  const rows = Array.from({ length: 2500 }, (_, i) => ({ id: 'row-' + i, fields: ['middle '.repeat(1 + i % 7), ''] }));
+  const created = await FullTextIndex.create(input(rows), { ...options(parent, { sliceBytes: 4096 }), getId, getFields, analyzer }, bytes);
+  let index = await open(t, created.reference, bytes);
+  for (const size of [40, 10]) {
+    const changes = Array.from({ length: size }, (_, i) => ({ id: size + '-' + i, before: null, after: ['middle', ''] }));
+    index = await index.reopen((await index.update(changes, options(parent), bytes)).reference);
+  }
+  const { slices, runs } = index.reader, parts = [...slices, ...runs];
+  assert(slices.length > 2); assert.equal(runs.length, 2);
+  let controller, calls, last;
+  for (const { metadata } of parts) {
+    const { term } = metadata;
+    metadata.term = function(...args) { if (++calls === last) controller.abort(reason); return term.apply(this, args); };
+  }
+  for (last = 1; last <= parts.length; last++) {
+    controller = new AbortController(); calls = 0;
+    await assert.rejects(index.search(request(new Map(), { text: 'middle', signal: controller.signal })), error => error === reason);
+    assert.equal(calls, last);
+  }
+});
+
 test('a search without results reports cancellation during any of its reads', async t => {
   const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer(), reason = new Error('stop searching');
   const rows = Array.from({ length: 3000 }, (_, i) => ({ id: 'row-' + i, fields: ['common word' + i % 7, 'text' + i] }));

@@ -280,9 +280,9 @@ step can be published again there. Each result lists `retired` streams, which ca
 be deleted once searches and compactions on earlier snapshots finish, and the
 streams the call has `written`, which are unreferenced after a `conflict`. When a
 step is `superseded`, also because it was published before, `written` lists its
-streams that the snapshot of the call does not use. If that is not the current one,
-open the current reference and keep those its `streams` list. Delete the others like
-`retired` ones.
+streams that the snapshot of the call does not use. Once no other call can still
+publish that step, open the current reference and keep those its `streams` list.
+Delete the others like `retired` ones.
 If storage fails so that it is unknown whether a call published, open the current
 reference first. If it is the one of the call, the `streams` of the snapshot before
 that the new one does not list are retired.

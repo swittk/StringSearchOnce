@@ -569,10 +569,10 @@ its snapshot until then. Only one step can be prepared at a time: when another w
 published first, or the step itself was, publication returns `superseded`. So does a
 snapshot without the updates the step has taken in, such as that of an update which
 lost a conflict. The `retiredStreams` are then the streams of the step which this
-snapshot does not use. A later one can, if the step was published: open the head, and
-remove only those which its `streams()` do not list, under the same rule. After a
-`conflict`, open the published head and publish the same step there with a new
-generation.
+snapshot does not use. Another one can, if the step was or will be published there.
+Once no other call can still publish the step, open the head, and remove only those
+which its `streams()` do not list, under the same rule. After a `conflict`, open the
+published head and publish the same step there with a new generation.
 
 `FullTextReader.compact()` merges complete generations. It reads stored identities,
 lengths and postings through the ordinary byte adapter. It does not fetch or

@@ -328,9 +328,10 @@ async function run(directory, control) {
     await store.remove(published.retired);
     steps.seconds += seconds;
     steps.longestSeconds = Math.max(steps.longestSeconds, seconds);
-    steps.readBytes += compaction.stats.readBytes;
-    steps.writeBytes += compaction.stats.writeBytes;
-    steps.largestWriteBytes = Math.max(steps.largestWriteBytes, compaction.stats.writeBytes);
+    const writeBytes = compaction.stats.writeBytes + published.stats.writeBytes;
+    steps.readBytes += compaction.stats.readBytes + published.stats.readBytes;
+    steps.writeBytes += writeBytes;
+    steps.largestWriteBytes = Math.max(steps.largestWriteBytes, writeBytes);
   }
   peakMB.compaction = takePeak();
   if (steps.count) {

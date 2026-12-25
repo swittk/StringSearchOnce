@@ -267,7 +267,7 @@ export class IndexReader extends CompactTextReader {
     };
   }
   /** The parts of a list, its rows in them, and how many documents have the term. */
-  async term(name, stats) {
+  async term(name, stats, signal) {
     const { root: { base: { slices }, segments }, runs } = this, last = sliceOf(slices, name), parts = [];
     let first = last, live = 0, df = 0, blocks = 0;
     while (first && slices[first].first === name && slices[first].ordinal) first--;
@@ -276,12 +276,15 @@ export class IndexReader extends CompactTextReader {
       part.owner = owner; parts.push(part); df += part.df; blocks += part.blocks;
     };
     for (let i = first; i <= last; i++) {
-      add(await this.slices[i].metadata.term(name, stats), this.slices[i]);
+      const part = await this.slices[i].metadata.term(name, stats);
+      signal?.throwIfAborted();
+      add(part, this.slices[i]);
       live += adjustment(slices[i], name);
     }
     live += df;
     for (let i = 0; i < runs.length; i++) if (segments[i].revision > slices[last].revision) {
       const part = await runs[i].metadata.term(name, stats);
+      signal?.throwIfAborted();
       if (part) live += part.df - part.obsolete;
       add(part, runs[i]);
     }
@@ -298,7 +301,7 @@ export class IndexReader extends CompactTextReader {
     const { documents, totalTokens } = this.manifest, stats = newStats(), tokens = this.analyze(options.text), terms = new Map(), frequencies = new Map();
     for (const token of tokens) if (documents && !terms.has(token)) {
       options.signal?.throwIfAborted();
-      const term = await this.term(token, stats);
+      const term = await this.term(token, stats, options.signal);
       terms.set(token, term); frequencies.set(token, term.live);
     }
     const result = await super.search({ ...options, corpus: { documents, totalTokens, tokens, terms, frequencies, floor: -Infinity } });
