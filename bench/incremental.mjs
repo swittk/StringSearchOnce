@@ -159,9 +159,10 @@ if (mode === 'build') {
     await mkdir(join(directory, 'scratch'));
     const base = child('build');
     const control = child('control', JSON.stringify(base)), index = child('index', JSON.stringify(base));
-    const over = (key) => Object.fromEntries(Object.entries(index[key])
-      .map(([phase, value]) => [phase, round(value - control[key][phase])]));
-    index.residentMB = { index: index.peakMB, control: control.peakMB, difference: over('peakMB') };
+    const difference = Object.fromEntries(Object.entries(index.peakMB)
+      .map(([phase, value]) => [phase, round(value - control.peakMB[phase])]));
+    index.residentMB = Object.values(index.peakMB).includes(null) ? 'unavailable'
+      : { index: index.peakMB, control: control.peakMB, difference };
     delete index.peakMB;
     console.log(JSON.stringify(index, null, 1).replace(/\n\s{2,}/g, ' '));
   } finally { await rm(directory, { recursive: true, force: true }); }
@@ -173,11 +174,16 @@ function spread(samples) {
   const at = (part) => round(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * part))]);
   return { count: sorted.length, p50: at(0.5), p95: at(0.95), max: round(sorted.at(-1)) };
 }
-/** The kernel's peak resident size since the previous call; polling would miss short spikes. */
+/**
+ * The peak resident size since the previous call, or null where the system cannot
+ * report and reset it, as only Linux does. Polling would miss short spikes.
+ */
 function takePeak() {
-  const peak = Number(/VmHWM:\s+(\d+)/.exec(readFileSync('/proc/self/status', 'latin1'))[1]) / 1024;
-  writeFileSync('/proc/self/clear_refs', '5');
-  return round(peak);
+  try {
+    const peak = /VmHWM:\s+(\d+)/.exec(readFileSync('/proc/self/status', 'latin1'));
+    writeFileSync('/proc/self/clear_refs', '5');
+    return peak && round(Number(peak[1]) / 1024);
+  } catch { return null; }
 }
 
 async function run(directory, control) {
