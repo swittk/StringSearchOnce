@@ -541,6 +541,26 @@ test('shortlist cleanup failure propagates before validation and never starts fa
   } finally { reader.clear(); documentLengths.close(); lengths.close(); store.close(); }
 });
 
+test('wide proximity reads source words once, however often a term repeats', async () => {
+  const words = 40, data = await fixture([{ id: 'one', title: 'other', body: 'alpha '.repeat(words) }]);
+  const store = memoryStore(data.files), cache = new PageCache(MIB);
+  const documentLengths = createPackedDocumentLengthOwner({ store, cache, documents: 1, pin: data.manifest.layout.remappedDocuments.lengths.file });
+  const reader = new RemappedDocumentTextReader(data.manifest.source, store, { compactManifest: data.manifest.layout, cache, documentLengths });
+  const { analyze } = reader;
+  let reads = 0;
+  reader.analyze = text => {
+    const tokens = analyze(text);
+    if (tokens.length === words) Object.defineProperty(tokens, words - 1, { get() { reads++; return 'alpha'; } });
+    return tokens;
+  };
+  const search = repeats => reader.search({ text: 'alpha '.repeat(repeats), mode: 'near', slop: 9, limit: 1,
+    fetchSources: ids => ids.map(id => data.rows.find(row => row.id === id)) });
+  try {
+    assert.equal((await search(words - 1)).results.length, 1); assert.equal(reads, 1);
+    assert.equal((await search(words + 1)).results.length, 0);
+  } finally { reader.clear(); documentLengths.close(); store.close(); }
+});
+
 test('shortlist first pass yields to external cancellation before source validation', { timeout: 10000 }, async t => {
   // Identical scores prevent strict-less bound pruning, so this pass reaches the
   // inherited 4096-step event-loop yield while every adapter read resolves now.

@@ -1168,10 +1168,14 @@ function sourceMatcher(reader, { tokens, groups, mode, slop, orderedMode, getFie
     if (mode === 'or' ? !present : present !== groups.length) return false;
     if (!orderedMode) return true;
     for (const field of fields) {
-      const lists = [];
-      for (const group of groups) {
-        const positions = [];
-        for (let i = 0; i < field.length; i++) if (field[i] === group[0].term) positions.push(i);
+      // Repeated query terms share one list.
+      const lists = [], known = new Map();
+      for (const [{ term }] of groups) {
+        let positions = known.get(term);
+        if (!positions) {
+          known.set(term, positions = []);
+          for (let i = 0; i < field.length; i++) if (field[i] === term) positions.push(i);
+        }
         lists.push(positions);
       }
       if (orderedWithin(lists, mode === 'phrase' ? 0 : slop)) return true;

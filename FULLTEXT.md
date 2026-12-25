@@ -203,9 +203,9 @@ query against the returned current fields before accepting each hit. Returned
 only the current source batch and accepted top-k objects, alongside its traversal
 state. `sourceBatch` defaults to 64.
 
-Scores and `stats` come from the whole index, including rows that `fetchSources`
-withholds. Where they must not reveal anything about such rows, do not pass them
-on, or keep an index per audience.
+Scores, `stats` and the selection and order of the results depend on the whole
+index, including rows that `fetchSources` withholds. Where results must not depend
+on such rows, keep an index per audience.
 
 Request order and grouping depend on the traversal. A search may request an ID
 again when it needs another exact pass; callbacks must not depend on a particular
