@@ -304,7 +304,8 @@ traversal, conversion, and storage boundaries. Callback errors and abort reasons
 propagate; outstanding caller callbacks must settle before their operation can
 finish. A search which has begun to load the score table or the compact page
 directory of a generation into the page cache, for all later searches, also
-finishes that load first.
+finishes that load first. It checks the signal between term lookups and between
+blocks of postings, so a lookup which has begun still reads its few pages.
 
 ## Package deployment
 
