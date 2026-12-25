@@ -142,6 +142,23 @@ test('MaxScore keeps original Float64 query-order sums for skewed and repeated t
     await compare(unicode, { text, mode: 'or', weights: [3, 1], limit: 2, sourcePolicy: 'snapshot' });
 });
 
+test('MaxScore keeps exact scores and still prunes with more terms than the short sort takes', async () => {
+  const words = Array.from({ length: 90 }, (_, i) => 'word' + i), rows = [];
+  for (let at = 0; at < 160; at++) {
+    const fields = [[], []];
+    for (let word = 0; word < words.length; word++) if ((at * 7 + word * word) % (1 + word % 23) === 0)
+      for (let count = 0; count <= (at + word) % 3; count++) fields[word % 2].push(words[word]);
+    rows.push({ id: String(at).padStart(3, '0'), title: fields[0].join(' '), body: fields[1].join(' ') });
+  }
+  const data = await fixture(rows, 3); let nonEssential = 0;
+  for (const length of [16, 17, 40, 90]) for (const weights of [[1, 1], [3, 1]]) for (const limit of [1, 5]) {
+    const text = words.map((_, at) => words[(at * 37 + length) % words.length]).slice(0, length).join(' ');
+    const { actual } = await compare(data, { text, mode: 'or', weights, limit, sourcePolicy: 'snapshot' });
+    conserved(actual); if (length > 16) nonEssential += actual.stats.maxScoreNonEssentialTerms;
+  }
+  assert(nonEssential > 0);
+});
+
 test('MaxScore retains equality at prefix and partial-bound tie boundaries', async () => {
   const prefixData = await fixture([
     { id: 'z', title: 'alpha', body: '' }, { id: 'a', title: 'beta', body: '' },

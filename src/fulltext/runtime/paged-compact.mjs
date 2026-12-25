@@ -304,6 +304,12 @@ class MaxScoreState {
       this.order[at] = i;
     }
     if (length > 16) this.order.sort((a, b) => this.maxima[a] - this.maxima[b] || a - b);
+    if (length > 16) {
+      // Sums of the same terms in any two orders differ by less than this margin.
+      const margin = 1 + 2 * length * Number.EPSILON;
+      for (let at = 0, sum = 0; at < length; at++) this.prefix[at] = (sum += this.maxima[this.order[at]]) * margin;
+      return;
+    }
     for (let at = 0; at < length; at++) {
       this.nonEssential[this.order[at]] = 1;
       let sum = 0;
