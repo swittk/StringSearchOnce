@@ -241,7 +241,8 @@ Run one step at a time, and take the next one from the published snapshot. A
 step does the first of these which is worthwhile:
 
 - Merge recent segments of similar size, at most `maxMergeDocuments` rows
-  (16,384 by default). This also turns row lists into posting pages. A row is
+  (16,384 by default). This also turns row lists into posting pages, before older
+  ones can move into the base. A row is
   rewritten a logarithmic number of times.
 - Give the rows of the segments with posting pages ordinals in the base, once these
   segments exceed 1 MiB and a sixteenth of it. The base keeps its IDs in slices of
@@ -268,10 +269,12 @@ and a step it overtakes returns `superseded`. Await the running step before
 writing more when updates arrive faster than it finishes. An update of more than
 about 2,000 rows builds its posting pages directly.
 
-A `conflict` result means another writer won: reopen its reference and retry.
-Each result lists `written` streams, which are unreferenced after `conflict` or
-`superseded`, and `retired` streams, which can be deleted once searches and
-compactions on earlier snapshots finish.
+A `conflict` result means another writer won: reopen its reference and retry. A
+step can be published again there. Each result lists `retired` streams, which can
+be deleted once searches and compactions on earlier snapshots finish, and the
+streams the call has `written`, which are unreferenced after a `conflict`. When a
+step is `superseded`, also because it was published before, `written` lists its
+streams that the current snapshot does not use. Delete them like `retired` ones.
 
 Search order and eligibility match a complete rebuild. Every segment nominates
 IDs, and current names from `fetchSources` decide the rank. Cursors contain the

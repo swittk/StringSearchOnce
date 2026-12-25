@@ -74,12 +74,16 @@ export type PostingIndexWriteStats = {
 export type PostingIndexWriteResult = {
   /**
    * Retry a conflict against the reference that won. A compaction is superseded
-   * when an update already merged its segments; discard its written streams.
+   * when it was already published, or its segments were merged or moved otherwise.
    */
   status: 'published' | 'conflict' | 'superseded' | 'unchanged';
   /** The new snapshot, or this unchanged one. */
   index: PostingIndex;
-  /** Streams this call wrote; unreferenced after a conflict. */
+  /**
+   * Streams this call wrote, unreferenced after a conflict: a compaction can still
+   * be published again. When it is superseded, its streams that this snapshot does
+   * not use. As they may have been published, delete those like `retired` ones.
+   */
   written: readonly PostingIndexStream[];
   /** Streams to delete once every reader of earlier snapshots has finished. */
   retired: readonly PostingIndexStream[];
@@ -87,11 +91,12 @@ export type PostingIndexWriteResult = {
 };
 /** A finished compaction step that is not referenced by any snapshot yet. */
 export type PostingIndexCompaction = {
-  /** Recent segments as one, whose weight can be 0. */
+  /** Consecutive segments as one, whose weight can be 0. */
   readonly entry?: PostingSegmentEntry;
-  /** The older rows, prepared from the base of generation `replaces`. */
+  /** The older rows. */
   readonly base?: PostingBaseEntry;
   readonly stored?: PostingBaseReference;
+  /** Generation of the base the step was prepared with. */
   readonly replaces?: string;
   readonly written: readonly PostingIndexStream[];
   readonly stats: PostingIndexWriteStats;
@@ -111,6 +116,14 @@ type Base = { stored: PostingBaseReference; pages: PostingBase; reader: PostingR
 type Root = {
   format: 3; revision: number; kinds: readonly string[]; base?: PostingBaseReference; segments: readonly PostingSegmentEntry[];
 };
+const streamName = ({ generation, stream }: PostingIndexStream) => generation + '\n' + stream;
+/** The streams that neither the base nor the segments of a snapshot use. */
+function unusedStreams(
+  streams: readonly PostingIndexStream[], base: PostingBaseEntry | undefined, segments: readonly PostingSegmentEntry[]
+): PostingIndexStream[] {
+  const used = new Set(snapshotStreams(base, segments).map(streamName));
+  return streams.filter((stream) => !used.has(streamName(stream)));
+}
 /** Every stream of a snapshot except its root. */
 const snapshotStreams = (base: PostingBaseEntry | undefined, segments: readonly PostingSegmentEntry[]): PostingIndexStream[] =>
   [...base ? postingBaseStreams(base) : [], ...segments.map(({ generation, stream }) => ({ generation, stream }))];
@@ -120,6 +133,7 @@ class OperationStore implements PostingByteStore, PostingByteSink {
   readonly stats: PostingIndexWriteStats = {
     readCalls: 0, readBytes: 0, writeCalls: 0, writeBytes: 0, mergedDocuments: 0,
   };
+  readonly written: PostingIndexStream[] = [];
   constructor(private readonly store: PostingIndexStore, private readonly signal: AbortSignal | undefined) {}
   read(generation: string, stream: string, offset: number, length: number, target?: Uint8Array): Promise<Uint8Array> {
     this.signal?.throwIfAborted();
@@ -131,6 +145,7 @@ class OperationStore implements PostingByteStore, PostingByteSink {
     this.signal?.throwIfAborted();
     this.stats.writeCalls++;
     this.stats.writeBytes += bytes.byteLength;
+    if (!offset) this.written.push({ generation, stream });
     return this.store.write(generation, stream, offset, bytes);
   }
 }
@@ -330,7 +345,7 @@ export class PostingIndex {
     const first = this.segments[start]?.entry.first ?? revision;
     const segments = this.segments.slice(0, start);
     if (backlog || !rows.isShort) {
-      const merged = await this.merge(start, rows, generation, revision, operation);
+      const merged = await this.merge(this.segments.slice(start), rows, generation, revision, operation);
       if (merged) segments.push(merged);
     } else {
       const written = start || this.base ? rows : rows.withoutEmpty(), { shared } = this;
@@ -359,7 +374,7 @@ export class PostingIndex {
   async compact(
     { generation, sliceBytes, signal }: CompactPostingIndexOptions
   ): Promise<PostingIndexCompaction | undefined> {
-    const operation = new OperationStore(this.store, signal), { kinds, revision } = this.root, { movable, numbered } = this;
+    const operation = new OperationStore(this.store, signal), { kinds } = this.root, { movable, numbered } = this;
     const due = this.dueStart(0), pages = this.base?.pages;
     if (due === this.segments.length && (movable.length || numbered.length)) {
       const slice = this.dueSlice ?? (movable.length ? undefined : nextPostingSlice(pages!.entry, pages!.numbers, true));
@@ -369,20 +384,18 @@ export class PostingIndex {
           : rewritePostingSlice(pages!, slice, numbered, options, operation, memory);
       });
       return {
-        base, stored: await writePostingBase(base, operation), replaces: pages?.entry.generation, stats: operation.stats,
-        written: postingBaseStreams(base).filter((stream) => stream.generation === generation),
+        base, stored: await writePostingBase(base, operation), replaces: pages?.entry.generation,
+        written: operation.written, stats: operation.stats,
       };
     }
     if (!this.segments.length) return undefined;
-    // Without a due merge the oldest segment is a row list, which can move into the base only as pages.
-    const start = due === this.segments.length ? 0 : due;
-    const merged = await this.merge(start, PostingRows.none, generation, revision, operation, !start);
+    // Without a due merge the oldest segments are row lists, which can move into the base only as pages.
+    const isDue = due < this.segments.length, segments = isDue ? this.segments.slice(due) : this.leadingRows;
+    const { first } = segments[0]!.entry, { revision } = segments.at(-1)!.entry;
+    const merged = await this.merge(segments, PostingRows.none, generation, revision, operation, !isDue);
     return {
-      entry: merged?.entry ?? {
-        generation, stream: 'segment', first: this.segments[start]!.entry.first, revision, weight: 0, bytes: 0,
-      },
-      written: merged ? [{ generation, stream: 'segment' }] : [],
-      stats: operation.stats,
+      entry: merged?.entry ?? { generation, stream: 'segment', first, revision, weight: 0, bytes: 0 },
+      replaces: pages?.entry.generation, written: operation.written, stats: operation.stats,
     };
   }
 
@@ -391,26 +404,31 @@ export class PostingIndex {
     { entry, base: prepared, stored, replaces, written }: PostingIndexCompaction, { generation, signal }: PostingIndexWriteOptions
   ): Promise<PostingIndexWriteResult> {
     const operation = new OperationStore(this.store, signal), { kinds, revision: current } = this.root;
-    const superseded = { status: 'superseded', index: this, written, retired: [], stats: operation.stats } as const;
+    const { baseEntry: previous } = this, supersede = (): PostingIndexWriteResult => ({
+      status: 'superseded', index: this, written: unusedStreams(written, previous, this.segmentEntries), retired: [], stats: operation.stats,
+    });
+    // Another base may already have rows of the step, or be the step itself.
+    if (previous?.generation !== replaces) return supersede();
     if (prepared) {
-      // The segments must be those of the step, unless a backlog merge took them.
-      const { baseEntry: previous } = this, { revision } = prepared;
-      if (previous?.generation !== replaces ||
-          revision !== previous?.revision && !this.segments.some(({ entry }) => entry.revision === revision)) return superseded;
+      const { complete, revision } = prepared, has = (revision: number) => this.segments.some(({ entry }) => entry.revision === revision);
+      if (revision !== previous?.revision && !has(revision)) return supersede();
       const base = await openBase(prepared, stored!, kinds, this.store, this.options, this.shared.cache, this.base);
-      const { complete } = prepared;
+      // The base numbers the rows of each segment, unless a merge took them.
+      if (!base.pages.keptRevisions.every(has)) return supersede();
       return this.publish(base, this.segments.filter(({ entry }) => entry.revision > complete), current, generation, operation, signal);
     }
     const segments: Segment[] = [];
     let at = 0;
     for (const segment of this.segments) {
       const { first, revision } = segment.entry;
+      if (segment.entry.generation === entry!.generation) return supersede();
       if (first >= entry!.first && revision <= entry!.revision) continue;
-      if (first <= entry!.first && revision > entry!.revision) return superseded;
+      if (first <= entry!.first && revision > entry!.revision) return supersede();
       // A newer merge may repeat part of the compacted range; its rows still win.
       segments.push(segment);
       if (first < entry!.first) at = segments.length;
     }
+    if (segments.length === this.segments.length) return supersede();
     if (entry!.weight) segments.splice(at, 0, await openSegment(entry!, kinds, this.store, this.options, this.shared.cache));
     return this.publish(this.base, segments, current, generation, operation, signal);
   }
@@ -429,15 +447,28 @@ export class PostingIndex {
     return start;
   }
 
-  /** Join `rows` with every segment from `start` on, in short slices. */
+  /** The oldest segments as far as they are row lists, up to the rows of one merge. */
+  private get leadingRows(): Segment[] {
+    const leading: Segment[] = [];
+    let left = this.options.maxMergeDocuments ?? 16384;
+    for (const segment of this.segments) {
+      if (!segment.rows || leading.length && segment.entry.weight > left) break;
+      leading.push(segment);
+      left -= segment.entry.weight;
+    }
+    return leading;
+  }
+
+  /** Join `rows` with consecutive older segments, in short slices. */
   private async merge(
-    start: number, rows: PostingRows, generation: string, revision: number, operation: OperationStore, pages = false
+    segments: readonly Segment[], rows: PostingRows, generation: string, revision: number, operation: OperationStore, pages = false
   ): Promise<Segment | undefined> {
-    const entries = this.segments.slice(start).map(({ entry }) => entry);
     const { kinds } = this.root;
-    for (const { weight } of entries) operation.stats.mergedDocuments += weight;
-    const merged = this.segments.slice(start).map(({ rows, pages }) => rows ?? pages!);
-    const options = { generation, kinds, first: entries[0]?.first ?? revision, revision, dropEmpty: !start && !this.base, pages };
+    for (const { entry } of segments) operation.stats.mergedDocuments += entry.weight;
+    const merged = segments.map(({ rows, pages }) => rows ?? pages!);
+    // Nothing is older than the first segment without a base, so deletions there have no use.
+    const dropEmpty = !this.base && segments[0] === this.segments[0];
+    const options = { generation, kinds, first: segments[0]?.entry.first ?? revision, revision, dropEmpty, pages };
     const entry = await this.takeTurn((memory, pause) =>
       mergePostingSegments(merged, rows, { ...options, pause }, operation, memory));
     return entry && openSegment(entry, kinds, this.store, this.options, this.shared.cache);
@@ -471,12 +502,10 @@ export class PostingIndex {
     const reference = await writeRoot(root, generation, operation);
     signal?.throwIfAborted();
     const published = await this.store.compareExchange(this.reference, reference);
-    const written: PostingIndexStream[] = [];
-    if (segments.some(({ entry }) => entry.generation === generation)) written.push({ generation, stream: 'segment' });
-    written.push({ generation, stream: 'root' });
+    const { written } = operation;
     if (!published) return { status: 'conflict', index: this, written, retired: [], stats: operation.stats };
-    const name = ({ generation, stream }: PostingIndexStream) => generation + '\n' + stream, kept = new Set(snapshotStreams(base?.pages.entry, root.segments).map(name));
-    const retired = [{ generation: this.reference.generation, stream: 'root' }, ...snapshotStreams(this.baseEntry, this.root.segments).filter((stream) => !kept.has(name(stream)))];
+    const retired = [{ generation: this.reference.generation, stream: 'root' },
+      ...unusedStreams(snapshotStreams(this.baseEntry, this.root.segments), base?.pages.entry, root.segments)];
     for (const segment of this.segments) if (!segments.includes(segment)) segment.reader?.['releaseCache']();
     if (base !== this.base) this.base?.reader['releaseCache']();
     return {

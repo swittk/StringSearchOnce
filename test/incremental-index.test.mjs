@@ -210,6 +210,74 @@ test('a backlog merged by updates supersedes a slower compaction', async () => {
   assert.equal(state.store.current.generation, state.index.reference.generation);
 });
 
+test('a published step stays usable when it is published again', async () => {
+  const seen = new Set();
+  for (const options of [{}, { maxMergeDocuments: 400 }]) {
+    const state = await indexed(6, options, 500), { store, rows } = state, steps = [];
+    let { index } = state;
+    const others = store.streams.size - streamCount(index);
+    for (let step = 0; ; step++) {
+      const compaction = await index.compact({ generation: 'c' + step, sliceBytes: 16384 });
+      if (!compaction) break;
+      seen.add(compaction.entry ? 'segment' : index.baseEntry?.revision === compaction.base.revision ? 'slice' : 'numbers');
+      const published = await index.publishCompaction(compaction, { generation: 'r' + step });
+      assert.equal(published.status, 'published');
+      store.remove(published.retired);
+      index = published.index;
+      steps.push(compaction);
+      // Neither this step nor an earlier one may change the index or offer its streams for deletion.
+      for (const again of steps) {
+        const result = await index.publishCompaction(again, { generation: 'again' });
+        assert.equal(result.status, 'superseded');
+        assert.equal(result.index, index);
+        store.remove(result.written);
+      }
+      assert.equal(store.streams.size, others + streamCount(index));
+      await assertSameSearch(await PostingIndex.open(store.current, store), rows, 'oracle');
+    }
+    assert.equal(index.segmentEntries.length, 0);
+  }
+  assert.deepEqual([...seen].sort(), ['numbers', 'segment', 'slice']);
+});
+
+test('a merge that was overtaken by the base does not bring its segments back', async () => {
+  const state = await indexed(6, {}, 500), { store, rows } = state;
+  const stale = await state.index.compact({ generation: 'stale' });
+  assert.ok(stale.entry);
+  await state.write('deleted', [idOf(501), idOf(3001)], null);
+  const { retired, index: next } = await state.index.publishCompaction(await state.index.compact({ generation: 'merged' }), { generation: 'm' });
+  store.remove(retired);
+  let index = next;
+  do {
+    const step = await index.compact({ generation: 'c' + index.reference.generation });
+    index = (await index.publishCompaction(step, { generation: 'r' + index.reference.generation })).index;
+    const result = await index.publishCompaction(stale, { generation: 'late' });
+    assert.equal(result.status, 'superseded');
+    assert.deepEqual(result.written, stale.written);
+  } while (index.segmentEntries.length);
+  await assertSameSearch(await PostingIndex.open(store.current, store), rows, 'oracle');
+});
+
+test('a short list below a large segment is converted without merging both', async () => {
+  const rows = new Map(), store = new MemoryPostingStore();
+  let { index } = await PostingIndex.create({ generation: 'g0', kinds }, store, { maxMergeDocuments: 400 });
+  for (const [generation, count] of [['g1', 1], ['g2', 3000]]) {
+    const ids = Array.from({ length: count }, (_, number) => idOf(number));
+    for (const id of ids) rows.set(id, title(generation + ' alpha ' + id));
+    index = (await index.update(ids.map((id) => ({ id, names: rows.get(id) })), { generation })).index;
+  }
+  assert.deepEqual(index.segmentEntries.map(({ weight }) => weight), [1, 3000]);
+  const step = await index.compact({ generation: 'c' });
+  assert.equal(step.stats.mergedDocuments, 1);
+  assert.deepEqual([step.entry.first, step.entry.revision], [1, 1]);
+  index = (await index.publishCompaction(step, { generation: 'r' })).index;
+  assert.deepEqual(index.segmentEntries.map(({ weight }) => weight), [1, 3000]);
+  await assertSameSearch(index, rows, 'oracle');
+  index = await compactAll(index, store);
+  assert.deepEqual(index.baseEntry.ids.map(({ entry }) => entry.weight), [3000]);
+  await assertSameSearch(index, rows, 'oracle');
+});
+
 test('an update merges the backlog when compaction never runs', async () => {
   const state = await indexed(60, {}, 700);
   assert.ok(state.index.segmentEntries.length < 12);
