@@ -529,7 +529,10 @@ Each step of `compact` brings one part up to date and is published on its own:
 if (current.compactionDue) {
   const step = await current.compact({ generation: 'c7', scratchDirectory }, store);
   // Updates may be published here. `latest` is the snapshot after them.
-  if (step) await latest.publishCompaction(step, { generation: 'r7' }, store);
+  if (step) {
+    const { status, reference } = await latest.publishCompaction(step, { generation: 'r7' }, store);
+    if (status === 'published') current = await latest.reopen(reference);
+  }
 }
 ```
 
@@ -559,10 +562,11 @@ its memory is returned at the end. The thread calls the given storage through th
 calling thread. Another process can also run a step, because the result is plain
 JSON data to publish from the process which updates the index. Keep the objects of
 its snapshot until then. Only one step can be prepared at a time: when another was
-published first, or the step itself was, publication returns `superseded`. Its
-`retiredStreams` are then the streams of the step which the current snapshot does not
-use, to be removed under the same rule. After a `conflict`, open the published head and publish the same step
-there with a new generation.
+published first, or the step itself was, publication returns `superseded`. So does a
+snapshot without the updates the step has taken in, such as that of an update which
+lost a conflict. The `retiredStreams` are then the streams of the step which the
+snapshot does not use, to be removed under the same rule. After a `conflict`, open
+the published head and publish the same step there with a new generation.
 
 `FullTextReader.compact()` merges complete generations. It reads stored identities,
 lengths and postings through the ordinary byte adapter. It does not fetch or

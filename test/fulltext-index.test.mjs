@@ -14,6 +14,7 @@ import { runInNewContext } from 'node:vm';
 import { FullTextIndex, FullTextReader, buildFullTextIndex, createFullTextAnalyzer } from '../dist/fulltext.js';
 import { baseStreams, SliceReader } from '../src/fulltext/runtime/extents.mjs';
 import { ShortLists } from '../src/fulltext/runtime/packet.mjs';
+import { SharedModel } from '../src/fulltext/runtime/packet-model.mjs';
 import { PageCache } from '../src/fulltext/runtime/query-pages.mjs';
 import { newStats } from '../src/fulltext/runtime/paged-compact.mjs';
 import { openPackedDocumentLengths } from '../src/fulltext/runtime/resident-packed-document-lengths.mjs';
@@ -760,6 +761,57 @@ test('a snapshot reopened from another successor has only its own deletions', as
     const index = await (await open(t, reference, bytes)).reopen(target.reference);
     await verify(t, parent, index, target.live, analyzer, bytes);
   }
+  // A compaction step of one successor does not fit the other, although both have the same base.
+  const sides = await Promise.all([lefts[1], rights[1]].map(async side => ({ ...side, index: await open(t, side.reference, bytes) })));
+  let refused = 0;
+  for (let round = 0; round < 40; round++) {
+    const steps = [];
+    for (const side of sides) steps.push(await side.index.compact(options(parent), bytes));
+    if (!steps.some(Boolean)) break;
+    for (const [i, side] of sides.entries()) {
+      bytes.head = side.index.reference;
+      const other = steps[1 - i];
+      if (other && !other.next) {
+        const result = await side.index.publishCompaction(other, options(parent), bytes);
+        assert.equal(result.status, 'superseded'); assert.equal(bytes.head, side.index.reference); refused++;
+      }
+      if (!steps[i]) continue;
+      const result = await side.index.publishCompaction(steps[i], options(parent), bytes);
+      assert.equal(result.status, 'published');
+      side.index = await side.index.reopen(result.reference);
+    }
+  }
+  assert(refused > 1);
+  for (const { index, live } of sides) await verify(t, parent, index, live, analyzer, bytes);
+});
+
+test('reopening an index that was created again uses its own analyzer', async t => {
+  const parent = await directory(t), bytes = store(), rows = new Map([['a', { id: 'a', fields: ['alpha-beta', 'gamma'] }]]);
+  const create = async kind => {
+    const analyzer = createFullTextAnalyzer(kind);
+    bytes.head = null;
+    return (await FullTextIndex.create(input(rows.values()), { ...options(parent), getId, getFields, analyzer }, bytes)).reference;
+  };
+  const words = await create('intl-word'), other = await create('character-bigram');
+  for (const [from, to] of [[words, other], [other, words]]) {
+    const expected = await open(t, to, bytes), index = await (await open(t, from, bytes)).reopen(to);
+    for (const text of ['alpha', 'alpha-beta', 'pha', 'gamma'])
+      assert.deepEqual(ranks(await index.search(request(rows, { text }))), ranks(await expected.search(request(rows, { text }))));
+  }
+});
+
+test('a table read before the cache was cleared is not kept in it', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const rows = Array.from({ length: 3000 }, (_, i) => ({ id: 'row-' + i, fields: ['alpha '.repeat(1 + i % 5), 'beta' + i % 700 + ' gamma'] }));
+  const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields, analyzer }, bytes);
+  const { model } = created.manifest.base.slices[0].slice, cache = new PageCache(1 << 20), stats = newStats();
+  const shared = new SharedModel(bytes, cache, model);
+  const pending = shared.band(0, stats);
+  cache.clear();
+  const table = await pending;
+  assert.equal(cache.retained, 0);
+  assert.deepEqual(await shared.band(0, stats), table);
+  assert(cache.retained > 0);
 });
 
 test('an invalid merge width fails before an update writes anything', async t => {

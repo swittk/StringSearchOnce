@@ -114,7 +114,11 @@ export class SharedModel {
     if (hit) { stats.cacheHits++; return hit; }
     const bands = cache.get(this.scope + ':bands');
     if (bands) { stats.cacheHits++; return this.keep(key, expandBand(bands, number)); }
-    return this.load(stats).then(raw => this.keep(key, expandBand(raw.subarray(raw.length - BAND_BYTES), number)));
+    const { epoch } = cache;
+    return this.load(stats).then(raw => {
+      const table = expandBand(raw.subarray(raw.length - BAND_BYTES), number);
+      return epoch === cache.epoch ? this.keep(key, table) : table;
+    });
   }
   keep(key, table) { return this.cache.admitDirectory(key, table) ?? table; }
   async load(stats) {

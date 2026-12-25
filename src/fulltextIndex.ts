@@ -146,6 +146,8 @@ export type CompactFullTextIndexOptions = Pick<
 export type FullTextIndexCompaction = Readonly<{
   /** The base it changes. */
   replaces: string;
+  /** What was scheduled, unless this only schedules a step. */
+  seal?: string;
   /** Schedules a step of a caller who does not wait until one is due. */
   next?: FullTextIndexStep;
   slices?: Readonly<{ at: number; count: number; written: readonly FullTextIndexSliceEntry[] }>;
@@ -185,6 +187,13 @@ function writeStats(): FullTextIndexWriteStats {
     segmentWriteCalls: 0, segmentWriteBytes: 0, catalogReadCalls: 0, catalogReadBytes: 0,
     catalogWriteCalls: 0, catalogWriteBytes: 0, retiredCatalogBytes: 0,
     rootWriteCalls: 0, rootWriteBytes: 0, publicationReferenceBytes: 0 };
+}
+const sameAnalyzer = (a: FullTextAnalyzer, b: FullTextAnalyzer) =>
+  (Object.keys(b) as (keyof FullTextAnalyzer)[]).every(key => a[key] === b[key]);
+/** The scheduled step and the runs which it moves into the base. Updates leave both as they are. */
+function sealOf({ next, segments }: FullTextIndexManifest): string | undefined {
+  return next && JSON.stringify([next.revision, next.slice, next.pending,
+    segments.filter(({ revision }) => revision <= next.revision).map(({ manifest }) => manifest.generation)]);
 }
 /** The streams that a base does not use. */
 function unusedStreams(streams: readonly FullTextIndexStream[], base: FullTextIndexBase): FullTextIndexStream[] {
@@ -447,9 +456,9 @@ export class FullTextIndex {
     if (state.generation !== reference.generation || state.format !== FORMAT)
       throw new Error('Full-text snapshot identity differs');
     const root = await resolveWire(state, store, previous, signal);
-    // One corpus has one compiled tokenizer, including after reopening.
-    const reader = await IndexReader.open(root, store,
-      { pageCacheBytes, analyzer: previous?.manifest.base.analyzer ?? root.base.analyzer, signal }, previous?.reader);
+    // One corpus has one compiled tokenizer, including after reopening. Another index can have a different one.
+    const known = previous?.manifest.base.analyzer, analyzer = known && sameAnalyzer(known, root.base.analyzer) ? known : root.base.analyzer;
+    const reader = await IndexReader.open(root, store, { pageCacheBytes, analyzer, signal }, previous?.reader);
     return new FullTextIndex(reference, root, store, reader, pageCacheBytes);
   }
 
@@ -554,7 +563,7 @@ export class FullTextIndex {
     const written: FullTextIndexStream[] = [];
     const { stats: fold, ...step } = await compactBase(root, this.store, options, segmentSink(sink, stats, written));
     stats.fold = fold;
-    return { replaces, ...step, written, stats };
+    return { replaces, seal: sealOf(root), ...step, written, stats };
   }
 
   /** Make a compaction step part of the index, together with the updates since. */
@@ -563,7 +572,7 @@ export class FullTextIndex {
     store: FullTextIndexStore,
   ): Promise<FullTextIndexWriteResult> {
     const root = this.manifest, { generation } = options, stats = writeStats();
-    if (root.base.generation !== step.replaces || step.next && root.next) return {
+    if (root.base.generation !== step.replaces || (step.next ? root.next : step.seal !== sealOf(root))) return {
       status: 'superseded', reference: this.reference, manifest: root,
       writtenCatalog: [], retiredCatalog: [], retiredStreams: unusedStreams(step.written, root.base), stats,
     };
