@@ -1099,7 +1099,8 @@ async function openCursors(reader, tokens, { groups, cursors, slots, byTerm, cor
           else useCorpusStatistics(cursor, corpus, liveDf);
         }
         if (profile) cursor.profile = profile;
-        if (limit !== 0) await cursor.initialize(); cursors.push(cursor);
+        if (limit !== 0) await cursor.initialize();
+        check(); cursors.push(cursor);
       }
       if (byTerm) byTerm.set(token, cursor);
     }

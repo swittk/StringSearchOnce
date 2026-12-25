@@ -416,9 +416,8 @@ whether the unpublished bytes can be removed.
 ### Snapshot formats and storage
 
 Treat `index-manifest.json` as opaque. Every root has format
-`fulltext-index-v6`. Creating an index or publishing a compaction step writes a
-self-contained JSON root. An update writes 0xfe followed by raw DEFLATE of the
-JSON, with the fixed UTF-8 schema dictionary in `snapshot-wire.mjs`. No root
+`fulltext-index-v6`. It is 0xfe followed by raw DEFLATE of the JSON,
+with the fixed UTF-8 schema dictionary in `raw-deflate.mjs`. No root
 depends on an older generation for decompression. The root of an update pins a
 shared base descriptor by generation, catalog stream number, length and SHA-256.
 Creation and each compaction step write this descriptor. A cold open verifies it,

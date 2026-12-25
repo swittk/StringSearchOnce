@@ -685,12 +685,10 @@ test('snapshot roots decode independently of prior generations', () => {
   const json = Buffer.from(JSON.stringify({ format: 'fulltext-index-v6', generation: 'ก😀', totalTokens: 987654,
     ordinals: 2048, catalog: { generation: 'other', id: 7, bytes: 123, height: 0 } }));
   const wire = encodeRoot(json);
-  for (const bytes of [json, wire]) {
-    const padded = Buffer.concat([Buffer.from([13]), bytes, Buffer.from([99])]);
-    const view = new Uint8Array(padded.buffer, padded.byteOffset + 1, bytes.length);
-    assert.deepEqual(decodeRoot(view), json);
-    assert.deepEqual(Buffer.from(view), bytes);
-  }
+  const padded = Buffer.concat([Buffer.from([13]), wire, Buffer.from([99])]);
+  const view = new Uint8Array(padded.buffer, padded.byteOffset + 1, wire.length);
+  assert.deepEqual(decodeRoot(view), json);
+  assert.deepEqual(Buffer.from(view), wire);
 });
 
 test('version columns restore exact sorted keys, flags and revision bits', () => {
@@ -1111,4 +1109,37 @@ test('an update reports its own failure when its scratch files cannot be removed
     bytes.failure = new Error('store is full'); bytes.fail = (_, stream) => stream === 'postings.heads';
     await assert.rejects(update(), error => error === bytes.failure);
   } finally { replace(remove); }
+});
+
+test('an index can be created from regular IDs in any order', async t => {
+  const parent = await directory(t), bytes = store(), count = 10000;
+  // Numbers of different widths are not in byte order either.
+  for (const number of [i => count - i, i => i]) {
+    const rows = Array.from({ length: count }, (_, i) => ({ id: 'x' + number(i), fields: ['alpha', i % 100 ? 'beta' : 'gamma'] }));
+    const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields }, bytes);
+    const { results } = await (await open(t, created.reference, bytes)).search(request(new Map(rows.map(row => [row.id, row])), { text: 'gamma', limit: 200 }));
+    assert.deepEqual(results.map(({ object }) => object.id), rows.filter((_, i) => i % 100 === 0).map(({ id }) => id).sort());
+  }
+});
+
+test('a compaction step stops after the read of identities during which it was cancelled', async t => {
+  const parent = await directory(t), bytes = store(), { read } = bytes;
+  const rows = Array.from({ length: 3000 }, (_, i) => ({ id: hash(String(i)), fields: ['alpha', 'beta'] }));
+  const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields }, bytes);
+  let index = await open(t, created.reference, bytes);
+  const written = await index.update(rows.slice(0, 1000).map(({ id, fields }) => ({ id, before: fields, after: ['alpha', 'gamma'] })), options(parent), bytes);
+  index = await index.reopen(written.reference);
+  index = await index.reopen((await index.publishCompaction(await index.compact(options(parent), bytes), options(parent), bytes)).reference);
+  assert.equal(index.manifest.next.slice, undefined);
+  for (const name of ['document-identities.offsets', 'document-identities.pages']) {
+    const controller = new AbortController(), reason = new Error('stop');
+    let after = 0;
+    bytes.read = function(generation, stream, offset, length) {
+      if (controller.signal.aborted) after++;
+      if (stream === name) controller.abort(reason);
+      return read.call(this, generation, stream, offset, length);
+    };
+    await assert.rejects(index.compact({ ...options(parent), signal: controller.signal }, bytes), error => error === reason);
+    assert.equal(after, 0, name);
+  }
 });

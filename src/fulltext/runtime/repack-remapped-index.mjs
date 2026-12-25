@@ -159,7 +159,7 @@ export async function writeLengths({ documents, length: lengthOf, files, budget,
  * All source and final files stay inside the public builder's private scratch
  * child; the public asynchronous sink is reached only after this owner closes. */
 export async function repackRemappedIndex({ source, sourceManifestSha256, inputDirectory,
-  outputDirectory, workspaceDirectory, limits, reorderingBytes, persistDocumentLengths,
+  outputDirectory, workspaceDirectory, limits, reorderingBytes, persistDocumentLengths, sortIds,
   compressPositions, check, packetMode = false }) {
   const budget = new ReorderingBudget(reorderingBytes);
   let inputs, sourceReader, mirror, ordering, termRows, positionWriter, spool, files, positionStore;
@@ -207,7 +207,7 @@ export async function repackRemappedIndex({ source, sourceManifestSha256, inputD
         postings, limits, budget, check, nativeMetadata: { source, proof } });
       spool.close(); spool = undefined;
     }
-    const documents = await writeRemappedDocuments({ mirror, permutation, files, budget, check });
+    const documents = await writeRemappedDocuments({ mirror, permutation, files, budget, check, sortIds });
     const documentLengths = await writeLengths({ documents: source.documents,
       length: ordinal => mirror.lengths[permutation.newToOld[ordinal]], files, budget, persistDocumentLengths, check });
     const logicalPositions = files.pin('postings.positions');

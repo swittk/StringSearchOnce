@@ -25,6 +25,6 @@ export function encodeRoot(json) {
   return Buffer.concat([Buffer.from([254]), deflate(json, { level: 1, dictionary })]);
 }
 export function decodeRoot(bytes) {
-  if (bytes[0] === 254) return inflate(bytes.subarray(1), { dictionary });
-  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes[0] !== 254) throw new Error('Unknown full-text snapshot root');
+  return inflate(bytes.subarray(1), { dictionary });
 }

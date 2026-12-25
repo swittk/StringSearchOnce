@@ -541,6 +541,24 @@ test('shortlist cleanup failure propagates before validation and never starts fa
   } finally { reader.clear(); documentLengths.close(); lengths.close(); store.close(); }
 });
 
+test('a search cancelled while it opens a term looks no further one up', async () => {
+  const data = await standardFixture(), store = memoryStore(data.files), cache = new PageCache(MIB);
+  const documentLengths = createPackedDocumentLengthOwner({ store, cache, documents: data.rows.length, pin: data.manifest.layout.remappedDocuments.lengths.file });
+  const reader = new RemappedDocumentTextReader(data.manifest.source, store, { compactManifest: data.manifest.layout, cache, documentLengths });
+  const controller = new AbortController(), reason = new Error('stop'), { term, createCursor } = reader;
+  let lookups = 0;
+  reader.term = (...values) => { lookups++; return term.apply(reader, values); };
+  reader.createCursor = (...values) => {
+    const cursor = createCursor.apply(reader, values), { initialize } = cursor;
+    cursor.initialize = async () => { await initialize.call(cursor); controller.abort(reason); };
+    return cursor;
+  };
+  try {
+    await rejectsSame(reader.search({ text: 'alpha beta context', signal: controller.signal, fetchSources: () => assert.fail() }), reason);
+    assert.equal(lookups, 1);
+  } finally { reader.clear(); documentLengths.close(); store.close(); }
+});
+
 test('wide proximity reads source words once, however often a term repeats', async () => {
   const words = 40, data = await fixture([{ id: 'one', title: 'other', body: 'alpha '.repeat(words) }]);
   const store = memoryStore(data.files), cache = new PageCache(MIB);

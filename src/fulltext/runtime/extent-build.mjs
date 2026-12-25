@@ -42,6 +42,7 @@ async function readStream(store, generation, stream, bytes, check) {
     check();
     readBuffer(await store.read(generation, stream, at, Math.min(SPAN, bytes - at))).copy(all, at);
   }
+  check();
   return all;
 }
 
@@ -171,12 +172,14 @@ async function* readIdentities(store, { generation, stored }, check) {
     if (slot === slots.length) {
       const at = REMAPPED_HEADER_BYTES + first / REMAPPED_GROUP_ROWS * 16;
       slots = readBuffer(await store.read(generation, REMAPPED_DOCUMENT_FILES[0], at, Math.min(65536, stored.directory.bytes - at))); slot = 0;
+      check();
     }
     const offset = Number(slots.readBigUInt64LE(slot)), size = slots.readUInt32LE(slot + 8), raw = slots.readUInt32LE(slot + 12);
     if (offset < from || offset + size > from + bytes.length) {
       from = offset;
       bytes = readBuffer(await store.read(generation, REMAPPED_DOCUMENT_FILES[1], from,
         Math.max(size, Math.min(SPAN, stored.payload.bytes - from))));
+      check();
     }
     visitPage(bytes.subarray(offset - from, offset - from + size), first, Math.min(REMAPPED_GROUP_ROWS, rows - first), raw,
       (identity, length) => block.add(identity, 0, length));

@@ -75,7 +75,7 @@ export async function buildFullTextIndexRuntime(input, options, output) {
 export async function finishFullTextIndex(built, options, output, owned, check) {
   const { generation, scoreDictionaryBytes = 64 * 1024 * 1024,
     persistDocumentLengths = false, compressPositions = false,
-    reorderingBytes = DEFAULT_REORDERING_BYTES } = options;
+    reorderingBytes = DEFAULT_REORDERING_BYTES, sortIds } = options;
   const pagedDirectory = join(owned, 'paged'), finalDirectory = join(owned, 'final');
   const source = built.manifest, sourceManifestBytes = jsonBytes(source), sourcePin = pin(sourceManifestBytes);
   const dictionaryWorkspace = scoreDictionaryWorkspace(source.blocks);
@@ -87,7 +87,7 @@ export async function finishFullTextIndex(built, options, output, owned, check) 
       allowLiteralFallback: true } };
   const converted = await repackRemappedIndex({ source, sourceManifestSha256: sourcePin.sha256,
     inputDirectory: pagedDirectory, outputDirectory: finalDirectory, workspaceDirectory: owned,
-    limits, reorderingBytes, persistDocumentLengths, compressPositions, check, packetMode: true });
+    limits, reorderingBytes, persistDocumentLengths, sortIds, compressPositions, check, packetMode: true });
   await rm(pagedDirectory, { recursive: true }); check();
   await upload(finalDirectory, converted.names, converted.files, generation, output, check);
   return { generation, source, layout: converted.manifest };

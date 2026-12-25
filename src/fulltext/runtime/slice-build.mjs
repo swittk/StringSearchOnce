@@ -275,7 +275,7 @@ export function createBaseRuntime(input, options, output) {
     const files = new Map();
     let whole, lengths;
     try {
-      whole = await buildFullTextIndexRuntime(input, { ...options, generation, scratchDirectory: owned }, {
+      whole = await buildFullTextIndexRuntime(input, { ...options, generation, scratchDirectory: owned, sortIds: true }, {
         async write(_, stream, offset, bytes) {
           if (!files.has(stream)) files.set(stream, openSync(join(directory, stream), 'w'));
           writeAll(files.get(stream), readBuffer(bytes), offset);

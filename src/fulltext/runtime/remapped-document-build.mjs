@@ -49,8 +49,9 @@ async function sortIdentities({ identities, offsets }, budget, check) {
  * mirror then reads its identities in byte order, and the permutation reads the
  * identity row of each ordinal, both in chunks of complete groups.
  * files.write consumes a borrowed immutable range synchronously, as the native
- * reordering sink does. The caller owns the existing mirror and permutation. */
-export async function writeRemappedDocuments({ mirror, permutation, files, budget, check }) {
+ * reordering sink does. The caller owns the existing mirror and permutation.
+ * `sortIds` stores the identities in byte order even if a graph fits another. */
+export async function writeRemappedDocuments({ mirror, permutation, files, budget, check, sortIds = false }) {
   const { newToOld, oldToNew, documents = newToOld.length } = permutation;
   const whole = ({ identities, offsets }) => ({ chunks: () => [{ first: 0, identities, offsets }], rows: offsets.length - 1, bytes: identities.length });
   let ids = oldToNew ? whole(mirror) : mirror;
@@ -59,9 +60,10 @@ export async function writeRemappedDocuments({ mirror, permutation, files, budge
     mirror.lengths.length === documents && rows === documents &&
     mirror.offsets[0] === 0 && mirror.offsets[rows] === identityBytes),
     'source dimensions differ');
-  let graph = await identityGraph(ids, budget, check);
+  let graph = sortIds ? undefined : await identityGraph(ids, budget, check);
   const sorted = graph || !oldToNew ? undefined : await sortIdentities(mirror, budget, check);
-  if (sorted) { ids = whole(sorted); graph = await identityGraph(ids, budget, check); }
+  if (sorted) ids = whole(sorted);
+  if (sorted || sortIds) graph = await identityGraph(ids, budget, check);
   const version = graph ? 2 : 1;
   for (let kind = 0; kind < REMAPPED_DOCUMENT_FILES.length; kind++)
     files.write(REMAPPED_DOCUMENT_FILES[kind], remappedFileHeader(kind, documents, identityBytes, version, rows));
