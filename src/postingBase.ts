@@ -373,13 +373,36 @@ export type PostingFoldOptions = {
   pause: () => Promise<void>;
 };
 
-/** An inserted row and the row of its slice which it precedes. */
-type InsertedRow = { row: number; id: Uint8Array };
+/** The IDs of inserted rows in ascending order, each with the row of its slice which it precedes. A large update adds many. */
+class InsertedRows {
+  length = 0;
+  rows = new Uint32Array(1024);
+  /** Where each ID ends in `bytes`. */
+  ends = new Uint32Array(1024);
+  bytes = new Uint8Array(16384);
+  start(index: number): number { return index ? this.ends[index - 1]! : 0; }
+  add(row: number, bytes: ArrayLike<number>, from: number, to: number): void {
+    const { length } = this;
+    let at = this.start(length);
+    if (length === this.rows.length) {
+      const { rows, ends } = this;
+      (this.rows = new Uint32Array(2 * length)).set(rows);
+      (this.ends = new Uint32Array(2 * length)).set(ends);
+    }
+    if (at + to - from > this.bytes.length) {
+      const { bytes } = this;
+      (this.bytes = new Uint8Array(2 * bytes.length)).set(bytes);
+    }
+    while (from < to) this.bytes[at++] = bytes[from++]!;
+    this.rows[length] = row;
+    this.ends[this.length++] = at;
+  }
+}
 
 /**
  * Give the rows of the next `segments` ordinals in the base. Only the slices of
- * IDs that gain or lose rows are rewritten. Without a base there is nothing to
- * return when no row is left.
+ * IDs that gain or lose rows are rewritten. There is nothing to return when no
+ * row is left.
  */
 export async function numberPostingSegments(
   base: PostingBase | undefined, segments: readonly PostingPageSegment[],
@@ -405,7 +428,7 @@ export async function numberPostingSegments(
     if (isHere()) {
       memory.rewind(kept);
       let old = entry && new PageInput(base!.ids[slice]!, memory), row = 0;
-      const removed: number[] = [], inserted: InsertedRow[] = [];
+      const removed: number[] = [], inserted = new InsertedRows();
       if (old) await old.advanceId();
       for (; isHere(); change = newestChange()) {
         const input = inputs[change]!;
@@ -424,7 +447,7 @@ export async function numberPostingSegments(
             map.add(ordinal + 1, --shift);
           } else ordinals[change]![positions[change]!] = ordinal + shift;
         } else if (!input.empty) {
-          inserted.push({ row, id: Uint8Array.from({ length: input.idEnd - input.idStart }, (_, at) => input.idBytes[input.idStart + at]!) });
+          inserted.add(row, input.idBytes, input.idStart, input.idEnd);
           ordinals[change]![positions[change]!] = ordinal + shift++;
           // Rows after the last one change no ordinal.
           if (ordinal < total) map.add(ordinal, shift);
@@ -455,7 +478,8 @@ export async function numberPostingSegments(
         await writer.end(entry?.first ?? '');
         let nextInserted = 0, nextRemoved = 0;
         for (let row = 0; row <= documents; row++) {
-          for (; inserted[nextInserted]?.row === row; nextInserted++) await add(inserted[nextInserted]!.id, 0, inserted[nextInserted]!.id.length);
+          for (; nextInserted < inserted.length && inserted.rows[nextInserted] === row; nextInserted++)
+            await add(inserted.bytes, inserted.start(nextInserted), inserted.ends[nextInserted]!);
           if (row === documents) break;
           const pending = old!.advanceId();
           if (pending) await pending;
@@ -468,7 +492,7 @@ export async function numberPostingSegments(
     } else if (entry) ids.push(entry);
     start += documents;
   }
-  if (!ids.length && !previous?.slices.length) return undefined;
+  if (!ids.length) return undefined;
   if (ids[0]?.first) ids[0] = { ...ids[0], first: '' };
   const { revision } = segments.at(-1)!.entry, step = map.finish(), renumbered = step.starts.length > 0;
   const maps = new Map<number, OrdinalMap>(), moved = new Map<number, Uint32Array>();

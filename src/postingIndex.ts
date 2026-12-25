@@ -387,9 +387,9 @@ export class PostingIndex {
     { generation, sliceBytes, signal }: CompactPostingIndexOptions
   ): Promise<PostingIndexCompaction | undefined> {
     const operation = new OperationStore(this.store, signal), { kinds } = this.root, { movable, numbered } = this;
-    const due = this.dueStart(0), pages = this.base?.pages;
-    if (due === this.segments.length && (movable.length || numbered.length)) {
-      const slice = this.dueSlice ?? (movable.length ? undefined : nextPostingSlice(pages!.entry, pages!.numbers, true));
+    const due = this.dueStart(0), pages = this.base?.pages, { dueSlice } = this;
+    if (due === this.segments.length && (movable.length || numbered.length || dueSlice !== undefined)) {
+      const slice = dueSlice ?? (movable.length ? undefined : nextPostingSlice(pages!.entry, pages!.numbers, true));
       const replaces = pages?.entry.generation;
       const base = await this.takeTurn((memory, pause) => {
         const options = { generation, kinds, sliceBytes, pause };
@@ -397,8 +397,8 @@ export class PostingIndex {
           : rewritePostingSlice(pages!, slice, numbered, options, operation, memory);
       });
       if (!base) {
-        const { first } = movable[0]!.entry, { revision } = movable.at(-1)!.entry;
-        return { entry: emptyEntry(generation, first, revision), replaces, written: operation.written, stats: operation.stats };
+        // No row is left, so that nothing replaces the base and all segments up to these.
+        return { entry: emptyEntry(generation, 0, movable.at(-1)!.entry.revision), replaces, written: operation.written, stats: operation.stats };
       }
       return {
         base, stored: await writePostingBase(base, operation), replaces,
@@ -447,7 +447,7 @@ export class PostingIndex {
     }
     if (segments.length === this.segments.length) return supersede();
     if (entry!.weight) segments.splice(at, 0, await openSegment(entry!, kinds, this.store, this.options, this.shared.cache));
-    return this.publish(this.base, segments, current, generation, operation, signal);
+    return this.publish(entry!.first ? this.base : undefined, segments, current, generation, operation, signal);
   }
 
   /** The oldest segment without ordinals smaller than twice everything after it, once that exceeds a row list. */

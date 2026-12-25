@@ -13,6 +13,8 @@ import {
 import { RunReader } from './delta.mjs';
 
 const LOAD_BYTES = 1024 * 1024;
+/** Charged once for the lengths in memory, besides their files. */
+const LENGTHS_RESERVE = 256;
 
 /** One extent: its identities, and its lengths if there is room for them. */
 class ExtentReader {
@@ -183,7 +185,7 @@ export class IndexReader extends CompactTextReader {
       base.extents.every(({ generation }) => known.has(generation));
     let cache = previous?.bytes.cache, extents = previous?.bytes.extents;
     if (!same) {
-      let size = 256;
+      let size = LENGTHS_RESERVE;
       for (const { stored } of base.extents) size += stored.lengths.file.bytes;
       const dense = size <= pageCacheBytes;
       cache = new PageCache(pageCacheBytes - (dense ? size : 0)); extents = [];
@@ -198,7 +200,10 @@ export class IndexReader extends CompactTextReader {
       signal?.throwIfAborted();
     }
     const held = new Map(same ? previous.runs.map(reader => [reader.run.generation, reader]) : []), runs = [];
-    for (const { manifest } of segments) runs.push(held.get(manifest.generation) ?? await new RunReader(manifest, store, cache).open(stats));
+    for (const { manifest } of segments) {
+      runs.push(held.get(manifest.generation) ?? await new RunReader(manifest, store, cache).open(stats));
+      signal?.throwIfAborted();
+    }
     // An ordinal stays dead, so a later snapshot only adds those of its new runs. Another
     // successor of an earlier snapshot can lack some, and then needs a set of its own.
     const removals = runs.filter((run, i) => segments[i].revision > base.revision && run.removed.length), before = previous?.removals;
@@ -238,6 +243,7 @@ export class IndexReader extends CompactTextReader {
   createMetadata() {}
   get retained() {
     let size = this.bytes.cache.retained;
+    if (this.denseLengths && this.bytes.extents.length) size += LENGTHS_RESERVE;
     if (this.denseLengths) for (const { extent } of this.bytes.extents) size += extent.stored.lengths.file.bytes;
     return size;
   }

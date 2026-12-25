@@ -1,7 +1,7 @@
 import {
   encodeRoot, decodeRoot, deflate, inflate, RunBatch, runScope, writeRun, RunParts, compileBatchAnalyzer,
   baseStreams, sliceBytes, alignOrdinal, extentsEnd, EXTENT_GROUP, IndexReader, versionKey, cacheKey,
-  readVersions, changeVersions, type CatalogRef, type CatalogRoot, type VersionChange,
+  readVersions, changeVersions, versionReferences, type CatalogRef, type CatalogRoot, type VersionChange,
 } from './fulltext/runtime/public-reader.mjs';
 import { addStats, readPages } from './fulltextInternal';
 import { createHash } from 'node:crypto';
@@ -462,6 +462,15 @@ export class FullTextIndex {
     return new FullTextIndex(reference, root, store, reader, pageCacheBytes);
   }
 
+  /** Every stream of the snapshot. It reads only the inner pages of the version tree. */
+  async streams(signal?: AbortSignal): Promise<FullTextIndexStream[]> {
+    const { anchor, base, segments, catalog } = this.manifest, objects: CatalogRef[] = [anchor, ...base.tables];
+    for await (const ref of versionReferences(this.store, catalog, () => checkSignal(signal))) objects.push(ref);
+    return [{ generation: this.reference.generation, stream: ROOT_STREAM },
+      ...objects.map(({ generation, id }) => ({ generation, stream: 'catalog-' + id })),
+      ...segments.map(({ manifest }) => runStream(manifest)), ...baseStreams(base)];
+  }
+
   clear(): void { this.reader.clear(); }
   cacheUsage(): { bytes: number; limit: number } { return { bytes: this.reader.retained, limit: this.pageCacheBytes }; }
 
@@ -490,6 +499,8 @@ export class FullTextIndex {
       status: 'unchanged', reference: this.reference, manifest: root,
       writtenCatalog: [], retiredCatalog: [], retiredStreams: [], stats,
     };
+    if (root.ordinals + effective.filter(({ after }) => after).length > 0xffffffff)
+      throw new Error('No ordinals are left for new documents. Create the index again');
     const { generation } = options, catalogStore = this.catalogStore(stats);
     const versionKeys = effective.map(change => versionKey(change.id));
     const oldVersions = await readVersions(catalogStore, root.catalog, versionKeys); check();

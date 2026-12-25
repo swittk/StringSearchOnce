@@ -103,7 +103,10 @@ export async function writePackets({reader, termRows, permutation, mirror, lengt
           if (pass) maximum = Math.max(maximum, value);
           if ((i & 31) === 31) { await nextTurn(); check(); }
         }
-        if (!pass && !termRows && df > 256) witnesses.push(encoder.top.term, encoder.top.words[0]);
+        if (!pass && !termRows && df > 256) {
+          budget.grow('packet-workspace', 16);
+          witnesses.push(encoder.top.term, encoder.top.words[0]);
+        }
         if (pass && !Object.is(maximum, originalMaximum)) throw Error('Mapped term maximum differs');
         if ((ordinal & 255) === 255) { await nextTurn(); check(); }
       });

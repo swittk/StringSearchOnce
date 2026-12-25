@@ -112,7 +112,10 @@ const streamCount = ({ segmentEntries, baseEntry }) =>
 async function compactAll(index, store, options, after = () => {}) {
   for (let step = 0; ; step++) {
     const name = index.reference.generation + '.' + step, compaction = await index.compact({ generation: 'c' + name, ...options });
-    if (!compaction) return index;
+    if (!compaction) {
+      assert.equal(index.compactionDue, false);
+      return index;
+    }
     const published = await index.publishCompaction(compaction, { generation: 'r' + name });
     assert.equal(published.status, 'published');
     store.remove(published.retired);
@@ -287,6 +290,44 @@ test('compaction leaves nothing of rows that were all deleted', async () => {
   for (const id of ids) rows.set(id, title('beta'));
   await write('g3', title('beta'));
   index = await compactAll(index, store);
+  await assertSameSearch(await PostingIndex.open(store.current, store), rows, 'oracle');
+});
+
+test('compaction finishes after most or all rows of a base were deleted', async () => {
+  const rows = new Map(), store = new MemoryPostingStore(), ids = Array.from({ length: 9000 }, (_, number) => idOf(number));
+  let { index } = await PostingIndex.create({ generation: 'g0', kinds }, store);
+  const write = async (generation, ids, text) => {
+    const changes = ids.map((id) => ({ id, names: text === null ? null : title(text + ' ' + id) }));
+    for (const { id, names } of changes) if (names) rows.set(id, names); else rows.delete(id);
+    const written = await index.update(changes, { generation });
+    store.remove(written.retired);
+    index = written.index;
+  };
+  const check = async () => {
+    index = await compactAll(index, store);
+    assert.equal(store.streams.size, streamCount(index));
+    await assertSameSearch(index, rows, 'oracle');
+    await assertSameSearch(await PostingIndex.open(store.current, store), rows, 'oracle');
+  };
+  await write('g1', ids, 'alpha');
+  await check();
+  const { storedBytes } = index;
+  await write('g2', ids.slice(2000), null);
+  await check();
+  assert.ok(index.storedBytes < storedBytes / 2);
+  // An update published meanwhile stays above the removed base.
+  await write('g3', ids.slice(0, 2000), null);
+  await write('g4', ids.slice(0, 3000).map((id) => 'other-' + id), null);
+  let step;
+  while (!(step = await index.compact({ generation: 'c' + index.reference.generation })).entry || step.entry.weight || !step.replaces)
+    ({ index } = await index.publishCompaction(step, { generation: 'r' + index.reference.generation }));
+  await write('g5', [ids[5], ids[8000]], 'beta');
+  ({ index } = await index.publishCompaction(step, { generation: 'r5' }));
+  assert.equal((await index.publishCompaction(step, { generation: 'r6' })).status, 'superseded');
+  assert.equal(index.baseEntry, undefined);
+  await assertSameSearch(index, rows, 'oracle');
+  await write('g6', ids, 'gamma');
+  await compactAll(index, store);
   await assertSameSearch(await PostingIndex.open(store.current, store), rows, 'oracle');
 });
 

@@ -627,6 +627,8 @@ class RunWriter {
     const parts = [deflate(lengths.used()), deflate(ordinals.used()), deflate(this.directory.used())], sizes = Buffer.alloc(8);
     sizes.writeUInt32LE(parts[0].length, 0); sizes.writeUInt32LE(parts[1].length, 4);
     const trailer = Buffer.concat([sizes, ...parts]);
+    // The directory holds page offsets as 32-bit numbers in memory.
+    if (this.at + this.pendingBytes > 0xffffffff) throw new Error('A run exceeds 4 GiB. Apply the changes in smaller updates');
     this.pending.push(trailer);
     await this.flush();
     return { bytes: this.at, trailer: trailer.length, sha256: createHash('sha256').update(trailer).digest('hex') };

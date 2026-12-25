@@ -869,3 +869,68 @@ test('a reopened snapshot does not keep the earlier ones in memory', async t => 
   const found = await index.search(request(live, { text: 'beta', limit: 20 }));
   assert.deepEqual(found.results.map(({ object }) => object.id).sort(), rows.slice(0, 8).map(({ id }) => id));
 });
+
+test('the streams of two snapshots tell what an unreported publication retired', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer(), live = new Map();
+  const names = refs => refs.map(({ generation, stream, id }) => generation + '/' + (stream ?? catalogStream(id))).sort();
+  for (let i = 0; i < 1500; i++) live.set('row-' + i, { id: 'row-' + i, fields: ['alpha beta', 'gamma rare' + i] });
+  const created = await FullTextIndex.create(input(live.values()), { ...options(parent, { sliceBytes: 4096 }), getId, getFields, analyzer }, bytes);
+  let index = await open(t, created.reference, bytes), retired = 0;
+  const publish = async run => {
+    const result = await run(), next = await open(t, bytes.head, bytes), used = new Set(names(await next.streams()));
+    assert.equal(result.status, 'published');
+    const unused = names(await index.streams()).filter(name => !used.has(name));
+    assert.deepEqual(unused, names([...result.retiredStreams, ...result.retiredCatalog, { ...index.reference, stream: 'index-manifest.json' }]));
+    for (const name of unused) bytes.files.delete(name);
+    for (const name of used) assert(bytes.files.has(name));
+    retired += unused.length; index = next;
+  };
+  for (let round = 0; round < 6; round++) {
+    const changes = Array.from({ length: 90 }, (_, i) => {
+      const id = 'row-' + (round * 60 + i * 7), after = i % 5 ? ['alpha changed' + round, 'beta rare' + i] : null;
+      return { id, before: live.get(id)?.fields ?? null, after };
+    });
+    await publish(() => index.update(changes, options(parent), bytes));
+    for (const { id, after } of changes) if (after) live.set(id, { id, fields: after }); else live.delete(id);
+    for (let step; round % 2 && (step = await index.compact(options(parent), bytes));)
+      await publish(() => index.publishCompaction(step, options(parent), bytes));
+  }
+  assert(retired > 100);
+  assert.deepEqual(names(await index.streams()), [...bytes.files.keys()].sort());
+  await verify(t, parent, index, live, analyzer, bytes);
+});
+
+test('opening an index stops after the read during which it was cancelled', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const rows = Array.from({ length: 200 }, (_, i) => ({ id: 'row-' + i, fields: ['alpha', 'beta'] }));
+  const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields, analyzer }, bytes);
+  let index = await open(t, created.reference, bytes);
+  for (const size of [60, 20, 5]) {
+    const changes = rows.slice(0, size).map(({ id }) => ({ id: size + id, before: null, after: ['alpha', 'gamma'] }));
+    index = await index.reopen((await index.update(changes, options(parent), bytes)).reference);
+  }
+  assert.equal(index.manifest.segments.length, 3);
+  const controller = new AbortController(), reason = new Error('stop opening'), { read } = bytes;
+  let after = 0;
+  bytes.read = async function(generation, stream, offset, length) {
+    if (controller.signal.aborted) after++;
+    if (stream === 'postings.heads') controller.abort(reason);
+    return read.call(this, generation, stream, offset, length);
+  };
+  await assert.rejects(FullTextIndex.open(index.reference, bytes, { signal: controller.signal }), error => error === reason);
+  assert.equal(after, 0);
+  bytes.read = read;
+  // The lengths in memory have a fixed charge besides their files.
+  const opened = await open(t, index.reference, bytes); opened.clear();
+  assert.equal(opened.cacheUsage().bytes, 256 + index.manifest.base.extents.reduce((sum, { stored }) => sum + stored.lengths.file.bytes, 0));
+});
+
+test('an update fails before it writes anything when no ordinals are left', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const created = await FullTextIndex.create(input([{ id: 'a', fields: ['alpha', ''] }]), { ...options(parent), getId, getFields, analyzer }, bytes);
+  const index = await open(t, created.reference, bytes), { writes } = bytes;
+  index.manifest.ordinals = 0xffffffff - 1;
+  const insert = id => ({ id, before: null, after: ['beta', ''] });
+  await assert.rejects(index.update([insert('b'), insert('c')], options(parent), bytes), /No ordinals are left/);
+  assert.equal(bytes.writes, writes);
+});

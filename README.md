@@ -225,9 +225,10 @@ generation name. Each `PostingIndex` is a pinned
 snapshot; `PostingIndex.open(reference, store)` reads the current one after a
 restart and `index.reopen(reference)` keeps the segments both snapshots share.
 
-An update writes one segment and a small root. It reads nothing and joins only
-short row lists, which stay in memory and are scanned by searches. The rest
-happens in steps of `compact` while updates and searches continue:
+An update of up to about 2,000 rows writes one segment and a small root. It reads
+nothing, unless it merges a backlog (see below), and joins only short row lists,
+which stay in memory and are scanned by searches. The rest happens in steps of
+`compact` while updates and searches continue:
 
 ```ts
 if (index.compactionDue) {

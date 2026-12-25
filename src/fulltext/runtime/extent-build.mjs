@@ -280,10 +280,11 @@ function writeFences(identities, version, files) {
   return { bytes: bytes + directory.at, directory: directory.at };
 }
 function* encodeLengths(lengths) {
-  const rows = PACKED_DOCUMENT_LENGTH_ROWS;
+  const rows = PACKED_DOCUMENT_LENGTH_ROWS, page = Buffer.allocUnsafe(6 * rows);
   for (let first = 0; first < lengths.length; first += rows) {
-    const count = Math.min(rows, lengths.length - first), page = Buffer.allocUnsafe(6 * count);
-    yield page.subarray(0, encodePackedDocumentLengthPage(page, first, count, row => lengths[row]));
+    const count = Math.min(rows, lengths.length - first);
+    // The caller keeps all pages, so give it only the bytes they use.
+    yield Buffer.from(page.subarray(0, encodePackedDocumentLengthPage(page, first, count, row => lengths[row])));
   }
 }
 

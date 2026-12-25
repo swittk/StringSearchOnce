@@ -466,6 +466,11 @@ have been released; conflicts return no eligible old objects. Older snapshot
 manifests and failed generations remain caller-owned. Include retained old
 versions and root manifests in physical storage accounting.
 
+If storage fails so that it is unknown whether a call published, open the head
+first. If it is the reference of the call, delete under the same rule the
+`await index.streams()` of the snapshot before that the new one does not list.
+This covers catalog objects too, and reads only inner pages of the version tree.
+
 `pageCacheBytes` on `FullTextIndex.open()` and `reopen()` bounds the one page
 cache which the base and all runs share. Run and catalog pages are keyed by their
 immutable generation. Reopening defaults to the previous budget. A base reader
