@@ -559,8 +559,9 @@ its memory is returned at the end. The thread calls the given storage through th
 calling thread. Another process can also run a step, because the result is plain
 JSON data to publish from the process which updates the index. Keep the objects of
 its snapshot until then. Only one step can be prepared at a time: when another was
-published first, publication returns `superseded` and the generation of the step can
-be removed. After a `conflict`, open the published head and publish the same step
+published first, or the step itself was, publication returns `superseded`. Its
+`retiredStreams` are then the streams of the step which the current snapshot does not
+use, to be removed under the same rule. After a `conflict`, open the published head and publish the same step
 there with a new generation.
 
 `FullTextReader.compact()` merges complete generations. It reads stored identities,

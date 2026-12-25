@@ -376,7 +376,10 @@ export class FullTextReader {
           if (!selected.length) return [];
           sourceCalls++; sourceCandidates += selected.length;
           sourcePeakBatch = Math.max(sourcePeakBatch, selected.length);
-          return options.fetchSources(selected);
+          // Other rows would replace the verdict on an ID that this generation no longer owns.
+          const rows = await options.fetchSources(selected), wanted = new Set(selected), found: T[] = [];
+          for (const row of rows) if (wanted.has(options.getId(row))) found.push(row);
+          return found;
         },
       }));
       // Both inputs are ordered by the same live score and ID. Keep only

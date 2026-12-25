@@ -351,7 +351,14 @@ test('compaction steps rewrite one part at a time while updates continue', async
       index = await index.reopen(result.reference);
       const expected = await verify(t, parent, index, live, analyzer, bytes);
       assert.deepEqual(ranks(await latest.search(request(live))), ranks(await expected.search(request(live))));
-      if (!prepared.next) assert.equal((await index.publishCompaction(prepared, options(parent), bytes)).status, 'superseded');
+      if (!prepared.next) {
+        // The step is in use, so publishing it again offers nothing for deletion.
+        const again = await index.publishCompaction(prepared, options(parent), bytes);
+        assert.equal(again.status, 'superseded'); assert.deepEqual(again.retiredStreams, []);
+        assert(prepared.written.length);
+        const overtaken = await index.publishCompaction({ ...prepared, written: [{ generation: 'other', stream: 'dead' }] }, options(parent), bytes);
+        assert.deepEqual(overtaken.retiredStreams, [{ generation: 'other', stream: 'dead' }]);
+      }
       for (const { generation, stream } of result.retiredStreams) {
         assert(!seen.has(generation + stream)); seen.add(generation + stream);
       }
@@ -730,6 +737,67 @@ test('carried postings cross the single-block boundary with repeated terms and o
     const query = request(live, { text, mode: 'phrase', limit: 600 });
     assert.deepEqual(ranks(await index.search(query)), ranks(await rebuilt.search(query)));
   }
+});
+
+test('a snapshot reopened from another successor has only its own deletions', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const rows = Array.from({ length: 600 }, (_, i) => ({ id: 'row-' + i, fields: ['alpha ' + i, 'beta'] }));
+  const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields, analyzer }, bytes);
+  const all = new Map(rows.map(row => [row.id, row]));
+  const change = async (index, live, ids) => {
+    // Both successors are written, although only one can win.
+    bytes.head = index.reference;
+    const result = await index.update(ids.map(id => ({ id, before: live.get(id).fields, after: null })), options(parent), bytes);
+    assert.equal(result.status, 'published');
+    return { reference: result.reference, live: new Map([...live].filter(([id]) => !ids.includes(id))) };
+  };
+  const base = await open(t, created.reference, bytes);
+  const left = await change(base, all, ['row-1', 'row-2']), right = await change(base, all, ['row-3', 'row-4', 'row-5']);
+  // Both also continue, which merges their runs.
+  const lefts = [left, await change(await open(t, left.reference, bytes), left.live, ['row-7'])];
+  const rights = [right, await change(await open(t, right.reference, bytes), right.live, ['row-1'])];
+  for (const [from, to] of [[lefts, rights], [rights, lefts]]) for (const { reference } of from) for (const target of to) {
+    const index = await (await open(t, reference, bytes)).reopen(target.reference);
+    await verify(t, parent, index, target.live, analyzer, bytes);
+  }
+});
+
+test('an invalid merge width fails before an update writes anything', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const created = await FullTextIndex.create(input([{ id: 'a', fields: ['alpha', ''] }]), { ...options(parent), getId, getFields, analyzer }, bytes);
+  const index = await open(t, created.reference, bytes), { writes } = bytes;
+  const changes = Array.from({ length: 40 }, (_, i) => ({ id: 'b' + i, before: null, after: ['alpha beta ' + i, ''] }));
+  for (const mergeFanIn of [1, 0, 2.5, NaN])
+    await assert.rejects(index.update(changes, options(parent, { mergeFanIn, runBytes: 64 }), bytes), RangeError);
+  assert.equal(bytes.writes, writes); assert.equal(bytes.head, created.reference);
+  assert.equal((await index.update(changes, options(parent, { mergeFanIn: 2, runBytes: 64 }), bytes)).status, 'published');
+});
+
+test('a long list is stored in short pages by updates and merges', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer(), live = new Map([['base', { id: 'base', fields: ['other', ''] }]]);
+  const created = await FullTextIndex.create(input([...live.values()]), { ...options(parent), getId, getFields, analyzer }, bytes);
+  let index = await open(t, created.reference, bytes);
+  let merges = 0;
+  for (let round = 0; round < 4; round++) {
+    const changes = [];
+    for (let i = 0; i < 3000; i++) {
+      const id = 'row-' + live.size, varied = Math.imul(live.size, 0x9e3779b1) >>> 0;
+      const words = Array.from({ length: 24 }, (_, at) => varied >>> at & 1 ? 'common' : 'word' + (varied >>> at & 15));
+      changes.push({ id, before: null, after: [words.join(' '), 'common ' + words[varied % 24]] });
+      live.set(id, { id, fields: changes.at(-1).after });
+    }
+    const result = await index.update(changes, options(parent, { runBytes: 1 << 24 }), bytes);
+    merges += Number(result.stats.compaction !== undefined);
+    // Without room for pages every one is read when it is used.
+    index = await FullTextIndex.open(result.reference, bytes, { pageCacheBytes: 1 });
+    const read = bytes.read; let longest = 0;
+    bytes.read = function (generation, stream, offset, length) { longest = Math.max(longest, length); return read.call(this, generation, stream, offset, length); };
+    await index.search(request(live, { text: 'common' }));
+    bytes.read = read;
+    assert(longest > 0 && longest < 4096, 'read ' + longest);
+  }
+  assert(merges > 0);
+  await verify(t, parent, index, live, analyzer, bytes);
 });
 
 test('a reopened snapshot does not keep the earlier ones in memory', async t => {

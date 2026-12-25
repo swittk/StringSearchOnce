@@ -8,6 +8,7 @@ import {
 import { RESIDUES } from './bounded-position-codec.mjs';
 import { lengthNormalization } from './ranking.mjs';
 import { join } from 'node:path';
+import { validateSpillOptions } from './spill.mjs';
 
 // A run holds the changes of some consecutive updates. Its rows use the ordinals
 // of the index, which follow those of all earlier updates, so its lists continue
@@ -443,18 +444,29 @@ class BatchSource {
     this.key.at = 0; this.key.copy(table.names.raw, table.starts.get(id), table.starts.get(id + 1));
     this.obsolete = this.batch.obsolete.get(id); this.df = this.batch.frequencies.get(id);
   }
-  copy(list) {
+  copy(writer) {
     const { batch, id, df } = this, { raw } = batch.postings;
     if (!this.starts || this.starts.length < df) this.starts = new Uint32Array(2 * df);
     for (let i = df, at = batch.heads.get(id); at; at = raw.readUInt32LE(at)) this.starts[--i] = at;
-    const input = new ByteReader(raw);
-    for (let i = 0; i < df; i++) {
-      input.at = this.starts[i] + 4;
-      const doc = input.integer(), from = input.at;
-      skipFields(input);
-      list.add(batch.first + doc, raw, from, input.at);
+    if (df > ROWS) return this.copyBlocks(writer);
+    this.rows(writer.list, 0, df);
+    return 0;
+  }
+  async copyBlocks(writer) {
+    for (let from = 0; from < this.df; from += ROWS) {
+      this.rows(writer.list, from, Math.min(this.df, from + ROWS));
+      if (writer.list.page.at >= TARGET) await writer.endBlocks();
     }
     return 0;
+  }
+  rows(list, from, end) {
+    const { batch } = this, { raw } = batch.postings, input = new ByteReader(raw);
+    for (let i = from; i < end; i++) {
+      input.at = this.starts[i] + 4;
+      const doc = input.integer(), start = input.at;
+      skipFields(input);
+      list.add(batch.first + doc, raw, start, input.at);
+    }
   }
 }
 /** Reads one input's pages in file order through a single buffered range. */
@@ -522,12 +534,12 @@ export class RunSource {
     const first = input.integer();
     this.df = Math.floor(first / 2); this.obsolete = first % 2 ? input.integer() : 0;
   }
-  /** Add the kept rows to the list and return the number of dropped ones. */
-  copy(list) {
-    if (this.df > ROWS) return this.copyBlocks(list);
-    return this.rows(list, this.input, this.df);
+  /** Add the kept rows to the list of the writer and return the number of dropped ones. */
+  copy(writer) {
+    if (this.df > ROWS) return this.copyBlocks(writer);
+    return this.rows(writer.list, this.input, this.df);
   }
-  async copyBlocks(list) {
+  async copyBlocks(writer) {
     const blocks = Math.ceil(this.df / ROWS), table = blockTable(this.input.raw, this.input.at, blocks);
     const { basis } = this.manifest, average = basis.totalTokens / basis.documents, bound = { unit: 0, weighted: 0, average };
     let dropped = 0;
@@ -537,7 +549,8 @@ export class RunSource {
         this.block = await this.blocks.page(this.directory.blockPage(page)); this.blockNumber = page;
       }
       bounds[0] = table[at + 5]; bounds[1] = table[at + 6]; bound.unit = words[0]; bound.weighted = words[1];
-      dropped += this.rows(list, new ByteReader(this.block, table[at + 1]), Math.min(ROWS, this.df - ROWS * i), bound);
+      dropped += this.rows(writer.list, new ByteReader(this.block, table[at + 1]), Math.min(ROWS, this.df - ROWS * i), bound);
+      if (writer.list.page.at >= TARGET) await writer.endBlocks();
     }
     return dropped;
   }
@@ -691,7 +704,7 @@ async function mergeTerms(sources, slices, writer, stats) {
       stats.inputPostingRows += source.df;
       if (source.revision > absorbed) {
         obsolete += source.obsolete;
-        const count = source.copy(list);
+        const count = source.copy(writer);
         lost += typeof count === 'number' ? count : await count;
         if (list.page.at >= TARGET) await writer.endBlocks();
       }
@@ -752,6 +765,7 @@ export async function writeRun({ inputs = [], store, parts = [], partStore, batc
 /** Scratch runs of an update which exceeds its memory budget. */
 export class RunParts {
   constructor(scratchDirectory, basis, fanIn, check) {
+    validateSpillOptions({ fanIn });
     this.scratchDirectory = scratchDirectory; this.basis = basis; this.fanIn = fanIn; this.check = check;
     this.runs = []; this.levels = []; this.used = 0; this.directory = undefined; this.fs = undefined;
     const file = generation => join(this.directory, generation);

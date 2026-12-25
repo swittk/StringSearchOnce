@@ -155,6 +155,20 @@ class ChainCursor extends BlockCursor {
   }
 }
 
+/** Whether the removed ordinals of the runs together include all the given ones. Each list is sorted. */
+function containsOrdinals(runs, ordinals) {
+  const at = new Uint32Array(runs.length);
+  for (let i = 0; i < ordinals.length; i++) {
+    let found = false;
+    for (let r = 0; r < runs.length; r++) {
+      const { removed } = runs[r];
+      while (at[r] < removed.length && removed[at[r]] < ordinals[i]) at[r]++;
+      found ||= removed[at[r]] === ordinals[i];
+    }
+    if (!found) return false;
+  }
+  return true;
+}
 /** Not a closure of the constructor below, which would keep the previous snapshot in memory. */
 class IndexMetadata {
   constructor(reader) { this.reader = reader; }
@@ -185,13 +199,17 @@ export class IndexReader extends CompactTextReader {
     }
     const held = new Map(same ? previous.runs.map(reader => [reader.run.generation, reader]) : []), runs = [];
     for (const { manifest } of segments) runs.push(held.get(manifest.generation) ?? await new RunReader(manifest, store, cache).open(stats));
-    // An ordinal stays dead, so a later snapshot only adds those of its new runs.
-    const later = previous && previous.root.revision <= root.revision && previous.root.base.dead?.generation === base.dead?.generation;
-    const heldRuns = later ? new Set(previous.root.segments.map(({ manifest }) => manifest.generation)) : undefined;
-    let dead = later ? previous.dead : await readDead(store, base.dead), owned = !later;
-    for (const [i, { revision, manifest }] of segments.entries()) if (revision > base.revision && runs[i].removed.length && !heldRuns?.has(manifest.generation)) {
-      if (!owned) { dead = dead.fork(); owned = true; }
-      dead.addAll(runs[i].removed);
+    // An ordinal stays dead, so a later snapshot only adds those of its new runs. Another
+    // successor of an earlier snapshot can lack some, and then needs a set of its own.
+    const removals = runs.filter((run, i) => segments[i].revision > base.revision && run.removed.length), before = previous?.removals;
+    const holds = (all, { run }) => all.some(other => other.run.generation === run.generation);
+    let added = before ? removals.filter(run => !holds(before, run)) : removals, dead;
+    if (before && previous.root.base.dead?.generation === base.dead?.generation &&
+        before.every(run => holds(removals, run) || containsOrdinals(added, run.removed))) dead = previous.dead;
+    else { dead = await readDead(store, base.dead); added = removals; }
+    if (added.length) {
+      if (dead === previous?.dead) dead = dead.fork();
+      for (const run of added) dead.addAll(run.removed);
     }
     signal?.throwIfAborted();
     return new IndexReader({ root, store, cache, extents, runs, dead, analyzer, analyze, pageCacheBytes }, same ? previous : undefined);
@@ -211,6 +229,11 @@ export class IndexReader extends CompactTextReader {
       ?? new SliceReader(slice, store, cache, this));
   }
   get cache() { return this.bytes.cache; }
+  /** The runs whose removed ordinals the base does not have. */
+  get removals() {
+    const { segments, base } = this.root;
+    return this.runs.filter((run, i) => segments[i].revision > base.revision && run.removed.length);
+  }
   createBytes() {}
   createMetadata() {}
   get retained() {

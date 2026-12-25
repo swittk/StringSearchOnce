@@ -150,6 +150,7 @@ export type FullTextIndexCompaction = Readonly<{
   next?: FullTextIndexStep;
   slices?: Readonly<{ at: number; count: number; written: readonly FullTextIndexSliceEntry[] }>;
   documents?: Pick<FullTextIndexBase, 'revision' | 'extents' | 'dead'>;
+  written: readonly FullTextIndexStream[];
   stats: FullTextIndexWriteStats;
 }>;
 export type FullTextIndexStream = Readonly<{ generation: string; stream: string }>;
@@ -166,12 +167,15 @@ export type FullTextIndexWriteStats = {
   fold?: { inputPostingRows: number; outputPostingRows: number; readCalls: number; readBytes: number };
 };
 export type FullTextIndexWriteResult = {
-  /** `superseded`: another compaction step was published first. */
+  /** `superseded`: this compaction step or another one was published first. */
   status: 'published' | 'conflict' | 'unchanged' | 'superseded';
   reference: FullTextIndexReference;
   manifest: FullTextIndexManifest;
   writtenCatalog: readonly CatalogRef[];
-  /** Retire only after every reader of earlier snapshots has released them. */
+  /**
+   * Retire only after every reader of earlier snapshots has released them. When a
+   * compaction step is superseded, these are its streams that this snapshot does not use.
+   */
   retiredCatalog: readonly CatalogRef[];
   retiredStreams: readonly FullTextIndexStream[];
   stats: FullTextIndexWriteStats;
@@ -182,10 +186,16 @@ function writeStats(): FullTextIndexWriteStats {
     catalogWriteCalls: 0, catalogWriteBytes: 0, retiredCatalogBytes: 0,
     rootWriteCalls: 0, rootWriteBytes: 0, publicationReferenceBytes: 0 };
 }
-function segmentSink(store: FullTextByteSink, stats: FullTextIndexWriteStats): FullTextByteSink {
+/** The streams that a base does not use. */
+function unusedStreams(streams: readonly FullTextIndexStream[], base: FullTextIndexBase): FullTextIndexStream[] {
+  const name = ({ generation, stream }: FullTextIndexStream) => generation + '\0' + stream, used = new Set(baseStreams(base).map(name));
+  return streams.filter(stream => !used.has(name(stream)));
+}
+function segmentSink(store: FullTextByteSink, stats: FullTextIndexWriteStats, written?: FullTextIndexStream[]): FullTextByteSink {
   return { async write(generation, stream, offset, bytes) {
     await store.write(generation, stream, offset, bytes);
     stats.segmentWriteCalls++; stats.segmentWriteBytes += bytes.length;
+    if (!offset) written?.push({ generation, stream });
   } };
 }
 // A snapshot refers to the descriptor of its base, and that to tables of slices,
@@ -539,11 +549,12 @@ export class FullTextIndex {
     checkSignal(options.signal);
     if (!root.next) {
       const next = schedule(root, false);
-      return next && { replaces, next, stats };
+      return next && { replaces, next, written: [], stats };
     }
-    const { stats: fold, ...step } = await compactBase(root, this.store, options, segmentSink(sink, stats));
+    const written: FullTextIndexStream[] = [];
+    const { stats: fold, ...step } = await compactBase(root, this.store, options, segmentSink(sink, stats, written));
     stats.fold = fold;
-    return { replaces, ...step, stats };
+    return { replaces, ...step, written, stats };
   }
 
   /** Make a compaction step part of the index, together with the updates since. */
@@ -554,7 +565,7 @@ export class FullTextIndex {
     const root = this.manifest, { generation } = options, stats = writeStats();
     if (root.base.generation !== step.replaces || step.next && root.next) return {
       status: 'superseded', reference: this.reference, manifest: root,
-      writtenCatalog: [], retiredCatalog: [], retiredStreams: [], stats,
+      writtenCatalog: [], retiredCatalog: [], retiredStreams: unusedStreams(step.written, root.base), stats,
     };
     const writer = new BaseWriter(generation, store, stats, options.signal), retiredCatalog: CatalogRef[] = [];
     let manifest: FullTextIndexManifest;
@@ -598,10 +609,8 @@ export class FullTextIndex {
       stats.retiredCatalogBytes = 0;
       return { ...published, manifest, writtenCatalog: writer.written, stats, retiredCatalog: [], retiredStreams: [] };
     }
-    const name = ({ generation, stream }: FullTextIndexStream) => generation + '\0' + stream, kept = new Set(baseStreams(manifest.base).map(name));
     return { ...published, manifest, writtenCatalog: writer.written, stats, retiredCatalog,
-      retiredStreams: [...baseStreams(root.base).filter(stream => !kept.has(name(stream))),
-        ...finished.map(segment => runStream(segment.manifest))] };
+      retiredStreams: [...unusedStreams(baseStreams(root.base), manifest.base), ...finished.map(segment => runStream(segment.manifest))] };
   }
 
   private catalogStore(stats: FullTextIndexWriteStats): FullTextByteStore {

@@ -237,6 +237,22 @@ test('composite scores use the live corpus instead of merging local segment rank
   assert.strictEqual(result.results[0].object, live.get(result.results[0].object.id));
 });
 
+test('composite search ignores source rows which a generation no longer owns', async t => {
+  const directory = await fixture(t);
+  const base = Array.from({ length: 20 }, (_, i) => ({ id: 'row' + i, fields: [i ? 'alpha filler' : 'alpha alpha alpha', ''] }));
+  const delta = [{ id: 'row0', fields: ['beta alpha ' + 'filler '.repeat(30), ''] }];
+  const a = await build(t, directory, 'base', base), b = await build(t, directory, 'delta', delta);
+  const live = new Map([...base, ...delta].map(row => [row.id, row]));
+  const owners = new Map([...base.map(row => [row.id, 'base']), ...delta.map(row => [row.id, 'delta'])]);
+  const full = await build(t, directory, 'rebuilt', [...live.values()]);
+  for (const sourceBatch of [1, 5, 100]) {
+    const options = request(live, { text: 'alpha', weights: [1, 1], limit: 20, sourceBatch });
+    const result = await FullTextReader.searchComposite([a, b], { ...options, snapshot: snapshot('live', live, owners),
+      fetchSources: async () => [...live.values()] });
+    assert.deepEqual(compositeRanks(result), compositeRanks(await full.search(options)));
+  }
+});
+
 test('mutated segments match a fresh live rebuild across scores, positions, Unicode and eligibility', async t => {
   const directory = await fixture(t), base = [];
   for (let i = 0; i < 720; i++) base.push({ id: 'id-' + String(i).padStart(4, '0'),
