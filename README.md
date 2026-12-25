@@ -245,7 +245,7 @@ step does the first of these which is worthwhile:
 
 - Merge recent segments of similar size, at most `maxMergeDocuments` rows
   (16,384 by default). This also turns row lists into posting pages, before older
-  ones can move into the base. A row is
+  ones can move into the base; a longer list is then converted alone. A row is
   rewritten a logarithmic number of times.
 - Give the rows of the segments with posting pages ordinals in the base, once these
   segments exceed 1 MiB and a sixteenth of it. The base keeps its IDs in slices of

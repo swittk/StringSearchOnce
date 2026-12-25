@@ -47,7 +47,7 @@ export type PostingIndexChange = Readonly<{ id: string; names: readonly PostingN
 export type PostingIndexOptions = {
   /** Decoded bytes retained by all segments together, besides row lists and directories. */
   cacheBytes?: number;
-  /** Merges of recent segments stop at this many rows. */
+  /** Merges of recent segments stop at this many rows. A longer row list is converted to pages alone. */
   maxMergeDocuments?: number;
   maxMatchedTerms?: number;
 };
@@ -464,7 +464,7 @@ export class PostingIndex {
     return start;
   }
 
-  /** The oldest segments as far as they are row lists, up to the rows of one merge. */
+  /** The oldest segments as far as they are row lists, up to the rows of one merge, but at least one. */
   private get leadingRows(): Segment[] {
     const leading: Segment[] = [];
     let left = this.options.maxMergeDocuments ?? 16384;

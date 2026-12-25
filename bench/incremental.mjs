@@ -161,7 +161,7 @@ if (mode === 'build') {
     const control = child('control', JSON.stringify(base)), index = child('index', JSON.stringify(base));
     const difference = Object.fromEntries(Object.entries(index.peakMB)
       .map(([phase, value]) => [phase, round(value - control.peakMB[phase])]));
-    index.residentMB = Object.values(index.peakMB).includes(null) ? 'unavailable'
+    index.residentMB = [index, control].some(({ peakMB }) => Object.values(peakMB).includes(null)) ? 'unavailable'
       : { index: index.peakMB, control: control.peakMB, difference };
     delete index.peakMB;
     console.log(JSON.stringify(index, null, 1).replace(/\n\s{2,}/g, ' '));

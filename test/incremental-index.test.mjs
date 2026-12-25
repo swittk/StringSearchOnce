@@ -259,6 +259,17 @@ test('a merge that was overtaken by the base does not bring its segments back', 
   await assertSameSearch(await PostingIndex.open(store.current, store), rows, 'oracle');
 });
 
+test('a list longer than the merge limit is converted alone', async () => {
+  const state = await indexed(1, { maxMergeDocuments: 400 }, 1000);
+  await state.write('later', [idOf(1000), idOf(5000)], 'beta');
+  assert.deepEqual(state.index.segmentEntries.map(({ weight }) => weight), [1000, 2]);
+  const step = await state.index.compact({ generation: 'c' });
+  assert.equal(step.stats.mergedDocuments, 1000);
+  const { index } = await state.index.publishCompaction(step, { generation: 'r' });
+  assert.deepEqual(index.segmentEntries.map(({ weight, posting }) => [weight, Boolean(posting)]), [[1000, true], [2, false]]);
+  await assertSameSearch(index, state.rows, 'oracle');
+});
+
 test('compaction leaves nothing of rows that were all deleted', async () => {
   const rows = new Map(), store = new MemoryPostingStore(), ids = Array.from({ length: 9000 }, (_, number) => idOf(number));
   let { index } = await PostingIndex.create({ generation: 'g0', kinds }, store);
