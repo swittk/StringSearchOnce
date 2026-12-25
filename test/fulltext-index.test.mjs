@@ -17,6 +17,7 @@ import { ShortLists } from '../src/fulltext/runtime/packet.mjs';
 import { SharedModel } from '../src/fulltext/runtime/packet-model.mjs';
 import { PageCache } from '../src/fulltext/runtime/query-pages.mjs';
 import { newStats } from '../src/fulltext/runtime/paged-compact.mjs';
+import { LengthPages } from '../src/fulltext/runtime/extent-build.mjs';
 import { openPackedDocumentLengths } from '../src/fulltext/runtime/resident-packed-document-lengths.mjs';
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -997,4 +998,15 @@ test('position statistics include the pass before a fallback', async t => {
   assert.equal(single.stats.shortlistFallbacks, 0); assert.equal(both.stats.shortlistFallbacks, 1);
   assert(single.stats.hybridPositionBlocks > 0);
   assert.equal(both.stats.hybridPositionBlocks, 2 * single.stats.hybridPositionBlocks);
+});
+
+test('length pages stay within their limit when wider ones replace narrow ones', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'length-pages-'));
+  const lengths = new LengthPages([], undefined, directory, () => {}, 16384), value = (page, row) => page < 4 ? row % 200 : 70000 + row;
+  t.after(() => { lengths.close(); return rm(directory, { recursive: true }); });
+  for (let page = 0; page < 6; page++) {
+    lengths.keep(page, 4096, row => value(page, row));
+    assert(lengths.bytes <= 16384);
+  }
+  for (let page = 0; page < 6; page++) for (const row of [0, 77, 4095]) assert.equal(lengths.get(4096 * page + row), value(page, row));
 });

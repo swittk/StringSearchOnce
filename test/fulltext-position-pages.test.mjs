@@ -423,6 +423,19 @@ test('a canceled positional read and clear leave concurrent public queries exact
   assert.equal(reader.cacheUsage().bytes, 0);
 });
 
+test('a search from a read of the score header completes', { timeout: 10000 }, async () => {
+  const f = await fixture(), request = { ...f.query, text: 'alpha beta', mode: 'or', limit: 13 };
+  let nested, reader;
+  const store = publicStore(f.direct, async name => {
+    if (name !== 'scores.bin' || nested) return;
+    nested = reader.search(request);
+    await nested;
+  });
+  reader = new FullTextReader(f.direct.manifest, store, { pageCacheBytes: 0 });
+  const outer = await reader.search(request), expected = await f.oracle.search({ ...request, fetchSources: f.oracleSources });
+  compare(outer, expected, f.current); compare(await nested, expected, f.current);
+});
+
 test('empty generations have no position pages', async () => {
   const output = sink();
   const empty = await buildFullTextIndex(source([]), {

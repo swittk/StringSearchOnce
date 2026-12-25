@@ -440,6 +440,15 @@ test('merging posting segments keeps replacements and deletions across chunks', 
   index = await compactAll(index, store, { sliceBytes: 65536 }, (index) => assertSameSearch(index, rows, 'oracle'));
 });
 
+test('a slice can end at a name of any length', async () => {
+  const rows = new Map([['id-1', title('z'.repeat(200000))], ['id-2', title('alpha')]]), store = new MemoryPostingStore();
+  let { index } = await PostingIndex.create({ generation: 'g0', kinds }, store);
+  ({ index } = await index.update([...rows].map(([id, names]) => ({ id, names })), { generation: 'g1' }));
+  index = await compactAll(index, store, { sliceBytes: 1 });
+  assert.ok(index.baseEntry.slices.some(({ first }) => first.length > 200000));
+  await assertSameSearch(index, rows, 'oracle');
+});
+
 test('compaction rewrites one slice of the base at a time while updates continue', async () => {
   const random = randomSource(5), text = () => random(60000).toString(36) + ' ' + random(900).toString(36) + (random(4) ? '' : ' café');
   const rows = new Map(Array.from({ length: 4000 }, (_, number) => [idOf(3 * number), title(text())])), store = new MemoryPostingStore();

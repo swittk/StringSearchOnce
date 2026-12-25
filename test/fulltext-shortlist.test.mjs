@@ -438,7 +438,7 @@ test('shortlist cancellation waits for first, last and fallback source batches',
       }));
       pending.then(() => { settled = true; }, () => { settled = true; });
       await entered.promise;
-      controller.abort(reason); await Promise.resolve();
+      controller.abort(reason); await new Promise(resolve => setImmediate(resolve));
       assert.equal(settled, false, 'An outstanding caller callback must settle before rejection');
       release.resolve(); await rejectsSame(pending, reason);
       assert.equal(calls, target, 'Cancellation must prevent later callbacks or another fallback');

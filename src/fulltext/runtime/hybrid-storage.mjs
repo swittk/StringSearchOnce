@@ -36,7 +36,7 @@ export class HybridBytes extends CompactBytes {
     validatePacketManifest(manifest);
     this.dictionaryTransport = { headersValidated: 0, pageRequests: 0, rowsResolved: 0,
       idFrames: 0, idBackingBytes: 0, maximumIdBackingBytes: 0, activeFrames: 0, peakActiveFrames: 0 };
-    this.scoreHeaderValidated = false; this.scoreHeaderPending = undefined;
+    this.scoreHeaderValidated = false;
   }
   directFile(file) {
     return file === 'metadata.offsets' || file === 'postings.heads' ||
@@ -128,19 +128,12 @@ export class HybridBytes extends CompactBytes {
   }
   async ensureScoreHeader(stats, epoch, cacheEpoch) {
     if (this.scoreHeaderValidated) return;
-    let pending = this.scoreHeaderPending;
-    if (!pending) {
-      // Publish the owner before any adapter callback can synchronously reenter.
-      pending = Promise.resolve().then(async () => {
-        const page = await this.page(SCORE_FILE, 0, stats, epoch, cacheEpoch);
-        validateScoreHeader(page, this.manifest.scores);
-        this.scoreHeaderValidated = true; this.dictionaryTransport.headersValidated++;
-        if (stats) stats.hybridScoreHeadersValidated = (stats.hybridScoreHeadersValidated ?? 0) + 1;
-      });
-      this.scoreHeaderPending = pending;
-    }
-    try { await pending; }
-    finally { if (this.scoreHeaderPending === pending) this.scoreHeaderPending = undefined; }
+    // Do not wait for another query here, because its read may wait for this one.
+    const page = await this.page(SCORE_FILE, 0, stats, epoch, cacheEpoch);
+    if (this.scoreHeaderValidated) return;
+    validateScoreHeader(page, this.manifest.scores);
+    this.scoreHeaderValidated = true; this.dictionaryTransport.headersValidated++;
+    if (stats) stats.hybridScoreHeadersValidated = (stats.hybridScoreHeadersValidated ?? 0) + 1;
   }
 }
 

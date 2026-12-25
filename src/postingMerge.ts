@@ -522,6 +522,13 @@ class TermQueue {
   }
 }
 
+/** The text of a term. Terms can be longer than an argument list. */
+export function postingText(codes: Uint16Array, length: number): string {
+  let text = '';
+  for (let at = 0; at < length; at += 4096) text += String.fromCharCode(...codes.subarray(at, Math.min(length, at + 4096)));
+  return text;
+}
+
 /** Write the lists from the current terms of the inputs up to `until`, joined by term. */
 export async function mergeTerms(
   inputs: readonly MergeInput[], until: string | undefined, builder: PostingPageBuilder, memory: PostingMergeMemory,

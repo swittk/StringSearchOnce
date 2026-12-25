@@ -77,7 +77,7 @@ export class LengthPages {
     const page = largest < 256 ? new Uint8Array(rows) : largest < 65536 ? new Uint16Array(rows) : new Uint32Array(rows);
     for (let row = 0; row < rows; row++) page[row] = value(row);
     this.pages.set(number, page); this.bytes += page.byteLength;
-    if (this.bytes > this.limit) {
+    while (this.bytes > this.limit) {
       const [oldest, old] = this.pages.entries().next().value;
       this.pages.delete(oldest); this.bytes -= old.byteLength;
       if (!this.kept.has(oldest)) {

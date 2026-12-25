@@ -10,7 +10,7 @@ import {
 } from './postingFormat';
 import type { PostingLexiconPage } from './postingCache';
 import {
-  Pace, PageInput, compareId, compareTerm, dropped, mergeTerms, postingCodes, type PostingMergeMemory,
+  Pace, PageInput, compareId, compareTerm, dropped, mergeTerms, postingCodes, postingText, type PostingMergeMemory,
   type PostingMergeStore,
 } from './postingMerge';
 import type { PostingReadMemory } from './postingFormat';
@@ -615,7 +615,7 @@ export async function rewritePostingSlice(
     ({ postings } = builder);
   };
   await mergeTerms(inputs, until, builder, memory, pace, writer, (codes, length) =>
-    writer.isFull ? endSlice(String.fromCharCode(...codes.subarray(0, length))) : undefined);
+    writer.isFull ? endSlice(postingText(codes, length)) : undefined);
   await endSlice();
   const rewritten = { ...entry, generation, slices: [...slices.slice(0, begin), ...writer.slices, ...slices.slice(end)] };
   rewritten.complete = completeRevision(rewritten);
