@@ -549,12 +549,13 @@ if (current.compactionDue) {
 A run retires when no part lacks its rows. Without a due step, `compact` continues
 with the part that lacks most, until the base has everything.
 
-The work therefore follows the changes: terms and documents which did not change are
-neither read nor written, and no step reads all identities, numbers documents again
-or allocates memory for every document. Changes to all kinds of terms still rewrite
-each slice after a 48th of it. New documents are not placed near similar ones, as
-creation does, and dead ordinals keep about 4 bytes each. Create the index again
-after its documents were replaced several times over.
+The work therefore follows the changes: slices and extents without enough changes are
+neither read nor written, and no step numbers documents again. A slice or extent is
+written as a whole, with its unchanged terms or documents. A small index can have a
+single extent, so that joining it reads the identities of all documents. Changes to
+all kinds of terms still rewrite each slice after a 48th of it. New documents are not
+placed near similar ones, as creation does, and dead ordinals keep about 4 bytes
+each. Create the index again after its documents were replaced several times over.
 
 Every snapshot between the steps is complete, and returns the same results and
 scores. `retiredStreams` names the streams which a step replaced. After an

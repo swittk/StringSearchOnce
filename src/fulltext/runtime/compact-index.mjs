@@ -297,6 +297,8 @@ export async function serveCompaction() {
   });
   const store = { async read(generation, stream, offset, length, memory = Buffer.allocUnsafeSlow(length)) {
     const at = spare.findIndex(buffer => buffer.byteLength >= length);
+    // A larger buffer replaces one which is too small, so there are never more than concurrent reads.
+    if (at < 0) spare.shift();
     const into = at < 0 ? new SharedArrayBuffer(Math.max(length, SHARED_BYTES)) : spare.splice(at, 1)[0];
     const size = await call({ generation, stream, offset, length, into });
     memory.set(new Uint8Array(into, 0, size)); spare.push(into);

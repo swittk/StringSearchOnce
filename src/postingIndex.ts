@@ -178,7 +178,7 @@ export class PostingIndex {
       generation: reference.generation,
       kinds: root.kinds,
       open: async () => {
-        await completeReads([base?.reader.open(), ...segments.map((segment, index) => openForSearch(segment, !base && !index))].map(async (opened) => opened));
+        await completeReads([base?.reader.open(), ...segments.map((segment, index) => openForSearch(segment, !base && !index, shared.cache))].map(async (opened) => opened));
       },
       openSession: (query, tick) => openPostingSegmentSession(
         base ? [base, ...segments] : segments, root.kinds, query, tick
@@ -199,7 +199,7 @@ export class PostingIndex {
     );
     const stored = entry && await writePostingBase(entry, operation);
     const root: Root = { format: 3, revision: 0, kinds, base: stored, segments: [] };
-    const base = stored && await openBase(entry!, stored, kinds, store, options, shared.cache);
+    const base = stored && await openBase(entry!, stored, kinds, store, options, shared.cache, undefined, operation);
     const reference = await writeRoot(root, generation, operation);
     signal?.throwIfAborted();
     if (!await store.compareExchange(null, reference)) throw new Error('POSTING_INDEX_EXISTS');
@@ -356,10 +356,14 @@ export class PostingIndex {
     for (const { entry, rows: list } of this.segments) if (list) pending += entry.weight;
     const backlog = start === this.segments.length && (pending > maximumPendingRows || start >= maximumSegments);
     if (backlog) start = this.dueStart(rows.length);
+    // The merge limit can be too low for the newest list and these rows. Turn both into pages, or lists would pile up.
+    const last = this.segments.at(-1);
+    const isBlocked = backlog && start === this.segments.length && last?.rows !== undefined && last.entry.weight + rows.length > this.mergeLimit;
+    if (isBlocked) start--;
     const first = this.segments[start]?.entry.first ?? revision;
     const segments = this.segments.slice(0, start);
     if (backlog || !rows.isShort) {
-      const merged = await this.merge(this.segments.slice(start), rows, generation, revision, operation);
+      const merged = await this.merge(this.segments.slice(start), rows, generation, revision, operation, isBlocked);
       if (merged) segments.push(merged);
     } else {
       const written = start || this.base ? rows : rows.withoutEmpty(), { shared } = this;
@@ -394,9 +398,9 @@ export class PostingIndex {
       const slice = dueSlice ?? (movable.length ? undefined : nextPostingSlice(pages!.entry, pages!.numbers, true));
       const replaces = pages?.entry.generation;
       const base = await this.takeTurn((memory, pause) => {
-        const options = { generation, kinds, sliceBytes, pause };
-        return slice === undefined ? numberPostingSegments(pages, movable, options, operation, memory)
-          : rewritePostingSlice(pages!, slice, numbered, options, operation, memory);
+        const options = { generation, kinds, sliceBytes, pause }, counted = (segment: PostingPageSegment) => segment.through(operation);
+        return slice === undefined ? numberPostingSegments(pages?.through(operation), movable.map(counted), options, operation, memory)
+          : rewritePostingSlice(pages!.through(operation), slice, numbered.map(counted), options, operation, memory);
       });
       if (!base) {
         // No row is left, so that nothing replaces the base and all segments up to these.
@@ -431,7 +435,7 @@ export class PostingIndex {
     if (prepared) {
       const { complete, revision } = prepared, has = (revision: number) => this.segments.some(({ entry }) => entry.revision === revision);
       if (revision !== previous?.revision && !has(revision)) return supersede();
-      const base = await openBase(prepared, stored!, kinds, this.store, this.options, this.shared.cache, this.base);
+      const base = await openBase(prepared, stored!, kinds, this.store, this.options, this.shared.cache, this.base, operation);
       // The base numbers the rows of each segment, unless a merge took them.
       if (!base.pages.keptRevisions.every(has)) return supersede();
       return this.publish(base, this.segments.filter(({ entry }) => entry.revision > complete), current, generation, operation, signal);
@@ -448,13 +452,14 @@ export class PostingIndex {
       if (first < entry!.first) at = segments.length;
     }
     if (segments.length === this.segments.length) return supersede();
-    if (entry!.weight) segments.splice(at, 0, await openSegment(entry!, kinds, this.store, this.options, this.shared.cache));
+    if (entry!.weight) segments.splice(at, 0, await openSegment(entry!, kinds, this.store, this.options, this.shared.cache, operation));
     return this.publish(entry!.first ? this.base : undefined, segments, current, generation, operation, signal);
   }
 
+  private get mergeLimit(): number { return this.options.maxMergeDocuments ?? 16384; }
   /** The oldest segment without ordinals smaller than twice everything after it, once that exceeds a row list. */
   private dueStart(rows: number): number {
-    const limit = this.options.maxMergeDocuments ?? 16384;
+    const limit = this.mergeLimit;
     const { length: numbered } = this.numbered;
     let start = this.segments.length, newer = rows;
     for (let index = start - 1; index >= numbered; index--) {
@@ -469,7 +474,7 @@ export class PostingIndex {
   /** The oldest segments as far as they are row lists, up to the rows of one merge, but at least one. */
   private get leadingRows(): Segment[] {
     const leading: Segment[] = [];
-    let left = this.options.maxMergeDocuments ?? 16384;
+    let left = this.mergeLimit;
     for (const segment of this.segments) {
       if (!segment.rows || leading.length && segment.entry.weight > left) break;
       leading.push(segment);
@@ -484,13 +489,13 @@ export class PostingIndex {
   ): Promise<Segment | undefined> {
     const { kinds } = this.root;
     for (const { entry } of segments) operation.stats.mergedDocuments += entry.weight;
-    const merged = segments.map(({ rows, pages }) => rows ?? pages!);
+    const merged = segments.map(({ rows, pages }) => rows ?? pages!.through(operation));
     // Nothing is older than the first segment without a base, so deletions there have no use.
     const dropEmpty = !this.base && segments[0] === this.segments[0];
     const options = { generation, kinds, first: segments[0]?.entry.first ?? revision, revision, dropEmpty, pages };
     const entry = await this.takeTurn((memory, pause) =>
       mergePostingSegments(merged, rows, { ...options, pause }, operation, memory));
-    return entry && openSegment(entry, kinds, this.store, this.options, this.shared.cache);
+    return entry && openSegment(entry, kinds, this.store, this.options, this.shared.cache, operation);
   }
 
   /** Run one merge at a time, with the memory of the previous one. */
@@ -555,18 +560,26 @@ function pageSegment(pages: PostingPageSegment, options: PostingIndexOptions, ca
 
 async function openSegment(
   entry: PostingSegmentEntry, kinds: readonly string[], store: PostingByteStore,
-  options: PostingIndexOptions, cache: PostingIndexCache
+  options: PostingIndexOptions, cache: PostingIndexCache, opening = store
 ): Promise<Segment> {
-  const segment = await openPostingSegment(entry, kinds, store);
-  return segment instanceof PostingRows ? { entry, rows: segment } : pageSegment(segment, options, cache);
+  const segment = await openPostingSegment(entry, kinds, opening);
+  return segment instanceof PostingRows ? { entry, rows: segment } : pageSegment(segment.through(store), options, cache);
 }
 
-async function openForSearch(segment: Segment, isOldest: boolean): Promise<void> {
+async function openForSearch(segment: Segment, isOldest: boolean, cache: PostingIndexCache): Promise<void> {
   const { reader, pages } = segment;
   await reader?.open();
   if (isOldest || !pages?.empty.length || segment.deletions) return;
-  const ids = await reader!['objectIds'](pages.empty);
-  segment.deletions = PostingRows.pack(ids.map((id) => ({ id, names: null })), new Map());
+  // The IDs can be in more pages than the cache holds. Keep evicted ones until all were used.
+  const endReads = cache.begin();
+  let completed = false;
+  try {
+    const ids = await reader!['objectIds'](pages.empty);
+    segment.deletions = PostingRows.pack(ids.map((id) => ({ id, names: null })), new Map());
+    completed = true;
+  } finally {
+    endReads(completed);
+  }
 }
 
 const segmentBytes = (segments: readonly PostingPageSegment[]): number => segments.reduce((sum, { entry }) => sum + entry.bytes, 0);
@@ -580,9 +593,9 @@ async function loadBase(
 }
 async function openBase(
   entry: PostingBaseEntry, stored: PostingBaseReference, kinds: readonly string[], store: PostingByteStore,
-  options: PostingIndexOptions, cache: PostingIndexCache, known?: Base
+  options: PostingIndexOptions, cache: PostingIndexCache, known?: Base, opening = store
 ): Promise<Base> {
-  const pages = await PostingBase.open(entry, kinds, store, known?.pages);
+  const pages = await PostingBase.open(entry, kinds, store, known?.pages, opening);
   const reader = new PostingReader(pages.manifest, pages, { maxMatchedTerms: options.maxMatchedTerms });
   reader['shareCache'](cache, pages);
   return { stored, pages, reader };

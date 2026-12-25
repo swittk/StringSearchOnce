@@ -501,7 +501,7 @@ export class FullTextIndex {
     };
     if (root.ordinals + effective.filter(({ after }) => after).length > 0xffffffff)
       throw new Error('No ordinals are left for new documents. Create the index again');
-    const { generation } = options, catalogStore = this.catalogStore(stats);
+    const { generation } = options, catalogStore = this.catalogStore(stats, options.signal);
     const versionKeys = effective.map(change => versionKey(change.id));
     const oldVersions = await readVersions(catalogStore, root.catalog, versionKeys); check();
     const keys = base.slices.map(({ first }) => Buffer.from(first));
@@ -633,8 +633,9 @@ export class FullTextIndex {
       retiredStreams: [...unusedStreams(baseStreams(root.base), manifest.base), ...finished.map(segment => runStream(segment.manifest))] };
   }
 
-  private catalogStore(stats: FullTextIndexWriteStats): FullTextByteStore {
-    return { read: (generation, stream, offset, length) => {
+  private catalogStore(stats: FullTextIndexWriteStats, signal?: AbortSignal): FullTextByteStore {
+    return { read: async (generation, stream, offset, length) => {
+      checkSignal(signal);
       stats.catalogReadCalls++; stats.catalogReadBytes += length;
       return this.store.read(generation, stream, offset, length);
     } };

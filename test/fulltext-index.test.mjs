@@ -965,3 +965,36 @@ test('a slice keeps correcting the count of a list after its own rows of it are 
   index = await compact(t, parent, index, bytes, async latest => { index = latest; await check(); });
   await verify(t, parent, index, live, analyzer, bytes);
 });
+
+test('a search without results reports cancellation during any of its reads', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer(), reason = new Error('stop searching');
+  const rows = Array.from({ length: 3000 }, (_, i) => ({ id: 'row-' + i, fields: ['common word' + i % 7, 'text' + i] }));
+  const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields, analyzer }, bytes);
+  const { read } = bytes, asked = { ...request(new Map()), mode: 'and' };
+  for (const text of ['missing common', 'common missing']) for (let last = 1, more = true; more; last++) {
+    const index = await FullTextIndex.open(created.reference, bytes), controller = new AbortController();
+    let count = 0;
+    bytes.read = async function(...range) {
+      const result = await read.apply(this, range);
+      if (++count === last) controller.abort(reason);
+      return result;
+    };
+    const search = index.search({ ...asked, text, signal: controller.signal });
+    if (await search.then(({ results }) => { assert.deepEqual(results, []); return true; }, error => { assert.equal(error, reason); return false; })) {
+      assert(count < last && last > 1); more = false;
+    }
+    bytes.read = read;
+  }
+});
+
+test('position statistics include the pass before a fallback', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
+  const rows = Array.from({ length: 200 }, (_, i) => ({ id: 'row-' + i, fields: ['alpha beta ' + 'alpha '.repeat(i % 4), 'beta alpha'] }));
+  const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields, analyzer }, bytes);
+  const index = await open(t, created.reference, bytes), asked = { mode: 'phrase', limit: 5 };
+  const single = await index.search(request(new Map(rows.map(row => [row.id, row])), asked));
+  const both = await index.search(request(new Map(), asked));
+  assert.equal(single.stats.shortlistFallbacks, 0); assert.equal(both.stats.shortlistFallbacks, 1);
+  assert(single.stats.hybridPositionBlocks > 0);
+  assert.equal(both.stats.hybridPositionBlocks, 2 * single.stats.hybridPositionBlocks);
+});

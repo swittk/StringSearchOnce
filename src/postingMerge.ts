@@ -418,21 +418,26 @@ async function mergePostings(
   const writer = new PostingSegmentWriter(generation, store, memory.writes);
   const builder = new PostingPageBuilder({ ...postingSegmentPageSizes, generation, kinds }, (kind, _page, bytes) => writer.add(kind, bytes));
   const inputs: MergeInput[] = [], { terms } = memory, pace = new Pace(options.pause);
+  // The input with the next ID of each source, and the end of its inputs. Those of a long row list follow one another.
+  const next: number[] = [], ends: number[] = [];
   for (const source of sources) {
+    next.push(inputs.length);
     if (source instanceof PostingPageSegment) inputs.push(new PageInput(source, memory));
     else for (let start = 0; start < source.length; start += rowGroup)
       inputs.push(new RowInput(source, start, kinds, terms));
+    ends.push(inputs.length);
   }
   const empty: number[] = [];
   const positions = new Float64Array(inputs.length);
   // The inputs whose current row has the least ID.
-  const equal = new Uint32Array(inputs.length);
+  const equal = new Uint32Array(sources.length);
   for (const input of inputs) input.remap = new Uint32Array(input.documents).fill(dropped);
   await Promise.all(inputs.map((input) => input.advanceId()));
   for (;;) {
     let count = 0;
-    for (let index = 0; index < inputs.length; index++) {
-      const input = inputs[index]!;
+    for (let source = 0; source < sources.length; source++) {
+      if (inputs[next[source]!]!.idsEnded && next[source]! + 1 < ends[source]!) next[source]!++;
+      const index = next[source]!, input = inputs[index]!;
       if (input.idsEnded) continue;
       const order = count ? compareId(input, inputs[equal[0]!]!) : 0;
       if (order > 0) continue;
@@ -482,6 +487,41 @@ export class Pace {
   }
 }
 
+/** The inputs that have a term, with the least one first. A large update has hundreds. */
+class TermQueue {
+  /** No input sorts before the one at half its place. */
+  private readonly heap: MergeInput[] = [];
+  constructor(inputs: readonly MergeInput[]) {
+    for (const input of inputs) this.add(input);
+  }
+  get least(): MergeInput | undefined { return this.heap[0]; }
+  add(input: MergeInput): void {
+    if (input.ended) return;
+    const { heap } = this;
+    let at = heap.length;
+    for (; at; at = (at - 1) >>> 1) {
+      const parent = heap[(at - 1) >>> 1]!;
+      if (compareTerm(parent, input.codes, input.length) <= 0) break;
+      heap[at] = parent;
+    }
+    heap[at] = input;
+  }
+  /** Remove the least one. */
+  take(): void {
+    const { heap } = this, last = heap.pop()!, { length } = heap;
+    if (!length) return;
+    let at = 0;
+    for (let child = 1; child < length; child = 2 * at + 1) {
+      const right = heap[child + 1];
+      if (right && compareTerm(right, heap[child]!.codes, heap[child]!.length) < 0) child++;
+      if (compareTerm(heap[child]!, last.codes, last.length) >= 0) break;
+      heap[at] = heap[child]!;
+      at = child;
+    }
+    heap[at] = last;
+  }
+}
+
 /** Write the lists from the current terms of the inputs up to `until`, joined by term. */
 export async function mergeTerms(
   inputs: readonly MergeInput[], until: string | undefined, builder: PostingPageBuilder, memory: PostingMergeMemory,
@@ -490,25 +530,20 @@ export async function mergeTerms(
 ): Promise<void> {
   const { ordinals } = memory, { chunkIds } = builder, limit = until === undefined ? undefined : postingCodes(until);
   // The inputs that have the current term.
-  const equal: MergeInput[] = [];
+  const equal: MergeInput[] = [], queue = new TermQueue(inputs);
   let term = new Uint16Array(256);
   for (;;) {
-    let least: MergeInput | undefined;
-    for (let index = 0; index < inputs.length; index++) {
-      const input = inputs[index]!;
-      if (!input.ended && (!least || compareTerm(input, least.codes, least.length) < 0)) least = input;
-    }
+    const { least } = queue;
     if (!least || limit && compareTerm(least, limit, limit.length) >= 0) break;
     // Inputs reuse their buffers when they advance.
     const { length } = least;
     if (length > term.length) term = new Uint16Array(2 * length);
     for (let at = 0; at < length; at++) term[at] = least.codes[at]!;
     let postings = 0, count = 0, written = 0;
-    for (let index = 0; index < inputs.length; index++) {
-      const input = inputs[index]!;
-      if (input.ended || compareTerm(input, term, length)) continue;
+    for (let input = queue.least; input && !compareTerm(input, term, length); input = queue.least) {
       equal[count++] = input;
       postings += input.postings;
+      queue.take();
     }
     const rows = postings > listRows ? listRows : Infinity;
     for (let before = rows, more = true; more; before += rows) {
@@ -532,8 +567,9 @@ export async function mergeTerms(
       if (pace.isOver(true)) await pace.rest();
     }
     for (let index = 0; index < count; index++) {
-      const pending = equal[index]!.advanceTerm();
+      const input = equal[index]!, pending = input.advanceTerm();
       if (pending) await pending;
+      queue.add(input);
     }
     if (!written) continue;
     builder.endTerm(written);

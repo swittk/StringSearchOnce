@@ -369,6 +369,40 @@ test('an update merges the backlog when compaction never runs', async () => {
   assert.ok(state.index.segmentEntries.length < 12);
   assert.ok(state.index.cacheUsage().rows <= 8192);
   await assertSameSearch(state.index, state.rows, 'oracle');
+  // Also if no two of its lists may be merged.
+  const limited = await indexed(30, { maxMergeDocuments: 400 }, 700);
+  assert.ok(limited.index.cacheUsage().rows <= 8192 + 2048);
+  await assertSameSearch(limited.index, limited.rows, 'oracle');
+});
+
+test('deleted rows stay hidden when their IDs take more pages than the cache holds', async () => {
+  const rows = new Map(), store = new MemoryPostingStore();
+  for (let number = 0; number < 20480; number++) rows.set(idOf(number), title('alpha'));
+  let { index } = await PostingIndex.create(
+    { generation: 'g0', kinds, initial: { documents: ordered(rows), ...buildLimits } }, store, { cacheBytes: 1048576 });
+  ({ index } = await index.update([...rows.keys()].map((id) => ({ id, names: null })), { generation: 'g1' }));
+  assert.ok(index.segmentEntries[0].posting);
+  const { results } = await index.search({ text: 'alpha', limit: 50, signingKey, ...source(rows) });
+  assert.deepEqual(results, []);
+});
+
+test('the statistics of updates and compaction include every read', async () => {
+  const store = new MemoryPostingStore(), ids = Array.from({ length: 9000 }, (_, number) => idOf(number));
+  let index, before = 0, steps = 0;
+  const count = ({ stats, index: next }) => {
+    assert.equal(store.reads - before, stats.readCalls);
+    before = store.reads;
+    return next;
+  };
+  index = count(await PostingIndex.create(
+    { generation: 'g0', kinds, initial: { documents: ordered(new Map(ids.slice(0, 3000).map((id) => [id, title('alpha ' + id)]))), ...buildLimits } }, store));
+  for (let update = 1; update < 4; update++)
+    index = count(await index.update(ids.slice(update * 1500, update * 1500 + 3000).map((id) => ({ id, names: title('beta ' + id) })), { generation: 'g' + update }));
+  for (let step; (step = await index.compact({ generation: 'c' + steps })); steps++) {
+    count(step);
+    index = count(await index.publishCompaction(step, { generation: 'r' + steps }));
+  }
+  assert.ok(steps > 2 && before > 20);
 });
 
 test('ordinary updates read neither the initial build nor source rows', async () => {

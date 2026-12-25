@@ -269,10 +269,11 @@ They work a few milliseconds at a time and pause while a short update is being
 written, so other requests keep running.
 
 If compaction does not run or falls behind, an update merges the backlog of row
-lists itself once about 8,000 rows are pending. That update takes much longer,
-and a step it overtakes returns `superseded`. Await the running step before
-writing more when updates arrive faster than it finishes. A larger update builds
-its posting pages directly.
+lists itself once about 8,000 rows are pending. If `maxMergeDocuments` is too low
+for that, it turns only the newest list and its own rows into pages. That update
+takes much longer, and a step it overtakes returns `superseded`. Await the running
+step before writing more when updates arrive faster than it finishes. A larger
+update builds its posting pages directly.
 
 A `conflict` result means another writer won: reopen its reference and retry. A
 step can be published again there. Each result lists `retired` streams, which can

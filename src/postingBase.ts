@@ -178,14 +178,16 @@ export class PostingBase implements PostingPageStore {
 
   /** Open a base with the segments which it shares with `known`. */
   static async open(
-    entry: PostingBaseEntry, kinds: readonly string[], store: PostingByteStore, known?: PostingBase
+    entry: PostingBaseEntry, kinds: readonly string[], store: PostingByteStore, known?: PostingBase,
+    /** Reads what opening needs. */
+    opening = store
   ): Promise<PostingBase> {
     const name = ({ generation, stream }: PostingBaseStream) => generation + '\n' + stream;
     const opened = new Map((known ? [...known.ids, ...known.parts.map(({ pages }) => pages)] : []).map((pages) => [name(pages.entry), pages]));
-    const open = async (segment: PostingSegmentEntry) => opened.get(name(segment)) ?? PostingPageSegment.open(segment, kinds, store);
+    const open = async (segment: PostingSegmentEntry) => opened.get(name(segment)) ?? (await PostingPageSegment.open(segment, kinds, opening)).through(store);
     const { numbers: stored, slices, numbering } = entry, shared = known?.entry.numbers;
     let numbers: Numbers = !stored ? { maps: new Map(), moved: new Map() }
-      : shared?.generation === stored.generation ? known!.numbers : await readNumbers(stored, store);
+      : shared?.generation === stored.generation ? known!.numbers : await readNumbers(stored, opening);
     // Later steps leave the rows and maps in the stream that no slice needs any more.
     const oldest = Math.min(...slices.map(({ revision }) => revision)), used = new Set(slices.map(({ numbering }) => numbering));
     numbers = {
@@ -205,6 +207,13 @@ export class PostingBase implements PostingPageStore {
       next.postings += manifest.postingPages;
     }
     return new PostingBase(entry, kinds, ids, parts, numbers);
+  }
+
+  /** The same base read through another store. */
+  through(store: PostingByteStore): PostingBase {
+    const { entry, manifest: { kinds }, ids, parts, numbers } = this;
+    return new PostingBase(entry, kinds, ids.map((pages) => pages.through(store)),
+      parts.map((part) => ({ ...part, pages: part.pages.through(store) })), numbers);
   }
 
   /** The slice of a page. */

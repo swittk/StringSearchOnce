@@ -1410,6 +1410,7 @@ export class CompactTextReader {
       const weightedDomain = original31 || generic;
       await openCursors(this, tokens, { groups, cursors, slots, byTerm, corpus, limit, stats, query, signal, check,
         weightedDomain, profile: generic ? weights : undefined });
+      check();
       if (limit === 0 || !tokens.length || !cursors.length || (mode !== 'or' && groups.some(group => !group.length)))
         return { results: [], stats: completedStats(stats), complete: true, expansion };
       const total = corpus?.documents ?? this.manifest.documents;
@@ -1417,7 +1418,7 @@ export class CompactTextReader {
       const orderedMode = mode === 'phrase' || mode === 'near';
       // Position-only counters appear on the first successful read or decode.
       // Keep them separate until the query publishes its flat statistics.
-      if (orderedMode && this.manifest.positions) stats.positionCounters = {};
+      if (orderedMode && this.manifest.positions) stats.positionCounters ??= {};
       // [1,1] uses stored maxima; guarded [3,1] uses outward-transformed query-private maxima.
       const weighted31 = weightedDomain && cursors.every(cursor => cursor.weightedConstant !== undefined);
       const bounded = weights[0] === 1 && weights[1] === 1 || weighted31;

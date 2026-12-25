@@ -96,6 +96,10 @@ export class PostingPageSegment implements PostingPageStore {
     return new PostingPageSegment(entry, kinds, store, pages, table.slice(at, at + emptyCount));
   }
 
+  /** The same segment read through another store, which can count the traffic of one operation. */
+  through(store: PostingByteStore): PostingPageSegment {
+    return new PostingPageSegment(this.entry, this.manifest.kinds, store, this.pages, this.empty);
+  }
   pageBytes(kind: PostingPageKind, page: number): number {
     return this.pages.get(kind)!.lengths[page]!;
   }
