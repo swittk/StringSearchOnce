@@ -178,6 +178,7 @@ export class BlockCursor {
     try {
       do {
         const value = await pending;
+        if (this.signal?.aborted) throw this.signal.reason;
         pending = this.drainSeekPage(state.phase, state.target, state.low, state.high,
           state.step, state.probe, state.found, value);
       } while (pending);
@@ -1327,7 +1328,7 @@ async function traverse(traversal) {
         waiting = drainIdentity(traversal);
       else waiting = drainTraversal(traversal);
       if (!waiting) break;
-      if (waiting !== traversal) traversal.value = await waiting;
+      if (waiting !== traversal) { traversal.value = await waiting; traversal.check(); }
     }
   } finally {
     traversal.value = undefined; traversal.activeCursor = undefined;

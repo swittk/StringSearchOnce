@@ -109,6 +109,11 @@ test('seek continuations resume delayed probes and head loads without replay', {
     assert.deepEqual(data.loads, []);
     assert.equal(data.cursor.at, 0);
   }
+  const data = seekFixture({ pauseOrdinal: 8 }), controller = new AbortController(), reason = Symbol('cancelled');
+  data.cursor.signal = controller.signal;
+  const rejection = rejectsSame(data.cursor.seek(74), reason);
+  controller.abort(reason); data.release.resolve(); await rejection;
+  assert.deepEqual(data.accesses, [1, 2, 4, 8]);
 });
 
 const words = text => text ? text.toLowerCase().trim().split(/\s+/u) : [];
@@ -431,6 +436,21 @@ test('traversal continuations preserve falsy failures cancellation and cleanup b
         owner.close();
       }
     }
+});
+
+test('a search cancelled while one cursor advances does not advance another', async () => {
+  const data = await fixture(), { reader, close } = await runtime(data), createCursor = reader.createCursor.bind(reader);
+  const controller = new AbortController(), reason = Symbol('cancelled');
+  let advances = 0;
+  reader.createCursor = (...values) => {
+    const cursor = createCursor(...values), next = cursor.next.bind(cursor);
+    cursor.next = async () => { advances++; await next(); controller.abort(reason); };
+    return cursor;
+  };
+  try {
+    await rejectsSame(reader.search({ text: 'alpha beta', mode: 'or', limit: 5, signal: controller.signal, fetchSources: () => assert.fail() }), reason);
+    assert.equal(advances, 1);
+  } finally { close(); }
 });
 
 test('cursor exhaustion is distinct from high unsigned document ordinals', () => {

@@ -1143,3 +1143,30 @@ test('a compaction step stops after the read of identities during which it was c
     assert.equal(after, 0, name);
   }
 });
+
+test('a slice which only corrects the count of a list still continues it', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer(), live = new Map();
+  for (let i = 0; i < 2500; i++) live.set('row-' + i, { id: 'row-' + i, fields: i % 50 ? ['middle '.repeat(1 + i % 7), ''] : ['first', ''] });
+  const created = await FullTextIndex.create(input(live.values()), { ...options(parent, { sliceBytes: 1024 }), getId, getFields, analyzer }, bytes);
+  let index = await open(t, created.reference, bytes);
+  const { slices } = index.manifest.base, last = slices.at(-1), find = index.reader.finder(bytes), rows = [];
+  assert.equal(last.first, 'middle'); assert(last.ordinal > 0);
+  for (const { id, fields } of live.values()) if (fields[0] !== 'first') rows.push([await find(versionKey(id)), id]);
+  rows.sort(([a], [b]) => b - a);
+  const remove = async ids => {
+    const changes = ids.map(id => ({ id, before: live.get(id).fields, after: null }));
+    index = await index.reopen((await index.update(changes, options(parent), bytes)).reference);
+    for (const id of ids) live.delete(id);
+    index = await compact(t, parent, index, bytes);
+    const { results } = await index.search(request(live, { text: 'middle', limit: 2500 }));
+    assert.equal(results.length, [...live.values()].filter(({ fields }) => fields[0] !== 'first').length);
+    await verify(t, parent, index, live, analyzer, bytes);
+  };
+  const tail = rows.filter(([ordinal]) => ordinal >= last.ordinal).map(([, id]) => id);
+  await remove([...tail, rows.at(-1)[1]]);
+  const { rows: left, adjust } = index.manifest.base.slices.at(-1);
+  assert.equal(left, 0); assert.deepEqual(adjust, [['middle', -1]]);
+  // The slice is due again only for its revision.
+  await remove(['row-0']);
+  assert.equal(index.manifest.base.slices.at(-1).ordinal, last.ordinal);
+});

@@ -254,8 +254,9 @@ step does the first of these which is worthwhile:
   how many postings each range of terms lacks.
 - Rewrite one slice of the base, which holds the lists of a range of terms, with
   the new rows and without replaced ones. A slice is due when it lacks 1/64 of its
-  postings. Slices have about `sliceBytes` (4 MiB by default), which bounds the
-  work, memory and storage of the step. A segment retires when no slice lacks its
+  postings. Slices have about `sliceBytes` (4 MiB by default), which keeps
+  the step small. It is a target: a slice ends after a whole term, and an existing
+  one is always rewritten as a whole. A segment retires when no slice lacks its
   postings.
 
 A slice that lacks nothing is neither read nor written. If rows were inserted or

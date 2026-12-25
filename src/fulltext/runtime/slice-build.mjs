@@ -187,7 +187,8 @@ async function writeSlices(options, { parts, runs, until, dead, cut, count }) {
       if (term === undefined) break;
       while (adjusted[0] === term) adjusted.shift();
       check();
-      if (writer.bytes >= cut && (written.length + 1 < count || writer.bytes >= 1.5 * cut)) {
+      // Without rows there is nothing to cut, only counts to correct.
+      if (writer.bytes && writer.bytes >= cut && (written.length + 1 < count || writer.bytes >= 1.5 * cut)) {
         await end();
         writer = new SliceWriter(context, written.length); head = { first: term };
       }

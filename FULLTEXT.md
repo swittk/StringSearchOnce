@@ -488,12 +488,15 @@ lengths. Keep old snapshot storage until its readers settle.
 ### Segment compaction and write amplification
 
 Updates leave the base untouched. Each writes one run. Its
-weight is the number of new documents, their tokens and the obsolete rows of the
-batch. It absorbs the chronological tail while the older run's weight is less
-than twice the combined new weight, and replaces that suffix with the sum of the
-input weights. Retained weights therefore decrease by at least a factor of two
-from oldest to newest. The number of runs is logarithmic in the indexed work
-accumulated since the base was created.
+weight is the number of its changes and of their rows: one for each distinct term
+of a new document, and of each old one that is replaced or deleted.
+Rows of older runs which are already in the base do not count. The new run
+absorbs the oldest run whose weight is less than twice that of everything after
+it, and all runs since. Runs which a compaction step is moving stay. A merged run
+has the weight of what is left in it, without obsolete rows that met their
+posting. Each run which remains therefore weighed at least twice as much as all
+after it, so the number of runs is logarithmic in the indexed work accumulated
+since the base was created.
 
 Each run covers a disjoint revision interval. A document's latest write revision
 continues to resolve to that interval, so compaction does not rewrite every live
