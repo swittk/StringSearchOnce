@@ -207,7 +207,7 @@ export function compileAnalyzer(profile = defaultAnalyzer) {
     // Walk forward once, following every start whose next words may still
     // match. Without one, skip to the next occurrence of the first term.
     orderedProbe = (folded, terms, slop) => {
-      for (const term of terms) if (!folded.includes(term)) return false;
+      for (const term of new Set(terms)) if (!folded.includes(term)) return false;
       const first = terms[0], cursor = new WordCursor(segmenter, folded);
       const matched = [], skipped = [], exact = slop === 0;
       // For an exact phrase, how many first terms also end each of its prefixes.

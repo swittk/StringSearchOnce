@@ -613,8 +613,8 @@ export async function rewritePostingSlice(
   const until = slices[end]?.first, added = slices.length ? segments.filter(({ entry }) => entry.revision > known) : segments;
   const inputs: PageInput[] = [], sources = end - begin + added.length;
   const taken = new Set(added.map(({ entry }) => entry.revision)), pace = new Pace(pause);
-  const newestRows = async (lists: readonly Uint32Array[]) => {
-    const newest = new NewestRows(lists);
+  const newestRows = async (lists: readonly Uint32Array[], copies?: readonly Uint32Array[]) => {
+    const newest = new NewestRows(lists, copies);
     while (newest.merge(4096)) if (pace.isOver(true)) await pace.rest();
     return newest;
   };
@@ -624,7 +624,8 @@ export async function rewritePostingSlice(
     const { replaced } = await newestRows(lists.map(([, ordinals]) => ordinals)), { pages } = base.parts[index]!;
     inputs.push(new PageInput(pages, memory, sources, new SliceRows(numbers.maps.get(slices[index]!.numbering), () => replaced)));
   }
-  const { remaps } = await newestRows(added.map(({ entry }) => numbers.moved.get(entry.revision)!));
+  const moved = added.map(({ entry }) => numbers.moved.get(entry.revision)!), remaps = moved.map((list) => list.slice());
+  await newestRows(moved, remaps);
   for (const [index, segment] of added.entries()) {
     const input = new PageInput(segment, memory, sources);
     input.remap = remaps[index]!;
@@ -663,17 +664,15 @@ class ListQueue extends InputQueue<ListPlace> {
   }
 }
 
-/** Keeps each ordinal in the newest of the lists only. */
+/** Joins the ordinals of lists. Copies of the lists, if given, keep each one in the newest list only. */
 class NewestRows {
-  readonly remaps: Uint32Array[];
   private readonly places: ListPlace[];
   private readonly queue: ListQueue;
   /** The lists at rows without an ordinal. */
   private readonly waiting: number[] = [];
   private readonly all: Uint32Array;
   private count = 0;
-  constructor(lists: readonly Uint32Array[]) {
-    this.remaps = lists.map((list) => list.slice());
+  constructor(lists: readonly Uint32Array[], private readonly copies?: readonly Uint32Array[]) {
     this.places = lists.map((list) => ({ list, at: 0 }));
     this.queue = new ListQueue(this.places);
     for (let place = 0; place < lists.length; place++) if (lists[place]![0] === dropped) this.waiting.push(place);
@@ -698,15 +697,15 @@ class NewestRows {
       const place = queue.least;
       if (place === undefined) break;
       queue.take();
-      const input = places[place]!, { list } = input, remap = this.remaps[place]!;
+      const input = places[place]!, { list } = input, copy = this.copies?.[place];
       const other = queue.least === undefined ? undefined : places[queue.least]!, until = other ? other.list[other.at]! : dropped;
       let { at } = input;
       // Take what comes before the next ordinal of the other lists.
       do {
         const ordinal = list[at]!;
         // The newest list with an ordinal came first.
-        if (ordinal === last) remap[at] = dropped;
-        else all[count++] = last = ordinal;
+        if (ordinal !== last) all[count++] = last = ordinal;
+        else if (copy) copy[at] = dropped;
         at++;
         entries--;
       } while (entries > 0 && at < list.length && list[at]! < until);

@@ -98,6 +98,10 @@ test('phrases of repeated words match exactly in bounded work', () => {
   const count = 2000, counted = values => new Proxy(values, { get: (target, key) => { reads++; return target[key]; } });
   assert.equal(probe('alpha '.repeat(count - 1) + 'beta', counted(Array(count).fill('alpha')), 0), false);
   assert(reads < 20 * count, reads + ' reads of phrase words');
+  let looks = 0;
+  class Counted extends String { includes(term) { looks++; return super.includes(term); } }
+  assert.equal(probe(new Counted('beta '.repeat(count) + 'alpha '.repeat(count)), Array(count).fill('alpha'), 0), true);
+  assert.equal(looks, 1);
   reads = 0;
   const positions = Array.from({ length: count }, (_, i) => 2 * i);
   assert.equal(orderedWithin(counted(Array(count).fill(positions)), 9), false);

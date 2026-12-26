@@ -307,6 +307,7 @@ class ListCursor implements Cursor {
   /** Go on to the next chunk if it begins with the current ordinal. */
   private enter(next: PostingChunk): boolean {
     if (next[4] !== this.current) return false;
+    this.tick();
     this.position++;
     this.clearCurrentChunk();
     return true;

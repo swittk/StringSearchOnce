@@ -595,8 +595,11 @@ test('a search passes any number of chunks that lost all rows', async () => {
     reader.lists.chunk = ([number]) => number === chunks - 1 ? end : lost;
     Object.defineProperty(reader.base, 'hasOlderSlices', { value: true, configurable: true });
     const page = { first: [chunks], lists: [0], fields: [0, chunks, 7, 7], ordinal: () => undefined };
-    const cursor = await reader.cursor({ ranges: [{ page, from: 0, to: 1 }], count: 1 }, { unchecked: 0 }, () => {});
+    let steps = 0;
+    const cursor = await reader.cursor({ ranges: [{ page, from: 0, to: 1 }], count: 1 }, { unchecked: 0 }, () => { steps++; });
     assert.equal(await cursor.seek(0), expected);
+    // Each chunk counts for the limit of the search.
+    assert.ok(steps >= chunks - 1, steps + ' steps');
   }
 });
 
