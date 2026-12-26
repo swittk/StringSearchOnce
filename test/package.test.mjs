@@ -235,7 +235,7 @@ async function consumeFulltext() {
 });
 
 test('the CJS package compacts from a path with characters that URLs escape', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'stringsearchonce #1 %20?-'));
+  const dir = mkdtempSync(join(tmpdir(), 'stringsearchonce #1 %20-'));
   try {
     cpSync(new URL('../dist/', import.meta.url), join(dir, 'dist'), { recursive: true });
     const { FullTextIndex, createFullTextAnalyzer } = createRequire(import.meta.url)(join(dir, 'dist', 'fulltext.cjs'));

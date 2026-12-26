@@ -205,7 +205,7 @@ function loadSpan(cursor, table, count) {
   checkPacket(cursor);
   const { meta, reader, stats } = cursor, bytes = reader.bytes;
   const span = meta.listSize ? bytes.listSpan(meta.listStart, meta.listSize, stats)
-    : bytes.range(HEADS, meta.headOffset, meta.headBytes, stats);
+    : bytes.range(HEADS, meta.headOffset, meta.headBytes, stats, cursor.signal);
   if (span instanceof Promise) return pendingSpan(cursor, table, count, span);
   return unpack(cursor, table, count, span);
 }
@@ -274,7 +274,7 @@ const add = (stats, name, count) => { stats[name] = (stats[name] ?? 0) + count; 
 export async function packetResidues(cursor) {
   const { reader, meta, block, stats, scratch } = cursor, { docs, counts } = block;
   checkPacket(cursor);
-  const data = await reader.bytes.range('postings.positions', meta.positionOffset, meta.positionBytes, stats);
+  const data = await reader.bytes.range('postings.positions', meta.positionOffset, meta.positionBytes, stats, cursor.signal);
   checkPacket(cursor);
   const rd = new PacketRansReader(data), check = () => checkPacket(cursor);
   const lengths = indexedPositionLengths(reader, stats, check);
@@ -340,7 +340,7 @@ export class ShortLists {
     await shortExtent(this, term.short, extent);
     this.heads = await shortFrame(this, extent);
     this.positions = new PacketRansReader(
-      await reader.bytes.range('postings.positions', extent.positionOffset, extent.positionBytes, stats));
+      await reader.bytes.range('postings.positions', extent.positionOffset, extent.positionBytes, stats, this.signal));
     checkPacket(this);
     this.own(this.heads, 0); this.own(this.positions, 1);
     stats.postingBytes += extent.headBytes + extent.positionBytes;

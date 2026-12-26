@@ -357,21 +357,23 @@ export class PagedBytes {
     if (stats) { stats.readCalls++; stats.bytes += bytes.length; stats.metadataPages += Number(!this.postingFile(file)); }
     return bytes;
   }
-  range(file, position, length, stats) {
+  /** `signal` stops the read of a range between its pages. */
+  range(file, position, length, stats, signal) {
     const page = Math.floor(position / PAGE_BYTES), offset = position % PAGE_BYTES;
     if (offset + length <= PAGE_BYTES) {
       const bytes = this.page(file, page, stats);
       if (bytes instanceof Promise) return this.readRangePage(bytes, offset, length);
       return bytes.subarray(offset, offset + length);
     }
-    return this.readMultiPageRange(file, position, length, stats);
+    return this.readMultiPageRange(file, position, length, stats, signal);
   }
   async readRangePage(pending, offset, length) {
     return (await pending).subarray(offset, offset + length);
   }
-  async readMultiPageRange(file, position, length, stats) {
+  async readMultiPageRange(file, position, length, stats, signal) {
     const result = Buffer.allocUnsafeSlow(length); let copied = 0;
     while (copied < length) {
+      if (signal?.aborted) throw signal.reason;
       const at = position + copied, bytes = await this.page(file, Math.floor(at / PAGE_BYTES), stats);
       const start = at % PAGE_BYTES, count = Math.min(bytes.length - start, length - copied);
       bytes.copy(result, copied, start, start + count); copied += count;

@@ -296,7 +296,7 @@ export class HybridCursor extends BlockCursor {
         ? span >= 2 * PAGE_BYTES && source.headPage
           ? source.headPage(Math.floor(headOffset / PAGE_BYTES), this.stats)
           : source.page('postings.heads', Math.floor(headOffset / PAGE_BYTES), this.stats)
-        : this.reader.bytes.range('postings.heads', headOffset, headBytes, this.stats);
+        : this.reader.bytes.range('postings.heads', headOffset, headBytes, this.stats, this.signal);
       if (bytes instanceof Promise) return this.readHead(bytes, single ? offset : 0, epoch, cacheEpoch);
       this.setHead(bytes, single ? offset : 0, decoder);
     } else {
@@ -336,7 +336,7 @@ export class HybridCursor extends BlockCursor {
     return points.subarray(offsets[at], offsets[at + 1]);
   }
   async readPositions() {
-    const bytes = await this.reader.bytes.range('postings.positions', this.meta.positionOffset, this.meta.positionBytes, this.stats);
+    const bytes = await this.reader.bytes.range('postings.positions', this.meta.positionOffset, this.meta.positionBytes, this.stats, this.signal);
     if (this.signal?.aborted) throw this.signal.reason;
     // The posting columns stay on the original head. Position readers
     // attach their output views to a separate query-owned record.

@@ -285,8 +285,8 @@ streams that the snapshot of the call does not use. Once no other call can still
 publish that step, open the current reference and keep those in its `streams`.
 Delete the others like `retired` ones.
 If storage fails so that it is unknown whether a call published, open the current
-reference first. If it is the one of the call, the `streams` of the snapshot before
-that the new one does not list are retired.
+reference first. The `streams` of the snapshot before the call that the current one
+does not list are retired, also if other calls have published since.
 
 Search order and eligibility match a complete rebuild. Every segment nominates
 IDs, and current names from `fetchSources` decide the rank. Cursors contain the

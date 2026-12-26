@@ -572,7 +572,9 @@ each. Create the index again after its documents were replaced several times ove
 
 Every snapshot between the steps is complete, and returns the same results and
 scores. `retiredStreams` names the streams which a step replaced. After an
-interruption, open the head and continue with `compact()`.
+interruption, open the head and continue with `compact()`. If it is unknown whether
+a call published, the `streams()` of the snapshot before it that the head does not
+list are retired, also if other calls have published since.
 
 `compact` runs the step in a worker thread, so that searches continue meanwhile and
 its memory is returned at the end. The thread calls the given storage through the

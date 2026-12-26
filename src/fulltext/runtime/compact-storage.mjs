@@ -70,9 +70,9 @@ export class CompactBytes extends PagedBytes {
     }
     return this.readPage(file, number, stats, epoch, cacheEpoch, record, key);
   }
-  range(file, position, length, stats) {
+  range(file, position, length, stats, signal) {
     if (file !== 'terms.bin' || !this.metadataInflater || !this.cache.admitRange)
-      return super.range(file, position, length, stats);
+      return super.range(file, position, length, stats, signal);
     const number = Math.floor(position / PAGE_BYTES), at = position % PAGE_BYTES;
     if (!Number.isSafeInteger(position) || position < 0 || !Number.isSafeInteger(length) ||
         length <= 0 || at + length > PAGE_BYTES)

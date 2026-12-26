@@ -261,8 +261,8 @@ export class ReadWindows {
 }
 class SequentialSliceBytes extends SliceBytes {
   listSpan(start, size, stats) { return this.window('postings.heads', start, size, stats); }
-  range(file, start, size, stats) {
-    return file === 'postings.positions' ? this.window(file, start, size, stats) : super.range(file, start, size, stats);
+  range(file, start, size, stats, signal) {
+    return file === 'postings.positions' ? this.window(file, start, size, stats) : super.range(file, start, size, stats, signal);
   }
   window(file, start, size, stats) {
     const found = this.windows.find(this, file, start, size);

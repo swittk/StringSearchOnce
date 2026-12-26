@@ -181,7 +181,7 @@ export class PostingIndex {
         await completeReads([base?.reader.open(), ...segments.map((segment, index) => openForSearch(segment, !base && !index, shared.cache))].map(async (opened) => opened));
       },
       openSession: (query, tick) => openPostingSegmentSession(
-        base ? [base, ...segments] : segments, root.kinds, query, tick
+        base ? [base, ...segments] : segments, this.numbered.length, root.kinds, query, tick
       ),
     };
   }

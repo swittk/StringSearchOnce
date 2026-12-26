@@ -63,3 +63,12 @@ export function decodePostingObjectIds(
 export function postingObjectIdAt(page: PostingObjectIdPage, index: number): string {
   return page.bytes.toString('latin1', page.offsets[index]!, page.offsets[index + 1]!);
 }
+export function hasPostingObjectId(page: PostingObjectIdPage, id: string): boolean {
+  let low = 0, high = page.offsets.length - 1;
+  while (low < high) {
+    const middle = (low + high) >>> 1, found = postingObjectIdAt(page, middle);
+    if (found === id) return true;
+    if (found < id) low = middle + 1; else high = middle;
+  }
+  return false;
+}

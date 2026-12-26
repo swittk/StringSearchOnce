@@ -386,6 +386,43 @@ test('deleted rows stay hidden when their IDs take more pages than the cache hol
   assert.deepEqual(results, []);
 });
 
+test('a search does not fetch the many rows that newer pages replaced', async () => {
+  const rows = new Map(), store = new MemoryPostingStore(), count = 20000, extra = 900;
+  const isKept = (number) => number % 400 === 7;
+  for (let number = 0; number < count; number++) rows.set(idOf(number), title('alpha'));
+  let { index } = await PostingIndex.create({ generation: 'g0', kinds, initial: { documents: ordered(rows), ...buildLimits } }, store);
+  const write = async (generation, from, to, text) => {
+    const changes = [];
+    for (let number = from; number < to; number++) if (text === 'alpha' || !isKept(number)) {
+      rows.set(idOf(number), title(text));
+      changes.push({ id: idOf(number), names: title(text) });
+    }
+    ({ index } = await index.update(changes, { generation }));
+  };
+  const check = async (current) => {
+    const found = [], fetched = { rows: 0 };
+    let cursor;
+    do {
+      const page = await current.searchPage({ text: 'alpha', limit: 20, cursor, signingKey, scopeKey: 'all', maxSourceCandidates: 1000, ...source(rows, fetched) });
+      found.push(...page.results.map(({ object }) => object.id));
+      cursor = page.nextCursor;
+      assert.ok(fetched.rows < 1000, 'fetched ' + fetched.rows);
+      fetched.rows = 0;
+    } while (cursor);
+    assert.deepEqual(found, [...rows.keys()].filter((id) => rows.get(id)[0].text === 'alpha').sort());
+  };
+  await write('g1', count, count + extra, 'alpha');
+  assert.ok(!index.segmentEntries[0].posting);
+  await write('g2', 0, count + extra, 'beta');
+  assert.ok(index.segmentEntries.at(-1).posting);
+  await check(index);
+  await check(await PostingIndex.open(store.current, store, { cacheBytes: 65536 }));
+  await write('g3', 100, 200, 'alpha');
+  await write('g4', 0, count / 2, 'gamma');
+  await check(index);
+  await compactAll(index, store, undefined, check);
+});
+
 test('the statistics of updates and compaction include every read', async () => {
   const store = new MemoryPostingStore(), ids = Array.from({ length: 9000 }, (_, number) => idOf(number));
   let index, before = 0, steps = 0;

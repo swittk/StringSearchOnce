@@ -15,7 +15,8 @@ import {
 import {
   encodeHybridGroup, decodeHybridGroup, SHORT_FRAME_TAG,
 } from '../src/fulltext/runtime/hybrid-descriptors.mjs';
-import { HybridTextReader, HybridMetadata } from '../src/fulltext/runtime/hybrid-storage.mjs';
+import { HybridCursor, HybridTextReader, HybridMetadata } from '../src/fulltext/runtime/hybrid-storage.mjs';
+import { PageCache, PagedBytes, PAGE_BYTES } from '../src/fulltext/runtime/paged-storage.mjs';
 import { resolveScoreFrame } from '../src/fulltext/runtime/score-dictionary.mjs';
 
 /** Independent inverse state transform for exact uniform-bit boundary vectors. */
@@ -177,6 +178,18 @@ test('cancelled position reads never publish a partial block', async () => {
   fixture.bytes.documentPage = async number => { abort.abort(reason); return { number }; };
   await assert.rejects(packetResidues(current), error => error === reason);
   assert.equal(current.masks, undefined);
+});
+
+test('a cancelled read of positions across pages starts no further page', async () => {
+  for (const load of [packetResidues, (current) => HybridCursor.prototype.readPositions.call(current)]) {
+    const reason = new Error('cancel positions'), abort = new AbortController(), file = 'postings.positions';
+    const store = { sizes: { [file]: 3 * PAGE_BYTES }, reads: 0,
+      async read(_name, _offset, length) { this.reads++; abort.abort(reason); return Buffer.alloc(length); } };
+    const bytes = new PagedBytes(store, new PageCache(0));
+    const meta = { positionOffset: PAGE_BYTES - 1, positionBytes: PAGE_BYTES + 2 };
+    await assert.rejects(load({ reader: { bytes }, meta, block: {}, stats: {}, scratch: {}, signal: abort.signal }), error => error === reason);
+    assert.equal(store.reads, 1);
+  }
 });
 
 test('final partial short groups reject trailing head and position state', async () => {

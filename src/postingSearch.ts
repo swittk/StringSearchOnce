@@ -332,6 +332,8 @@ export async function runPostingSearch<T, K extends number | string>(
 /** With several segments, finding ordinals ahead can cost many needless seeks. */
 const firstBatch = 6;
 const largestBatch = 128;
+/** More rows of one segment than this are worth the reads that find which of them newer pages replace. */
+const uncheckedRows = 128;
 
 /** One segment's candidates for one tier, in ID order. */
 interface Candidates {
@@ -343,18 +345,41 @@ interface Candidates {
 /** The first row from `number` on that can rank in a tier, or -1. */
 type RowFinder = (number: number) => number;
 
-/** Rows of one list, unless a newer list replaces them. */
+/** Newer rows replace whatever a segment says about their IDs, which it asks for in order. */
+class Replacements {
+  private asked = 0;
+  private members: ((id: string) => boolean | Promise<boolean>)[] | undefined;
+  constructor(private readonly rows: readonly PostingRows[], private readonly pages: readonly PostingReader[]) {}
+  has(id: string): boolean | Promise<boolean> {
+    if (this.rows.some((rows) => rows.has(id))) return true;
+    // The search ranks current names, so the few rows of an ordinary search need no reads here.
+    if (!this.pages.length || ++this.asked <= uncheckedRows) return false;
+    this.members ??= this.pages.map((reader) => reader['idMembership']());
+    return this.hasFrom(0, id);
+  }
+  private hasFrom(index: number, id: string): boolean | Promise<boolean> {
+    const members = this.members!;
+    for (; index < members.length; index++) {
+      const found = members[index]!(id);
+      if (found instanceof Promise) return found.then((has) => has || this.hasFrom(index + 1, id));
+      if (found) return true;
+    }
+    return false;
+  }
+}
+
+/** Rows of one list, unless a newer segment replaces them. */
 class RowCandidates implements Candidates {
   head: string | undefined;
   private at: number;
   constructor(
-    private readonly rows: PostingRows, private readonly newer: readonly PostingRows[],
+    private readonly rows: PostingRows, private readonly newer: Replacements,
     private readonly find: RowFinder, after: string | undefined
   ) {
     this.at = after === undefined ? 0 : rows.lowerBound(after);
     if (after !== undefined && rows.has(after)) this.at++;
   }
-  advance(): void {
+  advance(): void | Promise<void> {
     this.head = undefined;
     while (this.at >= 0 && this.head === undefined) {
       const number = this.find(this.at);
@@ -364,8 +389,14 @@ class RowCandidates implements Candidates {
       }
       this.at = number + 1;
       const id = this.rows.id(number);
-      if (!this.newer.some((rows) => rows.has(id))) this.head = id;
+      const replaced = this.newer.has(id);
+      if (replaced instanceof Promise) return this.settle(replaced, id);
+      if (!replaced) this.head = id;
     }
+  }
+  private async settle(replaced: Promise<boolean>, id: string): Promise<void> {
+    if (await replaced) await this.advance();
+    else this.head = id;
   }
 }
 
@@ -380,15 +411,16 @@ class PageCandidates implements Candidates {
   private failure: unknown;
   constructor(
     private readonly cursor: PostingTierCursor<number>, private readonly session: PostingSearchSession<number>,
-    /** Newer rows replace whatever this segment says about their IDs. */
-    private readonly newer: readonly PostingRows[],
+    private readonly newer: Replacements,
     /** Whether a kept segment nominates a row itself. */
     private readonly isPending?: (ordinal: number) => boolean
   ) {}
   advance(wanted: number): void | Promise<void> {
     while (this.at < this.ids.length) {
       const id = this.ids[this.at++]!;
-      if (!this.newer.some((rows) => rows.has(id))) {
+      const replaced = this.newer.has(id);
+      if (replaced instanceof Promise) return this.settle(replaced, id);
+      if (!replaced) {
         this.head = id;
         return;
       }
@@ -398,6 +430,10 @@ class PageCandidates implements Candidates {
       return this.fill();
     }
     this.head = undefined;
+  }
+  private async settle(replaced: Promise<boolean>, id: string): Promise<void> {
+    if (await replaced) await this.advance(0);
+    else this.head = id;
   }
   /** Collect the next batch, without a promise until the cursor needs a read. */
   private fill(): void | Promise<void> {
@@ -492,36 +528,42 @@ function rankedRowFinder(rows: PostingRows, kinds: readonly string[], query: Pre
 /** A row list, or pages with a list of the rows they delete from older segments. */
 export type PostingSearchSegment = Readonly<{ rows?: PostingRows; reader?: PostingReader; deletions?: PostingRows }>;
 
-/** Search every segment, oldest first, as one ID-ordered candidate stream per tier. */
+/**
+ * Search every segment, oldest first, as one ID-ordered candidate stream per tier.
+ * The base itself knows which of its rows the first `numbered` segments after it replace.
+ */
 export function openPostingSegmentSession(
-  segments: readonly PostingSearchSegment[], kinds: readonly string[],
+  segments: readonly PostingSearchSegment[], numbered: number, kinds: readonly string[],
   query: PreparedPostingQuery, tick: () => void
 ): PostingSearchSession<string> {
-  const newer: PostingRows[] = [];
-  const lists: { rows: PostingRows; newer: readonly PostingRows[]; ranked?: (tier: number) => RowFinder }[] = [];
-  const pages: { reader: PostingReader; session: PostingSearchSession<number>; newer: readonly PostingRows[] }[] = [];
+  const newerRows: PostingRows[] = [], newerPages: PostingReader[] = [];
+  const lists: { rows: PostingRows; newer: () => Replacements; ranked?: (tier: number) => RowFinder }[] = [];
+  const pages: { reader: PostingReader; session: PostingSearchSession<number>; newer: () => Replacements }[] = [];
   for (let index = segments.length - 1; index >= 0; index--) {
     const { rows, reader, deletions } = segments[index]!;
+    const rowLists = newerRows.slice(), readers = newerPages.slice(0, index ? undefined : newerPages.length - numbered);
+    const newer = () => new Replacements(rowLists, readers);
     if (rows) {
-      if (query.caseSensitive) lists.push({ rows, newer: newer.slice(), ranked: rankedRowFinder(rows, kinds, query) });
-      else if (rows.finder(query.words)(0) >= 0) lists.push({ rows, newer: newer.slice() });
-      newer.push(rows);
+      if (query.caseSensitive) lists.push({ rows, newer, ranked: rankedRowFinder(rows, kinds, query) });
+      else if (rows.finder(query.words)(0) >= 0) lists.push({ rows, newer });
+      newerRows.push(rows);
     } else {
-      pages.push({ reader: reader!, session: reader!['openSession'](query, tick), newer: newer.slice() });
-      if (deletions) newer.push(deletions);
+      pages.push({ reader: reader!, session: reader!['openSession'](query, tick), newer });
+      newerPages.push(reader!);
+      if (deletions) newerRows.push(deletions);
     }
   }
   return {
     openTier: async (tier, rank, after) => {
       const parts = foldedParts(tier, kinds, query);
       const streams: Candidates[] = lists.map(({ rows, newer, ranked }) =>
-        new RowCandidates(rows, newer, ranked ? ranked(rank) : rows.finder(parts), after));
+        new RowCandidates(rows, newer(), ranked ? ranked(rank) : rows.finder(parts), after));
       const cursors = await completeReads(pages.map(({ reader, session }) => after === undefined
         ? session.openTier(tier, rank, undefined)
         : reader['rankPosition'](rank, after).then((position) => session.openTier(tier, rank, position.key))));
       for (let index = 0; index < pages.length; index++) {
         const { reader, session, newer } = pages[index]!;
-        streams.push(new PageCandidates(cursors[index]!, session, newer, reader['isPending']()));
+        streams.push(new PageCandidates(cursors[index]!, session, newer(), reader['isPending']()));
       }
       return new MergedCandidates(streams);
     },

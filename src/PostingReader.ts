@@ -5,7 +5,7 @@ import {
   compactPostingChunk, copyPostingChunkRange, countPostingChunkRange, postingChunkOrdinal,
   postingChunkOrdinals, seekPostingChunk, type PostingChunkValues,
 } from './postingChunkValues';
-import { decodePostingObjectIds, postingObjectIdAt, type PostingObjectIdPage } from './postingObjectIds';
+import { decodePostingObjectIds, hasPostingObjectId, postingObjectIdAt, type PostingObjectIdPage } from './postingObjectIds';
 import {
   cachePostingObjectId, cachedPostingObjectId, postingObjectIdBlockBytes, postingObjectIdBlockSize,
   type PostingObjectIdBlock,
@@ -1316,6 +1316,37 @@ export class PostingReader {
       else high = mid;
     }
     return { tier, key: low - 1 };
+  }
+  /** Whether this segment has each of the ascending IDs that are asked for. */
+  private idMembership(): (id: string) => boolean | Promise<boolean> {
+    const { idPages } = this.manifest;
+    // Every page before `number` ends below the last ID that was asked for.
+    let number = -1, last = '';
+    let page: PostingObjectIdPage | undefined;
+    const use = (next: number, loaded: PostingObjectIdPage | undefined): void => {
+      number = next;
+      page = loaded;
+      if (loaded) last = postingObjectIdAt(loaded, loaded.offsets.length - 2);
+    };
+    const seek = async (id: string): Promise<boolean> => {
+      let low = number + 1, high = idPages, found: PostingObjectIdPage | undefined;
+      // The next ID is usually near, so the distance doubles until a page ends past it.
+      for (let step = 1; low < high; step *= 2) {
+        const at = found ? Math.floor((low + high) / 2) : Math.min(low + step, high) - 1;
+        const loaded = await this.readPage(this.idPages, at);
+        if (postingObjectIdAt(loaded, loaded.offsets.length - 2) < id) low = at + 1;
+        else {
+          high = at;
+          found = loaded;
+        }
+      }
+      use(high, found);
+      return found !== undefined && hasPostingObjectId(found, id);
+    };
+    return (id) => {
+      if (number === idPages) return false;
+      return page && id <= last ? hasPostingObjectId(page, id) : seek(id);
+    };
   }
   /** Find the ranked prefix of authorized matches in this generation. */
   private searchRun<T>(

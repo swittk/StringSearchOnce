@@ -96,7 +96,7 @@ export class BlockCursor {
   }
   async load() {
     if (this.block) return;
-    const bytes = await this.reader.bytes.range('postings.bin', this.meta.offset, this.meta.bytes, this.stats);
+    const bytes = await this.reader.bytes.range('postings.bin', this.meta.offset, this.meta.bytes, this.stats, this.signal);
     let raw;
     if (this.rawScratch) {
       if (!this.rawScratch.bytes || this.rawScratch.bytes.byteLength < this.meta.rawBytes) {
