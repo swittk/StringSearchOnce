@@ -221,6 +221,8 @@ export class PostingBase implements PostingPageStore {
       parts.map((part) => ({ ...part, pages: part.pages.through(store) })), numbers);
   }
 
+  /** Whether some slices have rows that were replaced or removed since. */
+  get hasOlderSlices(): boolean { return this.parts.some(({ rows }) => rows); }
   /** The slice of a page. */
   part(kind: typeof pageKinds[number], page: number): Part {
     return partAt(this.parts, (part) => part[kind], page);

@@ -8,7 +8,10 @@ import type { PostingChunk } from './postingFormat';
  * The descriptor already supplies the count and first ordinal, so cached values need
  * no separate object or metadata allocation.
  */
-export type PostingChunkValues = Uint16Array | Uint32Array;
+export type PostingChunkValues = (Uint16Array | Uint32Array) & {
+  /** Which bounds of the descriptor no row of the chunk has any more: 1 for the first, 2 for the last. */
+  fences?: number;
+};
 
 /** `ids` starts with the ordinals of the chunk and can be reused afterwards. */
 export function compactPostingChunk(ids: Uint32Array, chunk: PostingChunk, memory?: CacheBlocks): PostingChunkValues {

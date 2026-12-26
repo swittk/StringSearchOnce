@@ -45,8 +45,12 @@ class Directory {
         terms.push(page, named += size - 1);
       } else if (page >= documentPages) blocks.push(page);
     }
-    const words = Uint32Array.from([offsets.length - 1, blocks.length, terms.length / 2].concat(offsets, blocks, terms));
-    return Buffer.concat([Buffer.from(words.buffer), ...names]);
+    const words = [offsets.length - 1, blocks.length, terms.length / 2].concat(offsets, blocks, terms);
+    const raw = Buffer.allocUnsafeSlow(4 * words.length + named);
+    let at = 0;
+    for (const word of words) at = raw.writeUInt32LE(word, at);
+    for (const name of names) at += name.copy(raw, at);
+    return raw;
   }
   offset(page) { return this.raw.readUInt32LE(12 + 4 * page); }
   size(page) { return this.offset(page + 1) - this.offset(page); }

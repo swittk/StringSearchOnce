@@ -153,8 +153,10 @@ const chunkEntryBytes = 384;
 interface Cursor {
   peek(): number;
   seek(target: number): number | Promise<number>;
+  /** Whether the current ordinal can still turn out to be in no list. Seeking it checks that. */
+  isUnchecked?(): boolean;
 }
-const emptyCursor = (): Cursor => ({ peek: () => Infinity, seek: async () => Infinity });
+const emptyCursor = (): Cursor => ({ peek: () => Infinity, seek: () => Infinity });
 
 function copyPage(raw: Uint8Array, memory: CacheBlocks | undefined): Uint8Array {
   const page = memory ? memory.take(raw.byteLength) : new Uint8Array(raw.byteLength);
@@ -199,6 +201,8 @@ const keptReads = 8, spareReads: PostingReadMemory[] = [];
 /** Holds the ordinals of one chunk until they are compacted. */
 const decodedChunk = new Uint32Array(4096);
 
+/** Lists of older slices can start or end chunks with rows they lost. After this many candidates, that is worth a look. */
+const uncheckedOrdinals = 128;
 /** Sessions that ended leave this much memory for the next ones. */
 const keptSessions = 4, keptOrdinals = 65536;
 /** Ordinals of one search. A tier replaces those of the previous tier. */
@@ -206,11 +210,13 @@ class OrdinalMemory {
   private static readonly spare: OrdinalMemory[] = [];
   private values = new Uint32Array(8192);
   private used = 0;
+  /** Candidates of the current tier. */
+  nominated = 0;
   static open(): OrdinalMemory { return OrdinalMemory.spare.pop() ?? new OrdinalMemory(); }
   close(): void {
     if (OrdinalMemory.spare.length < keptSessions && this.values.length <= keptOrdinals) OrdinalMemory.spare.push(this);
   }
-  clear(): void { this.used = 0; }
+  clear(): void { this.used = this.nominated = 0; }
   take(count: number): Uint32Array {
     if (this.used + count > this.values.length) {
       this.values = new Uint32Array(Math.max(count, 2 * this.values.length));
@@ -268,6 +274,34 @@ class ListCursor implements Cursor {
     this.residentBase = this.residentBitmap || ids instanceof Uint16Array ? chunk[4] : 0;
   }
   peek(): number { return this.current; }
+  /** Whether a row of the list has the current ordinal, and not only a bound of its chunk. */
+  isListed(): boolean | Promise<boolean> {
+    if (this.term.length === 2) return true;
+    const header = this.currentHeader ?? this.header(this.position);
+    return header instanceof Promise ? header.then((chunk) => this.isInChunk(chunk)) : this.isInChunk(header);
+  }
+  private isInChunk(chunk: PostingChunk): boolean | Promise<boolean> {
+    const { current } = this;
+    this.currentHeader = chunk;
+    if (current !== chunk[4] && current !== chunk[5]) return true;
+    const isRow = ({ fences = 0 }: PostingChunkValues) => current === chunk[4] && !(fences & 1) || current === chunk[5] && !(fences & 2);
+    const loaded = this.source.chunk(chunk);
+    if (loaded instanceof Promise) return loaded.then((values) => isRow(values) || this.isInNextChunk(chunk));
+    return isRow(loaded) || this.isInNextChunk(chunk);
+  }
+  /** A row that was removed at the end of a chunk has the ordinal of the row after it, which can begin the next one. */
+  private isInNextChunk({ 5: last }: PostingChunk): boolean | Promise<boolean> {
+    const next = this.position + 1;
+    if (this.current !== last || next >= this.term[3]!) return false;
+    const enter = (chunk: PostingChunk): boolean | Promise<boolean> => {
+      if (chunk[4] !== last) return false;
+      this.position = next;
+      this.clearCurrentChunk();
+      return this.isInChunk(chunk);
+    };
+    const header = this.header(next);
+    return header instanceof Promise ? header.then(enter) : enter(header);
+  }
   /** Known chunk data can advance without creating another promise or cache lookup. */
   seekLocal(target: number): number | Promise<number> {
     if (this.current >= target) return this.current;
@@ -414,6 +448,31 @@ class ListCursor implements Cursor {
   }
 }
 
+/** A list of an older slice, without the bounds of chunks that lost their rows once a search has many candidates. */
+class SliceListCursor implements Cursor {
+  private checked = -1;
+  constructor(private readonly list: ListCursor, private readonly memory: OrdinalMemory) {}
+  peek(): number { return this.list.peek(); }
+  isUnchecked(): boolean {
+    const ordinal = this.list.peek();
+    return this.memory.nominated > uncheckedOrdinals && ordinal !== this.checked && ordinal !== Infinity;
+  }
+  seek(target: number): number | Promise<number> {
+    for (;;) {
+      const located = this.list.seek(target);
+      if (located instanceof Promise) return located.then((ordinal) => this.seek(ordinal));
+      if (!this.isUnchecked()) return located;
+      const listed = this.list.isListed();
+      if (listed instanceof Promise) return listed.then((isRow) => this.settle(located, isRow));
+      if (listed) return (this.checked = located);
+      target = located + 1;
+    }
+  }
+  private settle(ordinal: number, isRow: boolean): number | Promise<number> {
+    return isRow ? (this.checked = ordinal) : this.seek(ordinal + 1);
+  }
+}
+
 class UnionCursor implements Cursor {
   private heap: Cursor[];
   constructor(cursors: Cursor[], private tick: () => void) {
@@ -437,7 +496,7 @@ class UnionCursor implements Cursor {
   }
   /** Without a promise until a cursor needs a read. */
   seek(target: number): number | Promise<number> {
-    while (this.peek() < target) {
+    while (this.peek() < target || this.heap[0]?.isUnchecked?.()) {
       this.tick();
       const located = this.heap[0]!.seek(target);
       if (located instanceof Promise) return this.resume(target, located);
@@ -627,6 +686,30 @@ class LocalMembershipIntersectionCursor implements Cursor {
       this.values = values;
       return undefined;
     }
+  }
+}
+
+/** An intersection of lists of older slices, without the bounds of chunks that lost their rows once a search has many candidates. */
+class SliceIntersectionCursor implements Cursor {
+  private readonly inner: LocalMembershipIntersectionCursor;
+  constructor(private readonly lists: ListCursor[], private readonly memory: OrdinalMemory, tick: () => void) {
+    this.inner = new LocalMembershipIntersectionCursor(lists, tick);
+  }
+  peek(): number { return this.inner.peek(); }
+  seek(target: number): number | Promise<number> {
+    return this.memory.nominated > uncheckedOrdinals ? this.seekListed(target) : this.inner.seek(target);
+  }
+  private async seekListed(target: number): Promise<number> {
+    for (;;) {
+      const located = await this.inner.seek(target);
+      if (located === Infinity || await this.isListed(located)) return located;
+      target = located + 1;
+    }
+  }
+  private async isListed(ordinal: number): Promise<boolean> {
+    // The list that supplied the candidates can still be before this one.
+    for (const list of this.lists) if (await list.seek(ordinal) !== ordinal || !await list.isListed()) return false;
+    return true;
   }
 }
 
@@ -920,15 +1003,21 @@ export class PostingReader {
     const part = this.base?.part('postings', chunk[0]), rows = part?.rows;
     readPostingIds(page, chunk[1], chunk[1] + chunk[2], count, part?.documents ?? this.manifest.documents, decodedChunk, 0);
     if (isOutsideBounds(decodedChunk, 0, count, rows, chunk[4], chunk[5])) throw new Error('POSTING_CHUNK_BOUND_MISMATCH');
+    let fences = 0;
     if (rows) {
       rows.apply(decodedChunk, 0, count);
+      let start = 0, end = count - 1;
+      while (start < end && decodedChunk[start] === dropped) start++;
+      while (end > start && decodedChunk[end] === dropped) end--;
+      fences = (decodedChunk[start] === chunk[4] ? 0 : 1) | (decodedChunk[end] === chunk[5] ? 0 : 2);
       // The descriptor keeps its count and bounds, so repeat other rows in place of dropped ones.
       decodedChunk[0] = chunk[4];
       for (let index = 1; index < count; index++) if (decodedChunk[index] === dropped) decodedChunk[index] = decodedChunk[index - 1]!;
       decodedChunk[count - 1] = chunk[5];
     }
     this.counters.chunkDecodes++;
-    const values = compactPostingChunk(decodedChunk, chunk, this.indexCache?.values);
+    const values: PostingChunkValues = compactPostingChunk(decodedChunk, chunk, this.indexCache?.values);
+    if (fences) values.fences = fences;
     this.chunkCache.put(key, values, values.byteLength + chunkEntryBytes);
     return values;
   }
@@ -1012,7 +1101,10 @@ export class PostingReader {
         if (matches.count > 1 && isShortList(page, index, ids)) {
           ids += page.first[index]!;
           short++;
-        } else cursors.push(new ListCursor(listTermAt(page, index), this.lists, tick));
+        } else {
+          const list = new ListCursor(listTermAt(page, index), this.lists, tick);
+          cursors.push(this.base?.hasOlderSlices ? new SliceListCursor(list, memory) : list);
+        }
       }
     if (ids) {
       const ordinals = memory.take(ids);
@@ -1069,7 +1161,8 @@ export class PostingReader {
     if (groupsBySize.length > 1 && groupsBySize.every(({ matches }) => matches.count === 1)) {
       const cursors = groupsBySize.map(({ matches: { ranges: [range] } }) =>
         new ListCursor(listTermAt(range!.page, range!.from), this.lists, tick));
-      return new LocalMembershipIntersectionCursor(cursors, tick);
+      return this.base?.hasOlderSlices ? new SliceIntersectionCursor(cursors, memory, tick)
+        : new LocalMembershipIntersectionCursor(cursors, tick);
     }
     return new IntersectionCursor(
       await completeReads(groupsBySize.map(({ matches }) => this.cursor(matches, memory, tick))),
@@ -1405,12 +1498,11 @@ export class PostingReader {
         const advance = (ordinal: number): number | undefined => {
           if (ordinal >= this.manifest.documents) return undefined;
           nextOrdinal = ordinal + 1;
+          memory.nominated++;
           return ordinal;
         };
         return {
           next: () => {
-            const ordinal = cursor.peek();
-            if (ordinal >= nextOrdinal) return advance(ordinal);
             const located = cursor.seek(nextOrdinal);
             return located instanceof Promise ? located.then(advance) : advance(located);
           },

@@ -451,6 +451,52 @@ test('rows that lost their terms are not fetched from slices which have not take
   }
 });
 
+test('a row stays in long lists when the deleted one before it ended a chunk', async () => {
+  const rows = new Map(), store = new MemoryPostingStore(), total = 60000;
+  for (let number = 0; number < total; number++) rows.set(idOf(number), title('alpha' + number % 3));
+  let { index } = await PostingIndex.create({ generation: 'g0', kinds, initial: { documents: ordered(rows), ...buildLimits } }, store);
+  // Deletes about half of each list in no regular pattern, so that chunks end with deleted rows before current ones.
+  const random = randomSource(5), changes = [];
+  for (const id of [...rows.keys()]) if (random(2)) { rows.delete(id); changes.push({ id, names: null }); }
+  ({ index } = await index.update(changes, { generation: 'g1' }));
+  ({ index } = await index.publishCompaction(await index.compact({ generation: 'c1' }), { generation: 'r1' }));
+  assert.equal(index.segmentEntries.length, 0); assert.ok(index.compactionDue);
+  for (const text of ['alpha1', 'lpha2', 'pha']) {
+    const expected = [...rows].filter(([, [{ text: name }]]) => name.includes(text)).map(([id]) => id);
+    const { results } = await index.search({ text, limit: total, maxSourceCandidates: total, ...source(rows) });
+    assert.deepEqual(results.map(({ object }) => object.id), expected);
+  }
+});
+
+test('chunks of long lists do not nominate the rows at their bounds after these were replaced or deleted', async () => {
+  const lists = 700, size = 99;
+  for (const change of [title(' '), null]) {
+    const rows = new Map(), store = new MemoryPostingStore(), changes = [];
+    for (let number = 0; number < lists * size; number++) {
+      // Every third row stays, and gets the ordinal of a deleted one.
+      const isKept = number % 3 === 0, text = isKept ? 'other' : 'alpha' + Math.floor(number / size);
+      rows.set(idOf(number), title(text));
+      if (!isKept) changes.push({ id: idOf(number), names: change });
+    }
+    let { index } = await PostingIndex.create({ generation: 'g0', kinds, initial: { documents: ordered(rows), ...buildLimits } }, store);
+    for (const { id, names } of changes) if (names) rows.set(id, names); else rows.delete(id);
+    // A few rows of these lists are current again, at a bound and between.
+    const again = [1, 50, size * 400 + 97, size * 699 + 98].map((number) => ({ id: idOf(number), names: title('alpha' + Math.floor(number / size)) }));
+    ({ index } = await index.update(changes, { generation: 'g1' }));
+    ({ index } = await index.publishCompaction(await index.compact({ generation: 'c1' }), { generation: 'r1' }));
+    assert.equal(index.segmentEntries.length, 0); assert.ok(index.compactionDue);
+    const search = async (text, expected) => {
+      const fetched = { rows: 0 }, { results } = await index.search({ text, limit: 10, ...source(rows, fetched) });
+      assert.deepEqual(results.map(({ object }) => object.id), expected);
+      assert.ok(fetched.rows < 700, text + ' fetched ' + fetched.rows);
+    };
+    for (const text of ['alpha', 'lph', 'lpha']) await search(text, []);
+    for (const { id, names } of again) rows.set(id, names);
+    ({ index } = await index.update(again, { generation: 'g2' }));
+    for (const text of ['alpha', 'lph', 'lpha']) await search(text, again.map(({ id }) => id));
+  }
+});
+
 test('the statistics of updates and compaction include every read', async () => {
   const store = new MemoryPostingStore(), ids = Array.from({ length: 9000 }, (_, number) => idOf(number));
   let index, before = 0, steps = 0;
