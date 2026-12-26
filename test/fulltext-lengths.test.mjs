@@ -1,3 +1,4 @@
+import { Worker } from 'node:worker_threads';
 import { PACKET_FORMAT } from '../src/fulltext/runtime/packet-format.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -814,4 +815,41 @@ test('paged full-width lengths read an offset pair across the physical page boun
   assert.equal(owner.snapshot().directDense, false);
   assert.equal(owner.snapshot().extraDensePlaneBytes, 0);
   owner.close();
+});
+
+test('a host with another byte order decodes heads and lengths without the accelerator', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'fulltext-order-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  // The byte order is probed when the modules load, so each case has its own thread.
+  const run = bigEndian => new Promise((resolve, reject) => new Worker(`(async () => {
+    const { workerData, parentPort } = require('node:worker_threads');
+    if (workerData.bigEndian) Uint16Array.of = value => new Uint16Array([value << 8]);
+    let accelerators = 0;
+    const { Instance } = WebAssembly;
+    WebAssembly.Instance = function (...args) { accelerators++; return new Instance(...args); };
+    const { buildFullTextIndex, FullTextReader } = await import(workerData.url), files = new Map();
+    const store = {
+      read: async (generation, stream, offset, length) => files.get(stream).subarray(offset, offset + length),
+      write: async (generation, stream, offset, bytes) => { files.set(stream, Buffer.concat([files.get(stream) ?? Buffer.alloc(0), bytes])); },
+    };
+    const rows = Array.from({ length: 40000 }, (_, i) => ({ id: 'row-' + i,
+      fields: ['alpha '.repeat(1 + i % 5) + (i % 3 ? 'beta' : 'gamma'), 'delta '.repeat(i % 7) + 'word' + i % 50] }));
+    async function* input() { yield* rows; }
+    const getId = row => row.id, getFields = row => row.fields, found = [];
+    const manifest = await buildFullTextIndex(input(), { generation: 'g', scratchDirectory: workerData.directory, compressPositions: true, getId, getFields }, store);
+    const reader = await FullTextReader.open(manifest, store, { pageCacheBytes: 4194304 });
+    const opening = accelerators;
+    for (const text of ['alpha beta', 'gamma word7', 'delta', 'beta word49']) for (const mode of ['or', 'and', 'phrase']) {
+      const { results } = await reader.search({ text, mode, limit: 20, getId, getFields,
+        fetchSources: async ids => ids.map(id => rows[+id.slice(4)]) });
+      found.push(results.map(({ object, score }) => [object.id, score]));
+    }
+    parentPort.postMessage({ opening, searching: accelerators - opening, found });
+  })()`, { eval: true, workerData: { bigEndian, directory,
+    url: new URL('../dist/fulltext.js', import.meta.url).href } }).once('message', resolve).once('error', reject));
+  const [native, portable] = await Promise.all([run(false), run(true)]);
+  assert(native.opening > 0 && native.searching > 0);
+  assert.deepEqual([portable.opening, portable.searching], [0, 0]);
+  assert(native.found.some(results => results.length === 20));
+  assert.deepEqual(portable.found, native.found);
 });
