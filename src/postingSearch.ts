@@ -140,6 +140,8 @@ export type PreparedPostingQuery = {
   grams: readonly string[];
   caseSensitive: boolean;
   rankQuery: PostingRankQuery;
+  /** Candidates to nominate before it is worth reads to leave out rows that lost these terms. */
+  uncheckedRows: number;
 };
 /** Candidate keys of one tier in ascending result order, without repetition. */
 export interface PostingTierCursor<K> {
@@ -163,6 +165,9 @@ export interface PostingSearchSource<K> {
   ): PostingSearchSession<K> | Promise<PostingSearchSession<K>>;
 }
 export type PostingSearchPosition<K> = { tier: number; key: K };
+
+/** The search ranks current names, so the few outdated rows of an ordinary search need no reads to leave them out. */
+const mostUncheckedRows = 128;
 
 /** Find the ranked prefix of authorized matches, without fetching/sorting the entire candidate set. */
 export async function runPostingSearch<T, K extends number | string>(
@@ -227,6 +232,8 @@ export async function runPostingSearch<T, K extends number | string>(
   const session = await source.openSession({
     phrase: lookupPhrase, words, grams: Array.from(gramTerms), rankQuery,
     caseSensitive: Boolean(options.caseSensitive),
+    // Outdated candidates must not use up what the caller allows for current ones.
+    uncheckedRows: Math.min(mostUncheckedRows, (maxSourceCandidates - limit) >>> 3),
   }, tick);
   let completed = false;
   try {
@@ -332,8 +339,6 @@ export async function runPostingSearch<T, K extends number | string>(
 /** With several segments, finding ordinals ahead can cost many needless seeks. */
 const firstBatch = 6;
 const largestBatch = 128;
-/** More rows of one segment than this are worth the reads that find which of them newer pages replace. */
-const uncheckedRows = 128;
 
 /** One segment's candidates for one tier, in ID order. */
 interface Candidates {
@@ -345,15 +350,21 @@ interface Candidates {
 /** The first row from `number` on that can rank in a tier, or -1. */
 type RowFinder = (number: number) => number;
 
+/** Candidates that all segments and tiers of a search nominated so far. */
+type Nominations = { count: number };
+
 /** Newer rows replace whatever a segment says about their IDs, which it asks for in order. */
 class Replacements {
-  private asked = 0;
   private members: ((id: string) => boolean | Promise<boolean>)[] | undefined;
-  constructor(private readonly rows: readonly PostingRows[], private readonly pages: readonly PostingReader[]) {}
+  constructor(
+    private readonly rows: readonly PostingRows[], private readonly pages: readonly PostingReader[],
+    private readonly nominations: Nominations,
+    /** Newer pages are not read before this many nominations. */
+    private readonly unchecked: number
+  ) {}
   has(id: string): boolean | Promise<boolean> {
     if (this.rows.some((rows) => rows.has(id))) return true;
-    // The search ranks current names, so the few rows of an ordinary search need no reads here.
-    if (!this.pages.length || ++this.asked <= uncheckedRows) return false;
+    if (!this.pages.length || this.nominations.count < this.unchecked) return false;
     this.members ??= this.pages.map((reader) => reader['idMembership']());
     return this.hasFrom(0, id);
   }
@@ -485,7 +496,7 @@ class PageCandidates implements Candidates {
 class MergedCandidates implements PostingTierCursor<string> {
   /** Streams whose head was already returned; they advance only when another ID is wanted. */
   private consumed: Candidates[];
-  constructor(private readonly streams: readonly Candidates[]) {
+  constructor(private readonly streams: readonly Candidates[], private readonly nominations: Nominations) {
     this.consumed = [...streams];
   }
   next(wanted: number): string | undefined | Promise<string | undefined> {
@@ -500,6 +511,7 @@ class MergedCandidates implements PostingTierCursor<string> {
     let id: string | undefined;
     for (const { head } of this.streams)
       if (head !== undefined && (id === undefined || head < id)) id = head;
+    this.nominations.count++;
     this.consumed = id === undefined ? [] : this.streams.filter(({ head }) => head === id);
     return id;
   }
@@ -537,12 +549,14 @@ export function openPostingSegmentSession(
   query: PreparedPostingQuery, tick: () => void
 ): PostingSearchSession<string> {
   const newerRows: PostingRows[] = [], newerPages: PostingReader[] = [];
+  // Every segment can have one more unchecked candidate waiting.
+  const nominations: Nominations = { count: 0 }, unchecked = query.uncheckedRows - segments.length;
   const lists: { rows: PostingRows; newer: () => Replacements; ranked?: (tier: number) => RowFinder }[] = [];
   const pages: { reader: PostingReader; session: PostingSearchSession<number>; newer: () => Replacements }[] = [];
   for (let index = segments.length - 1; index >= 0; index--) {
     const { rows, reader, deletions } = segments[index]!;
     const rowLists = newerRows.slice(), readers = newerPages.slice(0, index ? undefined : newerPages.length - numbered);
-    const newer = () => new Replacements(rowLists, readers);
+    const newer = () => new Replacements(rowLists, readers, nominations, unchecked);
     if (rows) {
       if (query.caseSensitive) lists.push({ rows, newer, ranked: rankedRowFinder(rows, kinds, query) });
       else if (rows.finder(query.words)(0) >= 0) lists.push({ rows, newer });
@@ -565,7 +579,7 @@ export function openPostingSegmentSession(
         const { reader, session, newer } = pages[index]!;
         streams.push(new PageCandidates(cursors[index]!, session, newer(), reader['isPending']()));
       }
-      return new MergedCandidates(streams);
+      return new MergedCandidates(streams, nominations);
     },
     objectIds: (ids) => ids,
     close: (completed) => {

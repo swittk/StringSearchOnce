@@ -423,6 +423,27 @@ test('a search does not fetch the many rows that newer pages replaced', async ()
   await compactAll(index, store, undefined, check);
 });
 
+test('replaced rows of many segments do not use up the source candidates of a search', async () => {
+  const rows = new Map(), store = new MemoryPostingStore(), segments = 10, size = 3000;
+  let { index } = await PostingIndex.create({ generation: 'g0', kinds }, store, { maxMergeDocuments: 400 });
+  const write = async (generation, from, to, text) => {
+    const changes = [];
+    for (let number = from; number < to; number++) {
+      rows.set(idOf(number), title(text));
+      changes.push({ id: idOf(number), names: title(text) });
+    }
+    ({ index } = await index.update(changes, { generation }));
+  };
+  for (let number = 0; number < segments; number++) await write('a' + number, number * size, (number + 1) * size, 'alpha');
+  await write('b', 0, segments * size, 'beta');
+  await write('c', segments * size, segments * size + 30, 'alpha');
+  assert.ok(index.segmentEntries.filter(({ posting }) => posting).length > segments);
+  for (const [limit, maxSourceCandidates] of [[40, 1000], [40, 100], [30, 30]]) {
+    const { results } = await index.search({ text: 'alpha', limit, maxSourceCandidates, ...source(rows) });
+    assert.equal(results.length, 30);
+  }
+});
+
 test('rows that lost their terms are not fetched from slices which have not taken them out yet', async () => {
   const total = 42000, isChanged = (number) => number % 4 === 0;
   for (const [change, initial] of [[title(' '), 'alpha'], [null, 'alpha'], [null, undefined]]) {

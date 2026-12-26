@@ -201,8 +201,6 @@ const keptReads = 8, spareReads: PostingReadMemory[] = [];
 /** Holds the ordinals of one chunk until they are compacted. */
 const decodedChunk = new Uint32Array(4096);
 
-/** Lists of older slices can start or end chunks with rows they lost. After this many candidates, that is worth a look. */
-const uncheckedOrdinals = 128;
 /** Sessions that ended leave this much memory for the next ones. */
 const keptSessions = 4, keptOrdinals = 65536;
 /** Ordinals of one search. A tier replaces those of the previous tier. */
@@ -210,13 +208,17 @@ class OrdinalMemory {
   private static readonly spare: OrdinalMemory[] = [];
   private values = new Uint32Array(8192);
   private used = 0;
-  /** Candidates of the current tier. */
-  nominated = 0;
-  static open(): OrdinalMemory { return OrdinalMemory.spare.pop() ?? new OrdinalMemory(); }
+  /** How many more candidates to nominate before looking for rows that chunks of older slices lost at their start or end. */
+  unchecked = 0;
+  static open(unchecked: number): OrdinalMemory {
+    const memory = OrdinalMemory.spare.pop() ?? new OrdinalMemory();
+    memory.used = 0; memory.unchecked = unchecked;
+    return memory;
+  }
   close(): void {
     if (OrdinalMemory.spare.length < keptSessions && this.values.length <= keptOrdinals) OrdinalMemory.spare.push(this);
   }
-  clear(): void { this.used = this.nominated = 0; }
+  clear(): void { this.used = 0; }
   take(count: number): Uint32Array {
     if (this.used + count > this.values.length) {
       this.values = new Uint32Array(Math.max(count, 2 * this.values.length));
@@ -455,7 +457,7 @@ class SliceListCursor implements Cursor {
   peek(): number { return this.list.peek(); }
   isUnchecked(): boolean {
     const ordinal = this.list.peek();
-    return this.memory.nominated > uncheckedOrdinals && ordinal !== this.checked && ordinal !== Infinity;
+    return this.memory.unchecked <= 0 && ordinal !== this.checked && ordinal !== Infinity;
   }
   seek(target: number): number | Promise<number> {
     for (;;) {
@@ -697,7 +699,7 @@ class SliceIntersectionCursor implements Cursor {
   }
   peek(): number { return this.inner.peek(); }
   seek(target: number): number | Promise<number> {
-    return this.memory.nominated > uncheckedOrdinals ? this.seekListed(target) : this.inner.seek(target);
+    return this.memory.unchecked <= 0 ? this.seekListed(target) : this.inner.seek(target);
   }
   private async seekListed(target: number): Promise<number> {
     for (;;) {
@@ -1468,7 +1470,7 @@ export class PostingReader {
     const { phrase, grams } = query;
     const includeCaseSensitiveKeys = query.caseSensitive &&
       this.directory.at(-1)?.[0].startsWith(caseSensitivePostingPrefix);
-    const memory = OrdinalMemory.open(), endReads = this.indexCache?.begin();
+    const memory = OrdinalMemory.open(query.uncheckedRows), endReads = this.indexCache?.begin();
     let wordGroups: PostingMatches[] | undefined;
     const openWords = async () => {
       wordGroups ??= await this.prefixMany([...new Set(query.words)], Boolean(includeCaseSensitiveKeys));
@@ -1498,7 +1500,7 @@ export class PostingReader {
         const advance = (ordinal: number): number | undefined => {
           if (ordinal >= this.manifest.documents) return undefined;
           nextOrdinal = ordinal + 1;
-          memory.nominated++;
+          memory.unchecked--;
           return ordinal;
         };
         return {

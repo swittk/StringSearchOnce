@@ -707,6 +707,21 @@ test('obsolete rows adjust term frequencies until a merge or retirement drops th
     .map(({ id, fields }) => ({ id, before: fields, after: null })));
 });
 
+test('the memory a search reports includes every part of a term', async t => {
+  const parent = await directory(t), bytes = store();
+  const row = (_, i) => ({ id: 'row-' + String(i).padStart(4, '0'), fields: ['alpha', ''] });
+  const rows = Array.from({ length: 600 }, row), first = rows.slice(0, 300);
+  const built = await FullTextIndex.create(input(first), { ...options(parent), getId, getFields }, bytes);
+  let index = await open(t, built.reference, bytes);
+  const search = () => index.search(request(new Map(rows.map(value => [value.id, value])), { text: 'alpha', limit: 1000 }));
+  const { stats: { activeBlockBytes: one } } = await search();
+  const changes = rows.slice(300).map(({ id, fields }) => ({ id, before: null, after: fields }));
+  index = await open(t, (await index.update(changes, options(parent), bytes)).reference, bytes);
+  const { results, stats } = await search();
+  assert.equal(results.length, 600);
+  assert(one > 0 && stats.activeBlockBytes > 1.5 * one, one + ' then ' + stats.activeBlockBytes);
+});
+
 test('single-block run derives DF 256 and two-byte first ordinals with long keys', async t => {
   const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
   const base = [{ id: 'base', fields: ['other', ''] }];

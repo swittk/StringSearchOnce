@@ -1076,8 +1076,10 @@ function countActiveBytes(state) {
   if (!state.orderedMode && state.countedDecodes === stats.decodes) return;
   let active = 0;
   for (let i = 0; i < cursors.length; i++) {
-    const cursor = cursors[i];
-    if (cursor.scratch.charge) active += cursor.scratch.charge;
+    // A chain keeps what each of its parts decoded last.
+    const parts = cursors[i].cursors;
+    if (parts) for (let j = 0; j < parts.length; j++) active += parts[j].scratch.charge ?? 0;
+    else if (cursors[i].scratch.charge) active += cursors[i].scratch.charge;
   }
   stats.activeBlockBytes = Math.max(stats.activeBlockBytes, active);
   state.countedDecodes = stats.decodes;
