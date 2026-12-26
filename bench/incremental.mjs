@@ -242,7 +242,8 @@ async function run(directory, control) {
     }
     const unique = [...new Map(changes.map((change) => [change.id, change])).values()];
     const logical = unique.reduce((sum, { id, names }) => sum + id.length + (names ?? []).reduce((all, { text }) => all + Buffer.byteLength(text), 0), 0);
-    const started = performance.now();
+    // A step can end during the searches since the last update.
+    const overlaps = running && !finished, started = performance.now();
     const written = await index.update(unique, { generation: 'g' + ++generation });
     samples[label].push(performance.now() - started);
     const total = traffic[label.startsWith('batch') ? label : 'single'] ??= { readBytes: 0, readCalls: 0, writeBytes: 0, writeCalls: 0, logicalBytes: 0 };
@@ -253,7 +254,7 @@ async function run(directory, control) {
     index = written.index;
     segments = Math.max(segments, index.segmentEntries.length);
     held.push(...written.retired);
-    if (running) overlapping.push(samples[label].at(-1));
+    if (overlaps) overlapping.push(samples[label].at(-1));
     await maintain();
   };
   // Publication and updates take turns here; only the merge itself overlaps them.

@@ -79,8 +79,8 @@ export async function compactFullTextIndexRuntime(inputs, options, output) {
         check();
         const ids = [], rows = [], stop = Math.min(count, start + POSTING_ROWS);
         for (let ordinal = start; ordinal < stop; ordinal++) {
-          const row = await reader.metadata.document(ordinal, source.stats);
-          ids.push(await reader.metadata.id(row, source.stats)); rows.push(row);
+          const row = await reader.metadata.document(ordinal, source.stats); check();
+          ids.push(await reader.metadata.id(row, source.stats)); rows.push(row); check();
         }
         const owners = await options.documentGenerations(ids);
         check();

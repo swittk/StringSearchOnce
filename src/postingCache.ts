@@ -15,6 +15,8 @@ interface CacheLink {
   older: CacheLink | undefined;
   newer: CacheLink | undefined;
   block?: CacheBlock;
+  /** Estimated bytes besides those in the block. */
+  objects?: number;
 }
 interface CacheEntry<T> extends CacheLink {
   value: T;
@@ -105,6 +107,8 @@ type CacheBlock = {
   memory: ArrayBuffer; entries: Set<CacheLink>; reusable: boolean;
   /** When it was last read, or evicted. */
   used: number;
+  /** Estimated bytes of the objects of its entries, which count to the limit as well. */
+  objects: number;
 };
 /** Evicted blocks wait for the next values. They can exceed the limit by this many while searches still read them. */
 const extraBlocks = 8;
@@ -120,6 +124,8 @@ export class CacheBlocks implements CacheSpace {
   private readonly blocks = new Set<CacheBlock>();
   private filling: CacheBlock | undefined;
   private filled = 0;
+  /** Size of the value which is cached next. */
+  private taken = 0;
   private retired: CacheBlock[] = [];
   /** Start times of running searches, in order. */
   private readonly running = new Set<number>();
@@ -134,6 +140,7 @@ export class CacheBlocks implements CacheSpace {
   take(bytes: number): Uint8Array {
     // A value above the limit is never cached, so it must neither evict others nor stay in a block.
     if (bytes > this.limit) return new Uint8Array(bytes);
+    this.taken = bytes;
     let block = this.filling;
     if (!block || this.filled + bytes > block.memory.byteLength) block = this.nextBlock(bytes);
     const start = this.filled;
@@ -142,24 +149,26 @@ export class CacheBlocks implements CacheSpace {
   }
   private nextBlock(bytes: number): CacheBlock {
     const size = Math.max(bytes, this.blockBytes);
-    while (this.blocks.size && this.bytes + size > this.limit) {
-      let oldest: CacheBlock | undefined;
-      for (const block of this.blocks) if (!oldest || block.used < oldest.used) oldest = block;
-      this.retire(oldest!);
-    }
+    while (this.blocks.size && this.bytes + size > this.limit) this.retireOldest();
     const oldest = this.retired[0], [firstRunning = Infinity] = this.running;
     const memory = size === this.blockBytes && oldest && oldest.used < firstRunning
       ? this.retired.shift()!.memory : new ArrayBuffer(size);
-    this.filling = { memory, entries: new Set(), reusable: size === this.blockBytes, used: ++this.time };
+    this.filling = { memory, entries: new Set(), reusable: size === this.blockBytes, used: ++this.time, objects: 0 };
     this.filled = 0;
     this.blocks.add(this.filling);
     this.bytes += size;
     return this.filling;
   }
+  private retireOldest(): void {
+    let oldest: CacheBlock | undefined;
+    for (const block of this.blocks) if (!oldest || block.used < oldest.used) oldest = block;
+    this.retire(oldest!);
+  }
   private retire(block: CacheBlock): void {
     for (const entry of block.entries) entry.owner.evict(entry.key, entry.bytes);
     this.blocks.delete(block);
-    this.bytes -= block.memory.byteLength;
+    this.bytes -= block.memory.byteLength + block.objects;
+    block.objects = 0;
     if (block === this.filling) this.filling = undefined;
     const kept = this.bytes + (this.retired.length + 1) * this.blockBytes;
     if (!block.reusable || kept > this.limit + extraBlocks * this.blockBytes) return;
@@ -169,14 +178,19 @@ export class CacheBlocks implements CacheSpace {
   }
 
   add(entry: CacheLink): void {
-    entry.block = this.filling!;
-    entry.block.entries.add(entry);
+    const block = entry.block = this.filling!, objects = entry.objects = entry.bytes - this.taken;
+    block.entries.add(entry);
+    block.objects += objects;
+    this.bytes += objects;
+    while (this.bytes > this.limit) this.retireOldest();
   }
   touch(entry: CacheLink): void { entry.block!.used = ++this.time; }
   remove(entry: CacheLink): void {
     const block = entry.block!;
     entry.owner.evict(entry.key, entry.bytes);
     block.entries.delete(entry);
+    block.objects -= entry.objects!;
+    this.bytes -= entry.objects!;
     if (!block.entries.size && block !== this.filling) this.retire(block);
   }
 

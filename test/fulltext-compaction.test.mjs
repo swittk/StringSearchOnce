@@ -137,6 +137,22 @@ test('compaction cancellation and failed output preserve inputs and remove owned
     documentGenerations: async ids => { abort.abort(reason); return ids.map(() => 'source'); },
   }, store), error => error === reason);
   assert.deepEqual(await readdir(directory), []);
+  // Neither other documents nor their owners are asked for after a cancelled lookup.
+  const more = await build('more', ['a', 'b', 'c'].map(id => ({ id, fields: ['alpha', ''] }))), { metadata } = more.reader.reader;
+  for (const name of ['document', 'id']) {
+    const lookup = metadata[name], controller = new AbortController(), calls = [];
+    for (const each of ['document', 'id']) {
+      const own = metadata[each];
+      metadata[each] = function (...args) { calls.push(each); if (each === name) controller.abort(reason); return own.apply(this, args); };
+    }
+    await assert.rejects(FullTextReader.compact([more.reader], {
+      ...options, generation: 'aborted-' + name, signal: controller.signal,
+      documentGenerations: async ids => { calls.push('owners'); return ids.map(() => 'more'); },
+    }, store), error => error === reason);
+    assert.deepEqual(calls, name === 'id' ? ['document', 'id'] : ['document']);
+    delete metadata.document; delete metadata.id;
+    assert.equal(metadata[name], lookup);
+  }
   const failure = new Error('sink failed'); store.failure = failure;
   await assert.rejects(FullTextReader.compact([source.reader], {
     ...options, generation: 'failed', documentGenerations: async ids => ids.map(() => 'source'),

@@ -741,9 +741,13 @@ export async function writeRun({ inputs = [], store, parts = [], partStore, batc
   slices = [], length = () => undefined, basis, generation, sink, check }) {
   const stats = { inputDocuments: batch.documents.length, outputDocuments: 0, inputPostingRows: 0, outputPostingRows: 0,
     readCalls: 0, readBytes: 0 };
-  const sources = [];
-  for (const { manifest, revision } of inputs) sources.push(new RunSource(manifest, revision, store, stats, dead));
-  for (const manifest of parts) sources.push(new RunSource(manifest, Infinity, partStore, stats));
+  const sources = [], checked = store => ({ async read(...range) {
+    const bytes = await store.read(...range);
+    check();
+    return bytes;
+  } });
+  for (const { manifest, revision } of inputs) sources.push(new RunSource(manifest, revision, checked(store), stats, dead));
+  for (const manifest of parts) sources.push(new RunSource(manifest, Infinity, checked(partStore), stats));
   for (const source of sources) { check(); await source.open(); }
   const first = Math.max(from, sources[0]?.manifest.first ?? batch.first), writer = new RunWriter(sink, generation, check, first);
   for (const source of sources) {

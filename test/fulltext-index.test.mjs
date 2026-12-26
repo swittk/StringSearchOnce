@@ -442,6 +442,28 @@ test('a compaction step cancelled during a read of a large run begins no other',
   assert.equal(kinds.size, 2);
 });
 
+test('an update cancelled during a read of a run which it merges begins no other', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer(), read = bytes.read;
+  const added = Array.from({ length: 4000 }, (_, i) => ({ id: 'row-' + createHash('sha512').update(String(i)).digest('base64'),
+    before: null, after: ['alpha', 'word' + i] }));
+  const created = await FullTextIndex.create(input([]), { ...options(parent), getId, getFields, analyzer }, bytes);
+  // Too few documents for a compaction step, which would keep the run out of the merge.
+  let index = await open(t, created.reference, bytes);
+  index = await index.reopen((await index.update(added.slice(0, 2000), options(parent), bytes)).reference);
+  const { generation } = index.manifest.segments[0].manifest;
+  for (let last = 1; last <= 3; last++) {
+    const controller = new AbortController(), reason = new Error('cancelled');
+    let reads = 0;
+    bytes.read = function (...range) {
+      if ((reads || range[0] === generation && range[1] === 'postings.heads') && ++reads === last) controller.abort(reason);
+      return read.apply(this, range);
+    };
+    await assert.rejects(index.update(added.slice(2000), options(parent, { signal: controller.signal }), bytes), error => error === reason);
+    assert.equal(reads, last);
+  }
+  bytes.read = read;
+});
+
 test('slices share probability tables, also for frequencies which these have not seen', async t => {
   const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
   const rows = Array.from({ length: 1200 }, (_, i) => ({ id: 'row-' + i, fields: ['alpha', 'beta word' + i % 7 + ' rare' + (i >> 2)] }));

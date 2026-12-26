@@ -1,4 +1,5 @@
 import { foldPostingText, postingNameKey, releasePostingPage, type PostingName } from './postingFormat';
+import { caseSensitivePostingPrefix, lowercasePostingText } from './postingText';
 
 /** Short row lists are scanned in memory and rewritten whole, so they stay small. */
 export const maximumRows = 2048;
@@ -7,6 +8,15 @@ const maximumRowBytes = 1048576;
 const certainNameLength = 8192;
 /** Bytes of a lexicon entry for a name's term, next to its largest numbers. */
 const maximumNameBytes = 262144 - 64;
+/** Whether pages have room for the longest terms of a name, which hold all of it. */
+function fitsPages(kind: string, text: string): boolean {
+  if (text.length <= certainNameLength) return true;
+  // The second one is only indexed if composing the lowercase text changes it.
+  const lower = lowercasePostingText(text.normalize('NFC')).trim(), terms = [
+    postingNameKey(kind, lower.normalize('NFC')), caseSensitivePostingPrefix + postingNameKey(kind, lower),
+  ];
+  return terms.every((term) => Buffer.byteLength(JSON.stringify(term)) <= maximumNameBytes);
+}
 /** Whitespace other than single spaces. */
 const unevenSpace = /\s\s|[^\S ]/u;
 
@@ -80,9 +90,7 @@ export class PostingRows {
         const kind = kinds.get(name);
         if (kind === undefined) throw new Error('POSTING_UNKNOWN_NAME_KIND');
         // Compaction moves each row into pages, which must have room for its names.
-        if (text.length > certainNameLength
-          && Buffer.byteLength(JSON.stringify(postingNameKey(name, foldPostingText(text)))) > maximumNameBytes)
-          throw new Error('POSTING_LEXICON_ENTRY_TOO_LARGE');
+        if (!fitsPages(name, text)) throw new Error('POSTING_LEXICON_ENTRY_TOO_LARGE');
         const wide = /[^\x00-\xff]/.test(text);
         put(kind * 2 + Number(wide));
         put(wide ? 2 * text.length : text.length);

@@ -693,9 +693,22 @@ test('values larger than the cache are not kept in it', async () => {
   }
 });
 
+test('the cache limit includes the objects of many short lists', async () => {
+  const word = (number) => 'q' + (number >> 1).toString(6).padStart(6, '0');
+  const rows = new Map(Array.from({ length: 6000 }, (_, number) => [idOf(number), title(word(number))])), cacheBytes = 524288;
+  const { index } = await PostingIndex.create({
+    generation: 'g0', kinds, initial: { documents: ordered(rows), ...buildLimits },
+  }, new MemoryPostingStore(), { cacheBytes });
+  for (let number = 0; number < rows.size; number += 2) {
+    assert.equal((await index.search({ text: word(number), limit: 5, ...source(rows) })).results.length, 2);
+    const { cache } = index.cacheUsage(), { chunks } = index.base.reader.cacheUsage();
+    assert.ok(chunks <= cache && cache <= cacheBytes, `${chunks} ${cache}`);
+  }
+});
+
 test('an update rejects a name which no page can hold, and accepts the longest others', async () => {
   const { store, index, rows } = await indexed(1, undefined, 1);
-  for (const text of ['z'.repeat(262144), '\u0e01'.repeat(90000), '"'.repeat(131072)])
+  for (const text of ['z'.repeat(262144), '\u0e01'.repeat(90000), '"'.repeat(131072), 'J\u030c'.repeat(90000)])
     await assert.rejects(index.update([{ id: 'a', names: title(text) }], { generation: 'x' }), /POSTING_LEXICON_ENTRY_TOO_LARGE/);
   rows.set('a', title('z'.repeat(262000))).set('b', title('\u0e01'.repeat(87000)));
   const written = await index.update(['a', 'b'].map((id) => ({ id, names: rows.get(id) })), { generation: 'long' });
