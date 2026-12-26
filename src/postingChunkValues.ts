@@ -105,19 +105,22 @@ export function countPostingChunkRange(
   return count;
 }
 
-/** Copy an admitted range directly into the existing candidate buffer. */
+/**
+ * Copy an admitted range directly into the existing candidate buffer and return its end there.
+ * A bitmap holds an ordinal once, also if removed rows of a chunk moved onto it.
+ */
 export function copyPostingChunkRange(
   values: PostingChunkValues, chunk: PostingChunk, lower: number, upper: number,
   destination: Uint32Array, at: number
-): void {
+): number {
   const first = chunk[4], last = chunk[5];
-  if (lower > last || upper < first) return;
+  if (lower > last || upper < first) return at;
   if (values.length === chunk[3]) {
     const base = values instanceof Uint16Array ? first : 0;
     const from = lower <= first ? 0 : lowerBound(values, lower - base);
     const to = upper >= last ? values.length : lowerBound(values, upper + 1 - base);
     for (let index = from; index < to; index++) destination[at++] = base + values[index]!;
-    return;
+    return at;
   }
   const start = Math.max(0, lower - first), end = Math.min(last - first, upper - first);
   const startWord = Math.floor(start / 32), endWord = Math.floor(end / 32);
@@ -131,6 +134,7 @@ export function copyPostingChunkRange(
       bits ^= low;
     }
   }
+  return at;
 }
 
 /** Materialize just the candidate suffix, with no intermediate expanded chunk. */

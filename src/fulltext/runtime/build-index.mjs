@@ -17,11 +17,12 @@ export async function upload(directory, names, pins, generation, sink, check, st
   for (const name of names) {
     check(); const file = await open(join(directory, name), 'r'); let failed = false;
     try {
+      check();
       const size = pins[name].bytes;
       if (size === 0) { await sink.write(generation, streamOf(name), 0, buffer.subarray(0, 0)); check(); }
       for (let offset = 0; offset < size;) {
-        check(); const length = Math.min(buffer.length, size - offset);
-        const { bytesRead } = await file.read(buffer, 0, length, offset);
+        const length = Math.min(buffer.length, size - offset);
+        const { bytesRead } = await file.read(buffer, 0, length, offset); check();
         if (!bytesRead) throw new Error('FULLTEXT_BUILD_SHORT_READ');
         await sink.write(generation, streamOf(name), offset, buffer.subarray(0, bytesRead));
         check(); offset += bytesRead;

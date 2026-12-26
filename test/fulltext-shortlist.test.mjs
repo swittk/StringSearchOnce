@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { FullTextReader, buildFullTextIndex, createFullTextAnalyzer } from '../dist/fulltext.js';
 import { PageCache } from '../src/fulltext/runtime/paged-storage.mjs';
 import { orderedWithin } from '../src/fulltext/runtime/ranking.mjs';
+import { matchesOrdered } from '../src/fulltext/runtime/paged-compact.mjs';
 import {
   fold, analyzerProfile, compileSourceProbe, compileOrderedProbe, compileAnalyzer, compileBatchAnalyzer,
 } from '../src/fulltext/runtime/analyzer.mjs';
@@ -79,6 +80,8 @@ test('phrases of repeated words match exactly in bounded work', () => {
   let seed = 7, reads = 0;
   const random = limit => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % limit;
   const probe = compileOrderedProbe(analyzerProfile());
+  // The second field of the only row in a block has the positions.
+  const stored = (points, wrap = points => points) => ({ row: 0, block: { offsets: [0, 0, points.length], points: wrap(points) } });
   // Every start compared directly, independent of both matchers.
   const matches = (words, query) => words.some((_, at) => query.every((term, i) => words[at + i] === term));
   let found = 0;
@@ -88,6 +91,7 @@ test('phrases of repeated words match exactly in bounded work', () => {
     const lists = query.map(term => words.flatMap((word, i) => word === term ? [i] : []));
     assert.equal(probe(words.join(' '), query, 0), expected, words + ' / ' + query);
     assert.equal(orderedWithin(lists, 0), expected);
+    for (const slop of [0, 1, 4]) assert.equal(matchesOrdered(lists.map(list => stored(list)), slop), orderedWithin(lists, slop));
     if (expected) found++;
   }
   assert(found > 400 && found < 3600, found + ' matches');
@@ -98,6 +102,9 @@ test('phrases of repeated words match exactly in bounded work', () => {
   const positions = Array.from({ length: count }, (_, i) => 2 * i);
   assert.equal(orderedWithin(counted(Array(count).fill(positions)), 9), false);
   assert(reads < 40 * count, reads + ' reads of position lists');
+  reads = 0;
+  assert.equal(matchesOrdered(Array(count).fill(stored(positions, counted)), 9), false);
+  assert(reads < 400 * count, reads + ' reads of stored positions');
 });
 async function* documents(rows) { yield* rows; }
 async function fixture(rows) {

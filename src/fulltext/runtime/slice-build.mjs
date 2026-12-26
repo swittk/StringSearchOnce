@@ -287,7 +287,7 @@ export function createBaseRuntime(input, options, output) {
     try {
       const store = { read: (_, stream, offset, length) => local.read(stream, offset, length) };
       const { source, layout } = whole, { analyzer, documents, totalTokens } = source;
-      const { extent } = await createExtent(context, store, { generation, stored: layout.remappedDocuments });
+      const extents = documents ? [(await createExtent(context, store, { generation, stored: layout.remappedDocuments })).extent] : [];
       lengths = new LengthPages([{ generation, first: 0, stored: layout.remappedDocuments }], store, owned, check);
       const stream = Object.fromEntries(Object.entries(SLICE_STREAMS).map(([name, part]) => [sliceStream(0, part), name]));
       const slice = { generation, id: 0, documents, totalTokens, vocabulary: source.vocabulary,
@@ -298,7 +298,7 @@ export function createBaseRuntime(input, options, output) {
       const weight = source.files['postings.bin'], count = Math.max(1, Math.round(sliceBytes(slice) / options.sliceBytes));
       const slices = await writeSlices({ ...context, documents, lengths, analyzer, totalTokens, models: [], revision: 0 },
         { parts: [{ first: '', revision: 0, source: { reader, stats: newStats() } }], runs: [], dead: new Set(), cut: weight / count, count });
-      return { analyzer, documents, totalTokens, ordinals: alignOrdinal(documents), extents: documents ? [extent] : [], slices, stats };
+      return { analyzer, documents, totalTokens, ordinals: alignOrdinal(documents), extents, slices, stats };
     } finally { lengths?.close(); local.close(); }
   });
 }
@@ -343,7 +343,7 @@ async function documentStep(context, root, store) {
   const reads = counted(store, stats, check), { sealed, dead } = await openSeal(root, reads);
   const from = extentsEnd(extents), sources = [];
   for (const { manifest, revision } of sealed) {
-    const source = new RunSource(manifest, revision, reads, stats);
+    const source = new RunSource(manifest, revision, reads, { readCalls: 0, readBytes: 0 });
     await source.open(); dead.addAll(source.removed); sources.push(source);
   }
   const last = sealed[sealed.length - 1]?.manifest, reached = last ? last.first + last.documents : from;

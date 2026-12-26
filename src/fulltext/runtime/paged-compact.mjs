@@ -579,7 +579,7 @@ const TRAVERSE_NEXT_READY = 22, TRAVERSE_DONE = 23;
 // Search the offset intervals directly. The ordered cursor list includes
 // every occurrence of a repeated term. Strict advancement prevents two
 // occurrences from matching the same position.
-function matchesOrdered(sequence, slop) {
+export function matchesOrdered(sequence, slop) {
   const first = sequence[0], head = first.positionBlock ?? first.block;
   for (let field = 0; field < 2; field++) {
     const at = first.row * 2 + field, end = head.offsets[at + 1];
@@ -597,8 +597,10 @@ function matchesOrdered(sequence, slop) {
         }
         if (low === stop) break;
         previous = block.points[low];
+        // Later positions only increase, so the gap cannot shrink again.
+        if (previous - start - i > slop) break;
       }
-      if (i === sequence.length && previous - start - (i - 1) <= slop) return true;
+      if (i === sequence.length) return true;
     }
   }
   return false;

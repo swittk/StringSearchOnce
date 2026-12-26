@@ -119,7 +119,7 @@ class ChainCursor extends BlockCursor {
     let weighted = true;
     for (const cursor of this.cursors) {
       cursor.profile = this.profile;
-      await cursor.initialize();
+      await cursor.initialize(); this.signal?.throwIfAborted();
       this.termMaximum = Math.max(this.termMaximum, cursor.termMaximum);
       this.weightedTermMaximum = Math.max(this.weightedTermMaximum, cursor.weightedTermMaximum);
       if (!cursor.useCorpus && cursor.weightedConstant === undefined) weighted = false;

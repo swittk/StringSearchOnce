@@ -5,7 +5,7 @@ import {
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import promises, { mkdtemp, readdir, rm } from 'node:fs/promises';
+import promises, { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -19,6 +19,7 @@ import { SharedModel } from '../src/fulltext/runtime/packet-model.mjs';
 import { PageCache } from '../src/fulltext/runtime/query-pages.mjs';
 import { newStats } from '../src/fulltext/runtime/paged-compact.mjs';
 import { LengthPages } from '../src/fulltext/runtime/extent-build.mjs';
+import { upload } from '../src/fulltext/runtime/build-index.mjs';
 import { openPackedDocumentLengths } from '../src/fulltext/runtime/resident-packed-document-lengths.mjs';
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -414,7 +415,9 @@ test('a compaction step reports storage failures and cancellation, and leaves no
     await assert.rejects(index.compact(options(parent, { signal: controller.signal }), bytes), error => error === failure);
     bytes.read = read;
     assert.deepEqual(await readdir(parent), []);
-    await publish(await index.compact(options(parent), bytes));
+    const before = bytes.reads, step = await index.compact(options(parent), bytes);
+    assert.equal(step.stats.fold.readCalls, bytes.reads - before);
+    await publish(step);
   }
   await verify(t, parent, index, live, analyzer, bytes);
 });
@@ -517,6 +520,8 @@ test('an index can lose all of its documents and grow from none', async t => {
   const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
   const created = await FullTextIndex.create(input([]), { ...options(parent, { sliceBytes: 2048 }), getId, getFields, analyzer }, bytes);
   let index = await open(t, created.reference, bytes);
+  // Nothing else could tell later which streams to delete.
+  assert.deepEqual([...bytes.files.keys()].sort(), (await index.streams()).map(({ generation, stream }) => generation + '/' + stream).sort());
   const live = new Map();
   for (const count of [700, 0, 30]) {
     const changes = [...live.values()].map(({ id, fields }) => ({ id, before: fields, after: null }));
@@ -1187,6 +1192,41 @@ test('an index can be created from regular IDs in any order', async t => {
     const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields }, bytes);
     const { results } = await (await open(t, created.reference, bytes)).search(request(new Map(rows.map(row => [row.id, row])), { text: 'gamma', limit: 200 }));
     assert.deepEqual(results.map(({ object }) => object.id), rows.filter((_, i) => i % 100 === 0).map(({ id }) => id).sort());
+  }
+});
+
+test('a search cancelled in the first part of a list does not open the next one', async t => {
+  const parent = await directory(t), bytes = store(), { read } = bytes, reason = new Error('stop');
+  const rows = Array.from({ length: 3000 }, (_, i) => ({ id: 'row-' + i, fields: ['alpha', 'beta'.repeat(1 + i % 3)] }));
+  const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields }, bytes);
+  let index = await open(t, created.reference, bytes);
+  const added = Array.from({ length: 4096 }, (_, i) => ({ id: 'added-' + i, before: null, after: [i % 40 ? 'other' : 'alpha', ''] }));
+  index = await index.reopen((await index.update(added, options(parent), bytes)).reference);
+  // The base gets the documents of the run before its lists.
+  while (index.manifest.next?.slice === undefined)
+    index = await index.reopen((await index.publishCompaction(await index.compact(options(parent), bytes), options(parent), bytes)).reference);
+  const uncached = await FullTextIndex.open(index.reference, bytes, { pageCacheBytes: 0 });
+  const controller = new AbortController(), used = [];
+  bytes.read = async function (generation, stream, ...range) {
+    used.push(stream);
+    const found = await read.call(this, generation, stream, ...range);
+    if (stream.startsWith('slice-') && stream.endsWith('heads')) controller.abort(reason);
+    return found;
+  };
+  await assert.rejects(uncached.search(request(new Map(), { text: 'alpha', signal: controller.signal })), error => error === reason);
+  bytes.read = read;
+  // The part in the run needs the lengths of its documents.
+  assert.equal(used.includes('document-lengths.packed'), false, used.join());
+});
+
+test('an upload cancelled while it opens or reads a file writes nothing more', async t => {
+  const parent = await directory(t), bytes = store(), reason = new Error('stop');
+  await writeFile(join(parent, 'some'), 'alpha'); await writeFile(join(parent, 'empty'), '');
+  // The file is open at the second check, and read at the third.
+  for (const [name, size, stop] of [['some', 5, 3], ['empty', 0, 2]]) {
+    let checks = 0;
+    await assert.rejects(upload(parent, [name], { [name]: { bytes: size } }, 'g', bytes, () => { if (++checks === stop) throw reason; }), error => error === reason);
+    assert.equal(bytes.writes, 0, name);
   }
 });
 

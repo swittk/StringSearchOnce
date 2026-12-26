@@ -398,8 +398,7 @@ class ListCursor implements Cursor {
             scratch.values = new Uint32Array(bestCount - 1);
           buffer = scratch.values;
         }
-        copyPostingChunkRange(values, header, lower, upper, buffer, count);
-        count += length;
+        count = copyPostingChunkRange(values, header, lower, upper, buffer, count);
       }
       if (header[5] >= upper) break;
     }

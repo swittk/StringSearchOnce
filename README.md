@@ -282,7 +282,7 @@ be deleted once searches and compactions on earlier snapshots finish, and the
 streams the call has `written`, which are unreferenced after a `conflict`. When a
 step is `superseded`, also because it was published before, `written` lists its
 streams that the snapshot of the call does not use. Once no other call can still
-publish that step, open the current reference and keep those its `streams` list.
+publish that step, open the current reference and keep those in its `streams`.
 Delete the others like `retired` ones.
 If storage fails so that it is unknown whether a call published, open the current
 reference first. If it is the one of the call, the `streams` of the snapshot before
