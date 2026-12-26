@@ -963,7 +963,7 @@ function scoreMaxScore(state) {
     }
     state.cursor = maxScore.scoreStart;
     numbers[SCORE_SLOT] = 0;
-    state.maxScoreIndex = maxScore.count;
+    state.maxScoreIndex = maxScore.count; state.maxScoreSummed = Infinity;
     state.phase = TRAVERSE_MAXSCORE_BOUND;
   }
   for (;;) {
@@ -1009,9 +1009,9 @@ function nextProbe(state) {
   let total = numbers[SCORE_SLOT], at = state.cursor;
   while (at < maxScore.scoreEnd && maxScore.membership[at] !== POSSIBLE_PROBE) total += values[at++];
   state.cursor = at; numbers[SCORE_SLOT] = total;
-  // With very many terms, sum the rest again only after a part of the probes.
-  const rest = maxScore.scoreEnd - at;
-  if (rest < 128 || state.maxScoreIndex === maxScore.count || state.maxScoreIndex % (rest >>> 6) === 0) {
+  // With very many terms, sum the rest again only after probes for a part of it.
+  if (state.maxScoreSummed - state.maxScoreIndex >= (maxScore.scoreEnd - at) >>> 6) {
+    state.maxScoreSummed = state.maxScoreIndex;
     for (; at < maxScore.scoreEnd; at++) total += values[at];
     if (total < maxScore.threshold) {
       stats.maxScorePartialRejections++; state.admitted = false; return;
@@ -1487,7 +1487,7 @@ export class CompactTextReader {
         phase: TRAVERSE_STEP, cursor: 0, first: Infinity, target: Infinity,
         blockEnd: Infinity, blockBoundsStale: true, numbers,
         countedDecodes: -1, normalizationAt: NORMALIZATION_SLOT,
-        matched: 0, admitted: false, inWindow: false, maxScoreActive: false, maxScoreIndex: -1,
+        matched: 0, admitted: false, inWindow: false, maxScoreActive: false, maxScoreIndex: -1, maxScoreSummed: Infinity,
         value: undefined, activeCursor: undefined, previousMeta: undefined,
       };
       await traverse(traversal);
