@@ -531,9 +531,11 @@ A merge streams the pages of its inputs, without scratch or reanalysis. It keeps
 a few buffered pages per input, four bytes per input document and one output
 page. An update holds its new postings and distinct terms in memory. When they
 exceed `runBytes` (default 512 KiB for updates), it writes them to a run under
-`scratchDirectory` and merges these runs at the end, at most `mergeFanIn` at a
-time. Runs take about twice the space per document of the base, which also keeps
-its obsolete rows until the runs move into it.
+`scratchDirectory`. Each `mergeFanIn` of these runs are merged into a larger one,
+and as many of those again. The final merge reads all that remain, fewer than
+`mergeFanIn` of each size, together with the stored runs which the update absorbs.
+Runs take about twice the space per document of the base, which also keeps its
+obsolete rows until the runs move into it.
 
 `index.compactionDue` tells whether a part of the base lacks enough of the runs.
 Each step of `compact` brings one part up to date and is published on its own:
