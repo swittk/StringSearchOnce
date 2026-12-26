@@ -86,6 +86,7 @@ class SliceWriter {
       const wire = model.wire();
       model.stored = { generation, id, bytes: wire.length };
       context.models.push(model);
+      check();
       await output.write(generation, modelStream(id), 0, wire);
     }
     const slice = { generation, id, documents: source.documents, totalTokens: source.totalTokens,
@@ -371,6 +372,7 @@ async function documentStep(context, root, store) {
     fresh.sort((a, b) => Buffer.compare(a.key, b.key)); check();
     result.push(await mergeExtents(context, reads, { extents: joined, fresh, lengths: added, end: grows ? end : from, dead }));
   }
+  check();
   return { documents: { revision: next.revision, extents: result, dead: await writeDead(dead, generation, output) }, stats };
 }
 /** Run the step which an index has scheduled. */

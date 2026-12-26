@@ -591,22 +591,25 @@ test('a search cancelled while it opens a term looks no further one up', async (
 });
 
 test('wide proximity reads source words once, however often a term repeats', async () => {
-  const words = 40, data = await fixture([{ id: 'one', title: 'other', body: 'alpha '.repeat(words) }]);
+  const words = 40, data = await fixture([{ id: 'one', title: 'other', body: 'beta ' + 'alpha '.repeat(words) }]);
   const store = memoryStore(data.files), cache = new PageCache(MIB);
   const documentLengths = createPackedDocumentLengthOwner({ store, cache, documents: 1, pin: data.manifest.layout.remappedDocuments.lengths.file });
   const reader = new RemappedDocumentTextReader(data.manifest.source, store, { compactManifest: data.manifest.layout, cache, documentLengths });
   const { analyze } = reader;
-  let reads = 0;
+  let reads = 0, searched = 0;
   reader.analyze = text => {
     const tokens = analyze(text);
-    if (tokens.length === words) Object.defineProperty(tokens, words - 1, { get() { reads++; return 'alpha'; } });
+    if (tokens.length === words + 1) {
+      Object.defineProperty(tokens, words, { get() { reads++; return 'alpha'; } });
+      Object.defineProperty(tokens, 0, { get() { searched++; return 'beta'; } });
+    }
     return tokens;
   };
   const search = repeats => reader.search({ text: 'alpha '.repeat(repeats), mode: 'near', slop: 9, limit: 1,
     fetchSources: ids => ids.map(id => data.rows.find(row => row.id === id)) });
   try {
-    assert.equal((await search(words - 1)).results.length, 1); assert.equal(reads, 1);
-    assert.equal((await search(words + 1)).results.length, 0);
+    assert.equal((await search(words - 1)).results.length, 1); assert.equal(reads, 1); assert.equal(searched, 2);
+    assert.equal((await search(words + 2)).results.length, 0);
   } finally { reader.clear(); documentLengths.close(); store.close(); }
 });
 

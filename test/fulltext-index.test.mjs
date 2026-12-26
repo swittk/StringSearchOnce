@@ -1185,11 +1185,13 @@ test('an update reports its own failure when its scratch files cannot be removed
 });
 
 test('an index can be created from regular IDs in any order', async t => {
-  const parent = await directory(t), bytes = store(), count = 10000;
+  const parent = await directory(t), count = 10000;
   // Numbers of different widths are not in byte order either.
   for (const number of [i => count - i, i => i]) {
+    const bytes = store();
     const rows = Array.from({ length: count }, (_, i) => ({ id: 'x' + number(i), fields: ['alpha', i % 100 ? 'beta' : 'gamma'] }));
     const created = await FullTextIndex.create(input(rows), { ...options(parent), getId, getFields }, bytes);
+    assert.equal(created.status, 'published');
     const { results } = await (await open(t, created.reference, bytes)).search(request(new Map(rows.map(row => [row.id, row])), { text: 'gamma', limit: 200 }));
     assert.deepEqual(results.map(({ object }) => object.id), rows.filter((_, i) => i % 100 === 0).map(({ id }) => id).sort());
   }
@@ -1250,6 +1252,47 @@ test('a compaction step stops after the read of identities during which it was c
     await assert.rejects(index.compact({ ...options(parent), signal: controller.signal }, bytes), error => error === reason);
     assert.equal(after, 0, name);
   }
+});
+
+test('creation and compaction cancelled during a write or a removal of files start no further write', async t => {
+  const parent = await directory(t), { rm: remove } = promises, reason = new Error('stop');
+  const rows = Array.from({ length: 3000 }, (_, i) => ({ id: 'row-' + i, fields: ['alpha', 'beta' + i % 90] }));
+  // Stop at each write or removal in turn, until the call runs to its end.
+  const stopAtEach = async (bytes, run) => {
+    const { write } = bytes;
+    for (let stop = 1; ; stop++) {
+      const controller = new AbortController();
+      let events = 0, after = 0, result;
+      bytes.write = async function(...range) {
+        if (controller.signal.aborted) after++;
+        await write.apply(this, range);
+        if (++events === stop) controller.abort(reason);
+      };
+      promises.rm = async (...options) => {
+        await remove(...options);
+        if (++events === stop) controller.abort(reason);
+      };
+      syncBuiltinESMExports();
+      try { result = await run({ ...options(parent), signal: controller.signal }); } catch (error) { assert.equal(error, reason); }
+      finally { bytes.write = write; promises.rm = remove; syncBuiltinESMExports(); }
+      assert.equal(after, 0, 'writes after event ' + stop);
+      if (events < stop) return { result, stop };
+    }
+  };
+  const bytes = store(), create = options => FullTextIndex.create(input(rows), { ...options, getId, getFields }, bytes);
+  assert((await stopAtEach(bytes, async options => { bytes.head = null; return create(options); })).stop > 5);
+  bytes.head = null;
+  let index = await open(t, (await create(options(parent))).reference, bytes);
+  const changes = rows.slice(0, 2500).map(({ id, fields }, i) => ({ id, before: fields, after: i % 9 ? ['alpha', 'gamma'] : null }));
+  index = await index.reopen((await index.update(changes, options(parent), bytes)).reference);
+  const steps = new Set();
+  while (index.compactionDue) {
+    steps.add(index.manifest.next.slice === undefined ? 'documents' : 'slice');
+    const { result, stop } = await stopAtEach(bytes, options => index.compact(options, bytes));
+    assert(stop > 2);
+    index = await index.reopen((await index.publishCompaction(result, options(parent), bytes)).reference);
+  }
+  assert.equal(steps.size, 2);
 });
 
 test('a slice which only corrects the count of a list still continues it', async t => {

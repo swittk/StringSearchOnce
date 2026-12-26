@@ -423,6 +423,34 @@ test('a search does not fetch the many rows that newer pages replaced', async ()
   await compactAll(index, store, undefined, check);
 });
 
+test('rows that lost their terms are not fetched from slices which have not taken them out yet', async () => {
+  const total = 42000, isChanged = (number) => number % 4 === 0;
+  for (const [change, initial] of [[title(' '), 'alpha'], [null, 'alpha'], [null, undefined]]) {
+    const rows = new Map(), store = new MemoryPostingStore();
+    // Without a shared name, each list has one row or a few.
+    for (let number = 0; number < total; number++)
+      rows.set(idOf(number), title(isChanged(number) ? initial ?? 'alpha ' + (number >> 1) : 'beta ' + number % 997));
+    let { index } = await PostingIndex.create({ generation: 'g0', kinds, sliceBytes: 65536, initial: { documents: ordered(rows), ...buildLimits } }, store);
+    const changes = [];
+    for (let number = 0; number < total; number += 4) {
+      changes.push({ id: idOf(number), names: change });
+      if (change) rows.set(idOf(number), change); else rows.delete(idOf(number));
+    }
+    ({ index } = await index.update(changes, { generation: 'g1' }));
+    const compaction = await index.compact({ generation: 'c1' });
+    ({ index } = await index.publishCompaction(compaction, { generation: 'r1' }));
+    // The segment has no terms to merge, but the slices still have the old ones.
+    assert.equal(index.segmentEntries.length, 0); assert.ok(index.compactionDue);
+    for (const text of ['alpha', 'alp', 'lph']) {
+      const fetched = { rows: 0 };
+      assert.deepEqual((await index.search({ text, limit: 5, ...source(rows, fetched) })).results, []);
+      assert.ok(fetched.rows < 1000, text + ' fetched ' + fetched.rows);
+    }
+    const { results } = await index.search({ text: 'beta 7', limit: 100, ...source(rows) });
+    assert.equal(results.length, 100);
+  }
+});
+
 test('the statistics of updates and compaction include every read', async () => {
   const store = new MemoryPostingStore(), ids = Array.from({ length: 9000 }, (_, number) => idOf(number));
   let index, before = 0, steps = 0;

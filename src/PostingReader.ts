@@ -11,6 +11,7 @@ import {
   type PostingObjectIdBlock,
 } from './postingObjectIdCache';
 import type { PostingBase } from './postingBase';
+import { dropped } from './postingMerge';
 import {
   PostingReadMemory, POSTING_DESCRIPTOR_BYTES, POSTING_INDEX_COMPATIBILITY_VERSION,
   postingDescriptorAt as descriptorAt, uint32At, comparePostingIds, foldPostingText, postingGrams,
@@ -137,6 +138,13 @@ const mergedListIds = 65536;
 const isShortList = (page: PostingLexiconPage, index: number, ids: number): boolean => {
   const count = page.first[index]!;
   return count <= shortListIds && page.fields[page.lists[index]! + 1] === 1 && ids + count <= mergedListIds;
+};
+/** Whether decoded ordinals start or end elsewhere than their descriptor says, in the current numbers of a slice. */
+const isOutsideBounds = (
+  ordinals: Uint32Array, at: number, count: number, rows: { moved(ordinal: number): number } | undefined, first: number, last: number
+): boolean => {
+  const start = ordinals[at]!, end = ordinals[at + count - 1]!;
+  return (rows ? rows.moved(start) : start) !== first || (rows ? rows.moved(end) : end) !== last;
 };
 /** Heap objects of one cached chunk besides its values. */
 const chunkEntryBytes = 384;
@@ -909,11 +917,16 @@ export class PostingReader {
     if (chunk[1] + chunk[2] > page.byteLength) throw new Error('POSTING_CHUNK_OUTSIDE_PAGE');
     const count = chunk[3];
     if (count < 1 || count > decodedChunk.length) throw new Error('POSTING_CHUNK_COUNT');
-    const part = this.base?.part('postings', chunk[0]), documents = part?.documents ?? this.manifest.documents;
-    readPostingIds(page, chunk[1], chunk[1] + chunk[2], count, documents, decodedChunk, 0);
-    part?.ordinals?.apply(decodedChunk, 0, count);
-    if (decodedChunk[0] !== chunk[4] || decodedChunk[count - 1] !== chunk[5])
-      throw new Error('POSTING_CHUNK_BOUND_MISMATCH');
+    const part = this.base?.part('postings', chunk[0]), rows = part?.rows;
+    readPostingIds(page, chunk[1], chunk[1] + chunk[2], count, part?.documents ?? this.manifest.documents, decodedChunk, 0);
+    if (isOutsideBounds(decodedChunk, 0, count, rows, chunk[4], chunk[5])) throw new Error('POSTING_CHUNK_BOUND_MISMATCH');
+    if (rows) {
+      rows.apply(decodedChunk, 0, count);
+      // The descriptor keeps its count and bounds, so repeat other rows in place of dropped ones.
+      decodedChunk[0] = chunk[4];
+      for (let index = 1; index < count; index++) if (decodedChunk[index] === dropped) decodedChunk[index] = decodedChunk[index - 1]!;
+      decodedChunk[count - 1] = chunk[5];
+    }
     this.counters.chunkDecodes++;
     const values = compactPostingChunk(decodedChunk, chunk, this.indexCache?.values);
     this.chunkCache.put(key, values, values.byteLength + chunkEntryBytes);
@@ -922,11 +935,11 @@ export class PostingReader {
   /** Add entries of a page after checking them against this generation's bounds. */
   private addMatches(matches: PostingMatches, page: PostingLexiconPage, from: number, to: number): void {
     const { documents, descriptorPages, descriptorsPerPage } = this.manifest, { first, lists, fields } = page;
-    // A slice of a base can still have a removed last row.
+    // A slice of a base can still have a removed last row, and lists of one row that was dropped.
     const end = this.base ? documents + 1 : documents;
     for (let index = from; index < to; index++) {
       const at = lists[index]!;
-      if (page.ordinal(index) !== undefined ? first[index]! >= end
+      if (page.ordinal(index) !== undefined ? first[index]! >= end && !(this.base && first[index] === dropped)
         : first[index]! < 2 || fields[at + 1]! < 1 || fields[at + 3]! < fields[at + 2]! || fields[at + 3]! >= end ||
           fields[at]! + fields[at + 1]! > descriptorPages * descriptorsPerPage)
         throw new Error('POSTING_TERM_INVALID');
@@ -1031,12 +1044,12 @@ export class PostingReader {
         if (stored !== number) page = await this.readPage(this.postings, number = stored);
         const start = uint32At(descriptors, chunk + 4), end = start + uint32At(descriptors, chunk + 8);
         if (end > page.byteLength) throw new Error('POSTING_CHUNK_OUTSIDE_PAGE');
-        const part = this.base?.part('postings', stored);
+        const part = this.base?.part('postings', stored), rows = part?.rows;
         readPostingIds(page, start, end, count, part?.documents ?? documents, ordinals, at);
-        part?.ordinals?.apply(ordinals, at, at + count);
-        if (ordinals[at] !== fields[entry + 2] || ordinals[at += count - 1] !== fields[entry + 3])
+        if (isOutsideBounds(ordinals, at, count, rows, fields[entry + 2]!, fields[entry + 3]!))
           throw new Error('POSTING_CHUNK_BOUND_MISMATCH');
-        at++;
+        rows?.apply(ordinals, at, at + count);
+        at += count;
       }
     }
   }

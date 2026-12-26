@@ -135,8 +135,8 @@ type Part = Record<typeof pageKinds[number], number> & {
   pages: PostingPageSegment;
   /** Rows when it was written. */
   documents: number;
-  /** Unless the slice has the current numbers. */
-  ordinals: OrdinalMap | undefined;
+  /** Unless the slice has the current rows. */
+  rows: SliceRows | undefined;
 };
 type IdPart = { pages: PostingPageSegment; row: number; page: number };
 
@@ -196,9 +196,16 @@ export class PostingBase implements PostingPageStore {
     };
     const pages = await completeReads([...entry.ids, ...slices].map(({ entry }) => open(entry))), ids = pages.splice(0, entry.ids.length);
     const parts: Part[] = [], next = { directory: 0, lexicon: 0, descriptors: 0, postings: 0 };
+    const replaced = new Map<number, () => OrdinalLookup>();
     for (const [index, slice] of pages.entries()) {
-      const { manifest } = slice;
-      parts.push({ ...next, pages: slice, documents: manifest.documents, ordinals: numbers.maps.get(slices[index]!.numbering) });
+      const { manifest } = slice, { numbering, revision } = slices[index]!, map = numbers.maps.get(numbering);
+      if (!replaced.has(revision)) {
+        // Only searches need them, and only for slices they read.
+        let rows: OrdinalLookup | undefined;
+        replaced.set(revision, () => rows ??= replacedRows(numbers, revision));
+      }
+      const isOld = map || [...numbers.moved.keys()].some((moved) => moved > revision);
+      parts.push({ ...next, pages: slice, documents: manifest.documents, rows: isOld ? new SliceRows(map, replaced.get(revision)!) : undefined });
       next.directory += manifest.directoryPages;
       next.lexicon += manifest.lexiconPages;
       next.descriptors += manifest.descriptorPages;
@@ -262,22 +269,22 @@ export class PostingBase implements PostingPageStore {
     return result;
   }
   renumberDescriptors(raw: Uint8Array, page: number): void {
-    const { postings, ordinals } = this.part('descriptors', page), view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-    if (!postings && !ordinals) return;
+    const { postings, rows } = this.part('descriptors', page), view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    if (!postings && !rows) return;
     for (let at = 0; at < raw.byteLength; at += POSTING_DESCRIPTOR_BYTES) {
       view.setUint32(at, uint32At(raw, at) + postings, true);
-      if (ordinals) for (const field of [at + 16, at + 20]) view.setUint32(field, ordinals.at(uint32At(raw, field)), true);
+      if (rows) for (const field of [at + 16, at + 20]) view.setUint32(field, rows.moved(uint32At(raw, field)), true);
     }
   }
   renumberTerms(page: PostingLexiconPage, number: number): void {
-    const { descriptors, ordinals } = this.part('lexicon', number), { first, fields } = page;
+    const { descriptors, rows } = this.part('lexicon', number), { first, fields } = page;
     const firstDescriptor = descriptors * this.manifest.descriptorsPerPage;
     for (let at = 0; at < fields.length; at += 4) {
       fields[at]! += firstDescriptor;
-      if (ordinals) for (const field of [at + 2, at + 3]) fields[field] = ordinals.at(fields[field]!);
+      if (rows) for (const field of [at + 2, at + 3]) fields[field] = rows.moved(fields[field]!);
     }
-    if (ordinals) for (let index = 0; index < page.length; index++)
-      if (page.ordinal(index) !== undefined) first[index] = ordinals.at(first[index]!);
+    if (rows) for (let index = 0; index < page.length; index++)
+      if (page.ordinal(index) !== undefined) first[index] = rows.at(first[index]!);
   }
 }
 
@@ -559,19 +566,32 @@ export function nextPostingSlice({ revision, slices, ids }: PostingBaseEntry, nu
 
 /** Rows of an earlier slice in the current numbers. */
 class SliceRows {
-  private readonly starts: OrdinalLookup | undefined;
-  constructor(private readonly map: OrdinalMap | undefined, private readonly replaced: OrdinalLookup) {
-    this.starts = map && new OrdinalLookup(map.starts);
-  }
+  private starts: OrdinalLookup | undefined;
+  /** `replaced` has the rows with newer terms, which are in newer slices or segments. */
+  constructor(private readonly map: OrdinalMap | undefined, private readonly replaced: () => OrdinalLookup) {}
   /** The current ordinal, unless the row was removed or replaced. */
   at(ordinal: number): number {
     if (this.map) {
-      const { starts, shifts } = this.map, found = this.starts!.upperBound(ordinal), shift = found ? shifts[found - 1]! : 0;
+      this.starts ??= new OrdinalLookup(this.map.starts);
+      const { starts, shifts } = this.map, found = this.starts.upperBound(ordinal), shift = found ? shifts[found - 1]! : 0;
       if (starts[found] === ordinal + 1 && shifts[found] === shift - 1) return dropped;
       ordinal += shift;
     }
-    return this.replaced.has(ordinal) ? dropped : ordinal;
+    return this.replaced().has(ordinal) ? dropped : ordinal;
   }
+  /** The current ordinal of a row, or of the one after it if it was removed. */
+  moved(ordinal: number): number { return this.map ? this.map.at(ordinal) : ordinal; }
+  /** Replace ascending ordinals from `at` to `end` like `at` does. */
+  apply(values: Uint32Array, at: number, end: number): void {
+    const replaced = this.replaced();
+    this.map?.apply(values, at, end);
+    for (; at < end; at++) if (replaced.has(values[at]!)) values[at] = dropped;
+  }
+}
+
+/** The rows that segments after a revision have. */
+function replacedRows({ moved }: Numbers, after: number): OrdinalLookup {
+  return newestRows([...moved].filter(([revision]) => revision > after).map(([, ordinals]) => ordinals)).replaced;
 }
 
 /** Rewrite the lists from slice `begin` on with the rows of the kept segments and without those they replaced. */
@@ -593,8 +613,8 @@ export async function rewritePostingSlice(
   for (let index = begin; index < end; index++) {
     // Segments that are not kept had no terms here, but replaced rows.
     const lists = [...numbers.moved].filter(([revision]) => revision > slices[index]!.revision || taken.has(revision));
-    const { replaced } = newestRows(lists.map(([, ordinals]) => ordinals)), { pages, ordinals } = base.parts[index]!;
-    inputs.push(new PageInput(pages, memory, sources, new SliceRows(ordinals, replaced)));
+    const { replaced } = newestRows(lists.map(([, ordinals]) => ordinals)), { pages } = base.parts[index]!;
+    inputs.push(new PageInput(pages, memory, sources, new SliceRows(numbers.maps.get(slices[index]!.numbering), () => replaced)));
   }
   const { remaps } = newestRows(added.map(({ entry }) => numbers.moved.get(entry.revision)!));
   for (const [index, segment] of added.entries()) {
@@ -667,13 +687,14 @@ export class OrdinalMap {
     const found = this.find(ordinal);
     return found ? ordinal + this.shifts[found - 1]! : ordinal;
   }
-  /** Replace ascending ordinals from `at` to `end`. */
+  /** Replace ascending ordinals from `at` to `end`, those of removed rows by `dropped`. */
   apply(values: Uint32Array, at: number, end: number): void {
     const { starts, shifts } = this;
     let next = this.find(values[at]!), shift = next ? shifts[next - 1]! : 0;
     for (; at < end; at++) {
-      while (next < starts.length && starts[next]! <= values[at]!) shift = shifts[next++]!;
-      values[at]! += shift;
+      const value = values[at]!;
+      while (next < starts.length && starts[next]! <= value) shift = shifts[next++]!;
+      values[at] = starts[next] === value + 1 && shifts[next] === shift - 1 ? dropped : value + shift;
     }
   }
   /** This map followed by another one. */

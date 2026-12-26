@@ -1163,10 +1163,14 @@ function sourceMatcher(reader, { tokens, groups, mode, slop, orderedMode, getFie
     if (orderedProbe) return orderedProbe(fold(firstField), tokens, mode === 'phrase' ? 0 : slop) ||
       orderedProbe(fold(secondField), tokens, mode === 'phrase' ? 0 : slop);
     const fields = [reader.analyze(firstField), reader.analyze(secondField)];
+    // A repeated query term is looked for once.
+    const known = new Map();
     let present = 0;
-    for (const group of groups) {
-      let found = false;
-      for (const field of fields) for (const value of field) if (group.length && value === group[0].term) { found = true; break; }
+    for (const [first] of groups) {
+      if (!first) continue;
+      const { term } = first;
+      let found = known.get(term);
+      if (found === undefined) known.set(term, found = fields.some(field => field.includes(term)));
       if (found) present++;
     }
     if (mode === 'or' ? !present : present !== groups.length) return false;
