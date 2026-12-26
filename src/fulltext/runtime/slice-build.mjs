@@ -294,6 +294,7 @@ export function createBaseRuntime(input, options, output) {
       const slice = { generation, id: 0, documents, totalTokens, vocabulary: source.vocabulary,
         blocks: source.blocks, packet: layout.packet, pages: layout.payload, directory: layout.directory,
         heads: layout.streams.heads, positions: layout.streams.positions };
+      // This slice has its model in `postings.heads`. These reads return memory of their own, so it stays as it was read.
       const reader = new SliceReader(slice, { read: (_, name, offset, length) => local.read(stream[name], offset, length) },
         new PageCache(CACHE_BYTES), lengthReader(lengths), new ReadWindows());
       const weight = source.files['postings.bin'], count = Math.max(1, Math.round(sliceBytes(slice) / options.sliceBytes));

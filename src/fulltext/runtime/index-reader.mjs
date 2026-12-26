@@ -193,7 +193,7 @@ export class IndexReader extends CompactTextReader {
         const reader = new ExtentReader(extent, store, cache, analyzer, Math.max(1, Math.round(average * extent.stored.documents)));
         if (dense) {
           reader.lengths = known.get(extent.generation)?.lengths;
-          if (!reader.lengths) await reader.load(store, signal);
+          if (!reader.lengths) { await reader.load(store, signal); signal?.throwIfAborted(); }
         }
         extents.push(reader);
       }

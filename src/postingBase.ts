@@ -10,7 +10,7 @@ import {
 } from './postingFormat';
 import { completeReads, type PostingLexiconPage } from './postingCache';
 import {
-  Pace, PageInput, compareId, compareTerm, dropped, mergeTerms, postingCodes, postingText, type PostingMergeMemory,
+  Pace, IdQueue, PageInput, compareId, compareTerm, dropped, mergeTerms, postingCodes, postingText, type PostingMergeMemory,
   type PostingMergeStore,
 } from './postingMerge';
 import type { PostingReadMemory } from './postingFormat';
@@ -430,24 +430,19 @@ export async function numberPostingSegments(
   const previous = base?.entry, total = base?.manifest.documents ?? 0, map = new OrdinalMapWriter(), kept = memory.walked;
   const ids: PostingIdSliceEntry[] = [];
   await completeReads(inputs.map(async (input) => input.advanceId()));
-  /** The input with the newest version of the least ID. */
-  const newestChange = () => {
-    let newest = -1;
-    for (let index = 0; index < inputs.length; index++)
-      if (!inputs[index]!.idsEnded && (newest < 0 || compareId(inputs[index]!, inputs[newest]!) <= 0)) newest = index;
-    return newest;
-  };
-  let start = 0, shift = 0, change = newestChange();
+  // The inputs that have the current ID, the newest one first.
+  const queue = new IdQueue(inputs), equal = new Uint32Array(inputs.length);
+  let start = 0, shift = 0;
   for (let slice = 0; slice < Math.max(1, previous?.ids.length ?? 0); slice++) {
     const entry = previous?.ids[slice], until = previous?.ids[slice + 1]?.first, documents = entry?.entry.weight ?? 0;
-    const isHere = () => change >= 0 && (until === undefined || inputs[change]!.compareIdTo(until) < 0);
+    const isHere = () => queue.least !== undefined && (until === undefined || inputs[queue.least]!.compareIdTo(until) < 0);
     if (isHere()) {
       memory.rewind(kept);
       let old = entry && new PageInput(base!.ids[slice]!, memory), row = 0;
       const removed: number[] = [], inserted = new InsertedRows();
       if (old) await old.advanceId();
-      for (; isHere(); change = newestChange()) {
-        const input = inputs[change]!;
+      while (isHere()) {
+        const change = queue.least!, input = inputs[change]!;
         let order = -1;
         while (old && !old.idsEnded && (order = compareId(input, old)) > 0) {
           const pending = old.advanceId();
@@ -468,13 +463,17 @@ export async function numberPostingSegments(
           // Rows after the last one change no ordinal.
           if (ordinal < total) map.add(ordinal, shift);
         }
-        // Advance the newest one last, because the others are compared with it.
-        for (let index = 0; index <= change; index++) {
-          const same = inputs[index]!;
-          if (same.idsEnded || index !== change && compareId(same, input)) continue;
-          positions[index]!++;
-          const pending = same.advanceId();
+        let count = 0;
+        do {
+          equal[count++] = queue.least!;
+          queue.take();
+        } while (queue.least !== undefined && !compareId(inputs[queue.least]!, input));
+        for (let index = 0; index < count; index++) {
+          const place = equal[index]!;
+          positions[place]!++;
+          const pending = inputs[place]!.advanceId();
           if (pending) await pending;
+          queue.add(place);
         }
         if (pace.isOver()) await pace.rest();
       }

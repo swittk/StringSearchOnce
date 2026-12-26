@@ -444,6 +444,39 @@ test('replaced rows of many segments do not use up the source candidates of a se
   }
 });
 
+test('a step lets other work run while it walks through lists that lost all rows', async (t) => {
+  const rows = new Map(), store = new MemoryPostingStore(), total = 120000;
+  for (let number = 0; number < total; number++) rows.set(idOf(number), title('alpha'));
+  let { index } = await PostingIndex.create({ generation: 'g0', kinds, initial: { documents: ordered(rows), ...buildLimits } }, store);
+  ({ index } = await index.update([...rows.keys()].map((id) => ({ id, names: title(' ') })), { generation: 'g1' }));
+  ({ index } = await index.publishCompaction(await index.compact({ generation: 'c1' }), { generation: 'r1' }));
+  assert.ok(index.compactionDue);
+  // Every look at the clock is late, so the rests count the looks.
+  let time = 0, rests = 0;
+  const { setImmediate: later } = globalThis;
+  t.mock.method(performance, 'now', () => time += 10);
+  t.mock.method(globalThis, 'setImmediate', (...values) => { rests++; return later(...values); });
+  const { base } = await index.compact({ generation: 'c2' });
+  assert.equal(base.slices[0].postings, 0);
+  // Seven grams and three name keys or more, each in lists of all rows.
+  assert.ok(rests >= 10, rests + ' rests');
+});
+
+test('numbering takes the newest version of each row from many segments', async () => {
+  const rows = new Map(), store = new MemoryPostingStore(), random = randomSource(9), segments = 40;
+  for (let number = 0; number < 5000; number++) rows.set(idOf(3 * number), title('alpha ' + number % 50));
+  let { index } = await PostingIndex.create({ generation: 'g0', kinds, initial: { documents: ordered(rows), ...buildLimits } }, store, { maxMergeDocuments: 1 });
+  for (let number = 0; number < segments; number++) {
+    const changes = new Map();
+    while (changes.size < 2100) changes.set(idOf(random(15000)), random(5) ? title('beta ' + number + ' ' + random(50)) : null);
+    for (const [id, names] of changes) if (names) rows.set(id, names); else rows.delete(id);
+    ({ index } = await index.update([...changes].map(([id, names]) => ({ id, names })), { generation: 'u' + number }));
+  }
+  assert.ok(index.segmentEntries.length >= segments);
+  index = await compactAll(index, store);
+  await assertSameSearch(index, rows, 'oracle');
+});
+
 test('rows that lost their terms are not fetched from slices which have not taken them out yet', async () => {
   const total = 42000, isChanged = (number) => number % 4 === 0;
   for (const [change, initial] of [[title(' '), 'alpha'], [null, 'alpha'], [null, undefined]]) {

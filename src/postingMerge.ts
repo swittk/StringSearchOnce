@@ -127,8 +127,8 @@ export interface MergeInput {
   advanceTerm(): void | Promise<void>;
   /** At least the number of postings of the current term. */
   readonly postings: number;
-  /** Append the next surviving output ordinals of the current term, those below `before`. */
-  collect(output: OrdinalList, before: number): void | Promise<void>;
+  /** Append the next surviving output ordinals of the current term, those below `before`. Long lists rest on the way. */
+  collect(output: OrdinalList, before: number, pace: Pace): void | Promise<void>;
   /** Whether the current term has no further ones. */
   collected: boolean;
 }
@@ -342,28 +342,28 @@ export class PageInput implements MergeInput {
     this.lexicon.open(await this.walks.lexicon.at(this.lexiconPage++));
     await this.advanceTerm();
   }
-  collect(output: OrdinalList, before: number): void | Promise<void> {
+  collect(output: OrdinalList, before: number, pace: Pace): void | Promise<void> {
     const { numbers, count } = this.lexicon;
-    if (count > 1) return this.collectChunks(output, before);
+    if (count > 1) return this.collectChunks(output, before, pace);
     const ordinal = this.rows ? this.rows.at(numbers[0]!) : this.remap[numbers[0]!]!;
     this.collected = ordinal === dropped || ordinal < before;
     if (ordinal < before && ordinal !== dropped) output.add(ordinal);
   }
-  /** The page is current once it was read. */
-  private async resumeChunks(page: Promise<Uint8Array>, output: OrdinalList, before: number): Promise<void> {
-    await page;
-    await this.collectChunks(output, before);
+  /** Go on after a rest, or after the read of a page, which then is current. */
+  private async resumeChunks(pending: Promise<unknown>, output: OrdinalList, before: number, pace: Pace): Promise<void> {
+    await pending;
+    await this.collectChunks(output, before, pace);
   }
-  private collectChunks(output: OrdinalList, before: number): void | Promise<void> {
+  private collectChunks(output: OrdinalList, before: number, pace: Pace): void | Promise<void> {
     const { remap, rows } = this, { numbers } = this.lexicon, end = numbers[1]! + numbers[2]!;
     const perPage = this.segment.manifest.descriptorsPerPage;
-    for (; this.chunk < end; this.chunk++) {
+    while (this.chunk < end) {
       const descriptors = this.walks.descriptors.at(Math.floor(this.chunk / perPage));
-      if (descriptors instanceof Promise) return this.resumeChunks(descriptors, output, before);
+      if (descriptors instanceof Promise) return this.resumeChunks(descriptors, output, before, pace);
       // The page, offset and count of `PostingChunk`.
       const chunk = this.chunk % perPage * POSTING_DESCRIPTOR_BYTES;
       const postings = this.walks.postings.at(uint32At(descriptors, chunk));
-      if (postings instanceof Promise) return this.resumeChunks(postings, output, before);
+      if (postings instanceof Promise) return this.resumeChunks(postings, output, before, pace);
       let at = this.chunkAt, source = this.chunkRow, left = this.chunkLeft;
       if (!left) {
         at = uint32At(descriptors, chunk + 4);
@@ -390,6 +390,9 @@ export class PageInput implements MergeInput {
         if (ordinal !== output.last) output.add(ordinal);
       }
       this.chunkLeft = 0;
+      this.chunk++;
+      // Without surviving rows nothing else ends the walk through a long list.
+      if (pace.isOver()) return this.resumeChunks(pace.rest(), output, before, pace);
     }
     this.collected = true;
   }
@@ -487,23 +490,18 @@ export class Pace {
   }
 }
 
-/**
- * The places of the inputs that have a term, with the least term first. A large update has hundreds.
- * Inputs with the same term keep their order, so the ordinals of a long row list arrive ascending.
- */
-class TermQueue {
+/** The places of the inputs that have not ended, with the least one first. There can be hundreds. */
+abstract class InputQueue {
   /** No input sorts before the one at half its place. */
   private readonly heap: number[] = [];
-  constructor(private readonly inputs: readonly MergeInput[]) {
+  constructor(protected readonly inputs: readonly MergeInput[]) {
     for (let place = 0; place < inputs.length; place++) this.add(place);
   }
+  protected abstract isEnded(place: number): boolean;
+  protected abstract isBefore(left: number, right: number): boolean;
   get least(): number | undefined { return this.heap[0]; }
-  private isBefore(left: number, right: number): boolean {
-    const { codes, length } = this.inputs[right]!, order = compareTerm(this.inputs[left]!, codes, length);
-    return order < 0 || !order && left < right;
-  }
   add(place: number): void {
-    if (this.inputs[place]!.ended) return;
+    if (this.isEnded(place)) return;
     const { heap } = this;
     let at = heap.length;
     for (; at; at = (at - 1) >>> 1) {
@@ -525,6 +523,24 @@ class TermQueue {
       at = child;
     }
     heap[at] = last;
+  }
+}
+
+/** Inputs by term. Those with the same one keep their order, so the ordinals of a long row list arrive ascending. */
+class TermQueue extends InputQueue {
+  protected isEnded(place: number): boolean { return this.inputs[place]!.ended; }
+  protected isBefore(left: number, right: number): boolean {
+    const { codes, length } = this.inputs[right]!, order = compareTerm(this.inputs[left]!, codes, length);
+    return order < 0 || !order && left < right;
+  }
+}
+
+/** Inputs by ID. The newest one with an ID comes first, as it decides about the row. */
+export class IdQueue extends InputQueue {
+  protected isEnded(place: number): boolean { return this.inputs[place]!.idsEnded; }
+  protected isBefore(left: number, right: number): boolean {
+    const order = compareId(this.inputs[left]!, this.inputs[right]!);
+    return order < 0 || !order && left > right;
   }
 }
 
@@ -564,7 +580,7 @@ export async function mergeTerms(
       for (let index = 0; index < count; index++) {
         const input = inputs[equal[index]!]!;
         if (input.collected) continue;
-        const collecting = input.collect(ordinals, before);
+        const collecting = input.collect(ordinals, before, pace);
         if (collecting) await collecting;
         ordinals.join();
         if (!input.collected) more = true;
@@ -584,11 +600,12 @@ export async function mergeTerms(
       if (pending) await pending;
       queue.add(place);
     }
-    if (!written) continue;
-    builder.endTerm(written);
-    const pending = afterTerm?.(term, length);
-    if (pending) await pending;
-    if (writer.isWaiting) await writer.flush();
+    if (written) {
+      builder.endTerm(written);
+      const pending = afterTerm?.(term, length);
+      if (pending) await pending;
+      if (writer.isWaiting) await writer.flush();
+    }
     if (pace.isOver()) await pace.rest();
   }
 }

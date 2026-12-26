@@ -1,4 +1,5 @@
 // Incremental substring index: node bench/incremental.mjs [rows] [file|sqlite]
+// The sqlite adapter needs Node 22.13 or later.
 // CACHE_MB sets the decoded cache; BACKGROUND=0 leaves merges to updates.
 // The build, the measured index and a control run in separate processes. The
 // control generates, fetches and ranks the same kind of rows without an index,
