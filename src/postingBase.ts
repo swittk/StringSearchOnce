@@ -633,7 +633,7 @@ export async function rewritePostingSlice(
   const count = Math.max(1, Math.round(bytes / sliceBytes));
   const writer = new SliceWriter(generation, store, bytes / count, first, entry, count, memory);
   const builder = new PostingPageBuilder({ ...postingSegmentPageSizes, generation, kinds }, (kind, _page, bytes) => writer.add(kind, bytes));
-  for (const input of inputs) await input.seekTerm(first);
+  for (const input of inputs) await input.seekTerm(first, pace);
   const { documents } = base.manifest;
   let postings = 0;
   const endSlice = async (last?: string) => {

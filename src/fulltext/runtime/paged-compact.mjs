@@ -1148,6 +1148,8 @@ function createShortlist(reader, stats, check, documentView) {
 function sourceMatcher(reader, { tokens, groups, mode, slop, orderedMode, getFields }) {
   // Wide proximity restarts would revisit words, so analyze those once.
   const sourceProbe = orderedMode ? undefined : reader.sourceProbe;
+  // A repeated query term is looked for once.
+  const distinct = sourceProbe && [...new Map(groups.map(group => [group[0]?.term, group])).values()];
   const orderedProbe = orderedMode && slop <= 8 ? reader.orderedProbe : undefined;
   return row => {
     const selected = getFields ? getFields(row) : undefined;
@@ -1155,8 +1157,8 @@ function sourceMatcher(reader, { tokens, groups, mode, slop, orderedMode, getFie
     const secondField = selected ? selected[1] : row.body ?? '';
     if (sourceProbe) {
       const title = fold(firstField), body = fold(secondField);
-      if (mode === 'or') return sourceProbe(title, groups) || sourceProbe(body, groups);
-      for (const group of groups) {
+      if (mode === 'or') return sourceProbe(title, distinct) || sourceProbe(body, distinct);
+      for (const group of distinct) {
         const one = [group];
         if (!sourceProbe(title, one) && !sourceProbe(body, one)) return false;
       }

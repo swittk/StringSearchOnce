@@ -493,6 +493,37 @@ test('a step lets other work run while it skips the rows that newer segments rep
   assert.ok(rests > segments * size / 4096, rests + ' rests');
 });
 
+test('a step lets other work run while it looks for the first term of a late slice', async (t) => {
+  const rows = new Map(), store = new MemoryPostingStore(), { read } = store;
+  for (let number = 0; number < 3000; number++) rows.set(idOf(number), title(number.toString(36) + ' alpha' + number));
+  let { index } = await PostingIndex.create({
+    generation: 'g0', kinds, initial: { documents: ordered(rows), ...buildLimits }, sliceBytes: 16384,
+  }, store, { maxMergeDocuments: 1 });
+  const changes = Array.from({ length: 5000 }, (_, number) => ({ id: idOf(3000 + number), names: title(number.toString(36) + ' beta' + number) }));
+  ({ index } = await index.update(changes, { generation: 'g1' }));
+  // Every look at the clock is late. The first two reads of the segment are for the search.
+  let time = 0, reads = [], rests = 0, steps = 0, rested = 0;
+  const { setImmediate: later } = globalThis;
+  store.read = function (generation, ...range) {
+    if (generation === 'g1') reads.push(rests);
+    return read.call(this, generation, ...range);
+  };
+  for (let step = 0; ; step++) {
+    reads = [];
+    const now = t.mock.method(performance, 'now', () => time += 10);
+    const turn = t.mock.method(globalThis, 'setImmediate', (...values) => { rests++; return later(...values); });
+    const compaction = await index.compact({ generation: 'c' + step, sliceBytes: 16384 });
+    now.mock.restore();
+    turn.mock.restore();
+    if (!compaction) break;
+    steps++;
+    if (reads[1] > reads[0]) rested++;
+    ({ index } = await index.publishCompaction(compaction, { generation: 'r' + step }));
+  }
+  // The first slice has no term to look for.
+  assert.ok(steps > 4 && rested >= steps - 1, rested + ' of ' + steps);
+});
+
 test('numbering takes the newest version of each row from many segments', async () => {
   const rows = new Map(), store = new MemoryPostingStore(), random = randomSource(9), segments = 40;
   for (let number = 0; number < 5000; number++) rows.set(idOf(3 * number), title('alpha ' + number % 50));

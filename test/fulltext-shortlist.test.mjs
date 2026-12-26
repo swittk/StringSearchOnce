@@ -613,6 +613,24 @@ test('wide proximity reads source words once, however often a term repeats', asy
   } finally { reader.clear(); documentLengths.close(); store.close(); }
 });
 
+test('source checks look for a repeated term once in each field', async t => {
+  const rows = [{ id: 'kept', title: 'none', body: 'beta beta alpha' }, { id: 'changed', title: 'alpha', body: 'beta' }];
+  const data = await fixture(rows), reader = await opened(t, data);
+  const view = current(rows, { stale: new Set(['changed']) }), { indexOf } = String.prototype;
+  for (const mode of ['and', 'or']) {
+    const looks = new Map(['alpha', 'beta'].map(term => [term, 0]));
+    const mock = t.mock.method(String.prototype, 'indexOf', function (term, ...from) {
+      if (looks.has(term)) looks.set(term, looks.get(term) + 1);
+      return indexOf.call(this, term, ...from);
+    });
+    const { results } = await reader.search(query(view, { text: 'alpha beta '.repeat(200), mode }));
+    mock.mock.restore();
+    assert.deepEqual(results.map(({ object }) => view.getId(object)), ['kept']);
+    // Both words in two fields of two rows, and again after each other word.
+    for (const [term, count] of looks) assert(count > 0 && count <= 8, mode + ' ' + term + ' ' + count);
+  }
+});
+
 test('shortlist first pass yields to external cancellation before source validation', { timeout: 10000 }, async t => {
   // Identical scores prevent strict-less bound pruning, so this pass reaches the
   // inherited 4096-step event-loop yield while every adapter read resolves now.

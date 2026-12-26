@@ -328,15 +328,19 @@ export class PageInput implements MergeInput {
     this.chunkLeft = 0;
   }
   /** Advance to the first term at or after `from`. */
-  async seekTerm(from: string): Promise<void> {
+  async seekTerm(from: string, pace: Pace): Promise<void> {
     const { generation, directoryPages } = this.segment.manifest;
     if (from) for (let number = 0, passed = true; passed && number < directoryPages; number++) {
       const stored = await this.segment.readPages(generation, 'directory', [number]);
       const entries = JSON.parse(new TextDecoder().decode(unpackPostingPage(stored.get(number)!, 262144))) as PostingDirectoryEntry[];
       for (const [last, page] of entries) if ((passed = last < from)) this.lexiconPage = page + 1; else break;
+      if (pace.isOver(true)) await pace.rest();
     }
     const codes = postingCodes(from);
-    do await this.advanceTerm(); while (!this.ended && compareTerm(this, codes, codes.length) < 0);
+    do {
+      if (pace.isOver()) await pace.rest();
+      await this.advanceTerm();
+    } while (!this.ended && compareTerm(this, codes, codes.length) < 0);
   }
   private async loadTerms(): Promise<void> {
     this.lexicon.open(await this.walks.lexicon.at(this.lexiconPage++));
