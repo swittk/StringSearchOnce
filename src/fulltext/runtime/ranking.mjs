@@ -7,8 +7,10 @@ export function orderedWithin(lists, slop = 0) {
       while (low < high) { const middle = (low + high) >>> 1; if (list[middle] <= previous) low = middle + 1; else high = middle; }
       if (low === list.length) { found = false; break; }
       previous = list[low];
+      // Later positions only increase, so the gap cannot shrink again.
+      if (previous - start - i > slop) { found = false; break; }
     }
-    if (found && previous - start - (lists.length - 1) <= slop) return true;
+    if (found) return true;
   }
   return false;
 }

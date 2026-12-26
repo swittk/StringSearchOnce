@@ -75,6 +75,30 @@ test('source probes read a long stretch a bounded number of times', () => {
   assert.equal(compileOrderedProbe(profile)(text, [term], 0), true);
   assert(reads < 40 * text.length, reads + ' reads');
 });
+test('phrases of repeated words match exactly in bounded work', () => {
+  let seed = 7, reads = 0;
+  const random = limit => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % limit;
+  const probe = compileOrderedProbe(analyzerProfile());
+  // Every start compared directly, independent of both matchers.
+  const matches = (words, query) => words.some((_, at) => query.every((term, i) => words[at + i] === term));
+  let found = 0;
+  for (let sample = 0; sample < 4000; sample++) {
+    const words = Array.from({ length: 1 + random(24) }, () => 'ab'[random(8) >>> 2]);
+    const query = Array.from({ length: 1 + random(9) }, () => 'ab'[random(8) >>> 2]), expected = matches(words, query);
+    const lists = query.map(term => words.flatMap((word, i) => word === term ? [i] : []));
+    assert.equal(probe(words.join(' '), query, 0), expected, words + ' / ' + query);
+    assert.equal(orderedWithin(lists, 0), expected);
+    if (expected) found++;
+  }
+  assert(found > 400 && found < 3600, found + ' matches');
+  const count = 2000, counted = values => new Proxy(values, { get: (target, key) => { reads++; return target[key]; } });
+  assert.equal(probe('alpha '.repeat(count - 1) + 'beta', counted(Array(count).fill('alpha')), 0), false);
+  assert(reads < 20 * count, reads + ' reads of phrase words');
+  reads = 0;
+  const positions = Array.from({ length: count }, (_, i) => 2 * i);
+  assert.equal(orderedWithin(counted(Array(count).fill(positions)), 9), false);
+  assert(reads < 40 * count, reads + ' reads of position lists');
+});
 async function* documents(rows) { yield* rows; }
 async function fixture(rows) {
   const parts = new Map();

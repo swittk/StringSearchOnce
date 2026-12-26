@@ -487,24 +487,31 @@ export class Pace {
   }
 }
 
-/** The inputs that have a term, with the least one first. A large update has hundreds. */
+/**
+ * The places of the inputs that have a term, with the least term first. A large update has hundreds.
+ * Inputs with the same term keep their order, so the ordinals of a long row list arrive ascending.
+ */
 class TermQueue {
   /** No input sorts before the one at half its place. */
-  private readonly heap: MergeInput[] = [];
-  constructor(inputs: readonly MergeInput[]) {
-    for (const input of inputs) this.add(input);
+  private readonly heap: number[] = [];
+  constructor(private readonly inputs: readonly MergeInput[]) {
+    for (let place = 0; place < inputs.length; place++) this.add(place);
   }
-  get least(): MergeInput | undefined { return this.heap[0]; }
-  add(input: MergeInput): void {
-    if (input.ended) return;
+  get least(): number | undefined { return this.heap[0]; }
+  private isBefore(left: number, right: number): boolean {
+    const { codes, length } = this.inputs[right]!, order = compareTerm(this.inputs[left]!, codes, length);
+    return order < 0 || !order && left < right;
+  }
+  add(place: number): void {
+    if (this.inputs[place]!.ended) return;
     const { heap } = this;
     let at = heap.length;
     for (; at; at = (at - 1) >>> 1) {
       const parent = heap[(at - 1) >>> 1]!;
-      if (compareTerm(parent, input.codes, input.length) <= 0) break;
+      if (this.isBefore(parent, place)) break;
       heap[at] = parent;
     }
-    heap[at] = input;
+    heap[at] = place;
   }
   /** Remove the least one. */
   take(): void {
@@ -512,9 +519,8 @@ class TermQueue {
     if (!length) return;
     let at = 0;
     for (let child = 1; child < length; child = 2 * at + 1) {
-      const right = heap[child + 1];
-      if (right && compareTerm(right, heap[child]!.codes, heap[child]!.length) < 0) child++;
-      if (compareTerm(heap[child]!, last.codes, last.length) >= 0) break;
+      if (child + 1 < length && this.isBefore(heap[child + 1]!, heap[child]!)) child++;
+      if (this.isBefore(last, heap[child]!)) break;
       heap[at] = heap[child]!;
       at = child;
     }
@@ -537,26 +543,26 @@ export async function mergeTerms(
 ): Promise<void> {
   const { ordinals } = memory, { chunkIds } = builder, limit = until === undefined ? undefined : postingCodes(until);
   // The inputs that have the current term.
-  const equal: MergeInput[] = [], queue = new TermQueue(inputs);
+  const equal: number[] = [], queue = new TermQueue(inputs);
   let term = new Uint16Array(256);
   for (;;) {
-    const { least } = queue;
+    const least = queue.least === undefined ? undefined : inputs[queue.least]!;
     if (!least || limit && compareTerm(least, limit, limit.length) >= 0) break;
     // Inputs reuse their buffers when they advance.
     const { length } = least;
     if (length > term.length) term = new Uint16Array(2 * length);
     for (let at = 0; at < length; at++) term[at] = least.codes[at]!;
     let postings = 0, count = 0, written = 0;
-    for (let input = queue.least; input && !compareTerm(input, term, length); input = queue.least) {
-      equal[count++] = input;
-      postings += input.postings;
+    for (let place = queue.least; place !== undefined && !compareTerm(inputs[place]!, term, length); place = queue.least) {
+      equal[count++] = place;
+      postings += inputs[place]!.postings;
       queue.take();
     }
     const rows = postings > listRows ? listRows : Infinity;
     for (let before = rows, more = true; more; before += rows) {
       more = false;
       for (let index = 0; index < count; index++) {
-        const input = equal[index]!;
+        const input = inputs[equal[index]!]!;
         if (input.collected) continue;
         const collecting = input.collect(ordinals, before);
         if (collecting) await collecting;
@@ -574,9 +580,9 @@ export async function mergeTerms(
       if (pace.isOver(true)) await pace.rest();
     }
     for (let index = 0; index < count; index++) {
-      const input = equal[index]!, pending = input.advanceTerm();
+      const place = equal[index]!, pending = inputs[place]!.advanceTerm();
       if (pending) await pending;
-      queue.add(input);
+      queue.add(place);
     }
     if (!written) continue;
     builder.endTerm(written);

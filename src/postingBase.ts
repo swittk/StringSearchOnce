@@ -189,7 +189,7 @@ export class PostingBase implements PostingPageStore {
     let numbers: Numbers = !stored ? { maps: new Map(), moved: new Map() }
       : shared?.generation === stored.generation ? known!.numbers : await readNumbers(stored, opening);
     // Later steps leave the rows and maps in the stream that no slice needs any more.
-    const oldest = Math.min(...slices.map(({ revision }) => revision)), used = new Set(slices.map(({ numbering }) => numbering));
+    const oldest = slices.reduce((least, { revision }) => Math.min(least, revision), Infinity), used = new Set(slices.map(({ numbering }) => numbering));
     numbers = {
       maps: new Map([...numbers.maps].filter(([from]) => used.has(from) && from !== numbering)),
       moved: new Map([...numbers.moved].filter(([revision]) => !slices.length || revision > oldest)),

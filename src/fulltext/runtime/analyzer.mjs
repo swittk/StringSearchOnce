@@ -209,7 +209,13 @@ export function compileAnalyzer(profile = defaultAnalyzer) {
     orderedProbe = (folded, terms, slop) => {
       for (const term of terms) if (!folded.includes(term)) return false;
       const first = terms[0], cursor = new WordCursor(segmenter, folded);
-      const matched = [], skipped = [];
+      const matched = [], skipped = [], exact = slop === 0;
+      // For an exact phrase, how many first terms also end each of its prefixes.
+      const again = exact ? [0] : undefined;
+      if (exact) for (let i = 1, same = 0; i < terms.length; i++) {
+        while (same && terms[i] !== terms[same]) same = again[same - 1];
+        again.push(terms[i] === terms[same] ? ++same : same);
+      }
       for (let at = folded.indexOf(first); at !== -1;) {
         const plain = plainWord(folded, at, at + first.length);
         if (plain === 0) { at = folded.indexOf(first, at + first.length); continue; }
@@ -219,8 +225,14 @@ export function compileAnalyzer(profile = defaultAnalyzer) {
           at = folded.indexOf(first, cursor.start <= at ? cursor.end : at + 1); continue;
         }
         if (terms.length === 1) return true;
+        // Only the longest match is needed; the shorter ones follow from it.
+        for (let next = 1; exact && next;) {
+          if (!cursor.next()) return false;
+          while (next && cursor.word !== terms[next]) next = again[next - 1];
+          if (cursor.word === terms[next] && ++next === terms.length) return true;
+        }
         matched[0] = 1; skipped[0] = 0;
-        for (let open = 1; open;) {
+        for (let open = exact ? 0 : 1; open;) {
           if (!cursor.next()) return false;
           let kept = 0;
           for (let i = 0; i < open; i++) {
