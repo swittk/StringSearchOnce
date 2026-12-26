@@ -288,6 +288,8 @@ step is `superseded`, also because it was published before, `written` lists its
 streams that the snapshot of the call does not use. Once no other call can still
 publish that step, open the current reference and keep those in its `streams`.
 Delete the others like `retired` ones.
+A call writes only under its own `generation`. If it is cancelled or fails before it
+publishes, no snapshot uses what the store has under that name, and it can be deleted.
 If storage fails so that it is unknown whether a call published, open the current
 reference first. The `streams` of the snapshot before the call that the current one
 does not list are retired, also if other calls have published since.

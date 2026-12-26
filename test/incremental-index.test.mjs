@@ -553,6 +553,22 @@ test('a row stays in long lists when the deleted one before it ended a chunk', a
   }
 });
 
+test('a search passes any number of chunks that lost all rows', async () => {
+  const store = new MemoryPostingStore(), rows = new Map(Array.from({ length: 3000 }, (_, number) => [idOf(number), title('alpha')]));
+  const { index } = await PostingIndex.create({ generation: 'g0', kinds, initial: { documents: ordered(rows), ...buildLimits } }, store);
+  const { reader } = index.base, chunks = 100000, lost = Object.assign(new Uint32Array([7]), { fences: 3 }), kept = new Uint32Array([7]);
+  await reader.open();
+  for (const [end, expected] of [[lost, Infinity], [kept, 7]]) {
+    // All chunks of the list are in memory, and have the ordinal of the row after them.
+    reader.lists.descriptor = (number) => [number, 0, 1, 1, 7, 7];
+    reader.lists.chunk = ([number]) => number === chunks - 1 ? end : lost;
+    Object.defineProperty(reader.base, 'hasOlderSlices', { value: true, configurable: true });
+    const page = { first: [chunks], lists: [0], fields: [0, chunks, 7, 7], ordinal: () => undefined };
+    const cursor = await reader.cursor({ ranges: [{ page, from: 0, to: 1 }], count: 1 }, { unchecked: 0 }, () => {});
+    assert.equal(await cursor.seek(0), expected);
+  }
+});
+
 test('chunks of long lists do not nominate the rows at their bounds after these were replaced or deleted', async () => {
   const lists = 700, size = 99;
   for (const change of [title(' '), null]) {

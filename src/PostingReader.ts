@@ -282,27 +282,34 @@ class ListCursor implements Cursor {
     const header = this.currentHeader ?? this.header(this.position);
     return header instanceof Promise ? header.then((chunk) => this.isInChunk(chunk)) : this.isInChunk(header);
   }
-  private isInChunk(chunk: PostingChunk): boolean | Promise<boolean> {
+  /**
+   * A row that was removed at the end of a chunk has the ordinal of the row after it, which can begin the next one.
+   * After many removed rows, a long run of chunks can have a single ordinal.
+   */
+  private isInChunk(chunk: PostingChunk, values?: PostingChunkValues): boolean | Promise<boolean> {
     const { current } = this;
-    this.currentHeader = chunk;
-    if (current !== chunk[4] && current !== chunk[5]) return true;
-    const isRow = ({ fences = 0 }: PostingChunkValues) => current === chunk[4] && !(fences & 1) || current === chunk[5] && !(fences & 2);
-    const loaded = this.source.chunk(chunk);
-    if (loaded instanceof Promise) return loaded.then((values) => isRow(values) || this.isInNextChunk(chunk));
-    return isRow(loaded) || this.isInNextChunk(chunk);
+    for (;;) {
+      const { 4: first, 5: last } = this.currentHeader = chunk;
+      if (current !== first && current !== last) return true;
+      const loaded = values ?? this.source.chunk(chunk);
+      if (loaded instanceof Promise) return loaded.then((values) => this.isInChunk(chunk, values));
+      const { fences = 0 } = loaded;
+      if (current === first && !(fences & 1) || current === last && !(fences & 2)) return true;
+      const next = this.position + 1;
+      if (current !== last || next >= this.term[3]!) return false;
+      const header = this.header(next);
+      if (header instanceof Promise) return header.then((found) => this.enter(found) && this.isInChunk(found));
+      if (!this.enter(header)) return false;
+      chunk = header;
+      values = undefined;
+    }
   }
-  /** A row that was removed at the end of a chunk has the ordinal of the row after it, which can begin the next one. */
-  private isInNextChunk({ 5: last }: PostingChunk): boolean | Promise<boolean> {
-    const next = this.position + 1;
-    if (this.current !== last || next >= this.term[3]!) return false;
-    const enter = (chunk: PostingChunk): boolean | Promise<boolean> => {
-      if (chunk[4] !== last) return false;
-      this.position = next;
-      this.clearCurrentChunk();
-      return this.isInChunk(chunk);
-    };
-    const header = this.header(next);
-    return header instanceof Promise ? header.then(enter) : enter(header);
+  /** Go on to the next chunk if it begins with the current ordinal. */
+  private enter(next: PostingChunk): boolean {
+    if (next[4] !== this.current) return false;
+    this.position++;
+    this.clearCurrentChunk();
+    return true;
   }
   /** Known chunk data can advance without creating another promise or cache lookup. */
   seekLocal(target: number): number | Promise<number> {
