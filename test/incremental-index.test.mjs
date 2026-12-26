@@ -474,6 +474,25 @@ test('a step lets other work run while it walks through lists that lost all rows
   assert.ok(rests >= 10, rests + ' rests');
 });
 
+test('a step lets other work run while it skips the rows that newer segments replaced', async (t) => {
+  const rows = new Map(), store = new MemoryPostingStore(), segments = 8, size = 20000;
+  let { index } = await PostingIndex.create({ generation: 'g0', kinds, initial: { documents: ordered(new Map([[idOf(size), title('beta')]])), ...buildLimits } }, store);
+  for (let segment = 0; segment < segments; segment++) {
+    for (let number = 0; number < size; number++) rows.set(idOf(number), title('a' + segment));
+    ({ index } = await index.update([...rows].map(([id, names]) => ({ id, names })), { generation: 'u' + segment }));
+  }
+  ({ index } = await index.publishCompaction(await index.compact({ generation: 'c1' }), { generation: 'r1' }));
+  assert.equal(index.segmentEntries.length, segments);
+  let time = 0, rests = 0;
+  const { setImmediate: later } = globalThis, now = t.mock.method(performance, 'now', () => time += 10);
+  t.mock.method(globalThis, 'setImmediate', (...values) => { rests++; return later(...values); });
+  const { base } = await index.compact({ generation: 'c2' });
+  now.mock.restore();
+  assert.equal(base.slices.length, 1);
+  // Each part of 4,096 entries ends with a rest.
+  assert.ok(rests > segments * size / 4096, rests + ' rests');
+});
+
 test('numbering takes the newest version of each row from many segments', async () => {
   const rows = new Map(), store = new MemoryPostingStore(), random = randomSource(9), segments = 40;
   for (let number = 0; number < 5000; number++) rows.set(idOf(3 * number), title('alpha ' + number % 50));

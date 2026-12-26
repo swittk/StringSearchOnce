@@ -651,12 +651,11 @@ export async function rewritePostingSlice(
 
 /** The place in a list of ascending ordinals, which has `dropped` for rows without one. */
 type ListPlace = { readonly list: Uint32Array; at: number };
-/** Lists by their next ordinal, the newest one first. */
+/** Lists by their next ordinal, the newest one first. One at a row without an ordinal has to go on before it is added. */
 class ListQueue extends InputQueue<ListPlace> {
   protected isEnded(place: number): boolean {
-    const input = this.inputs[place]!;
-    while (input.list[input.at] === dropped) input.at++;
-    return input.at === input.list.length;
+    const { list, at } = this.inputs[place]!;
+    return at === list.length || list[at] === dropped;
   }
   protected isBefore(left: number, right: number): boolean {
     const { list, at } = this.inputs[left]!, { list: other, at: place } = this.inputs[right]!, order = list[at]! - other[place]!;
@@ -669,19 +668,33 @@ class NewestRows {
   readonly remaps: Uint32Array[];
   private readonly places: ListPlace[];
   private readonly queue: ListQueue;
+  /** The lists at rows without an ordinal. */
+  private readonly waiting: number[] = [];
   private readonly all: Uint32Array;
   private count = 0;
   constructor(lists: readonly Uint32Array[]) {
     this.remaps = lists.map((list) => list.slice());
     this.places = lists.map((list) => ({ list, at: 0 }));
     this.queue = new ListQueue(this.places);
+    for (let place = 0; place < lists.length; place++) if (lists[place]![0] === dropped) this.waiting.push(place);
     this.all = new Uint32Array(lists.reduce((sum, { length }) => sum + length, 0));
   }
   /** Go on for some entries of the lists. Returns whether more are left. */
   merge(entries: number): boolean {
-    const { places, queue, all } = this;
+    const { places, queue, waiting, all } = this;
     let { count } = this, last = count ? all[count - 1]! : dropped;
     while (entries > 0) {
+      const next = waiting.at(-1);
+      if (next !== undefined) {
+        const input = places[next]!, { list } = input;
+        let { at } = input;
+        for (; entries > 0 && list[at] === dropped; entries--) at++;
+        input.at = at;
+        if (list[at] === dropped) break;
+        waiting.pop();
+        queue.add(next);
+        continue;
+      }
       const place = queue.least;
       if (place === undefined) break;
       queue.take();
@@ -698,10 +711,11 @@ class NewestRows {
         entries--;
       } while (entries > 0 && at < list.length && list[at]! < until);
       input.at = at;
-      queue.add(place);
+      if (list[at] === dropped) waiting.push(place);
+      else queue.add(place);
     }
     this.count = count;
-    return queue.least !== undefined;
+    return waiting.length > 0 || queue.least !== undefined;
   }
   /** The ordinals of all lists. */
   get replaced(): OrdinalLookup { return new OrdinalLookup(this.all.slice(0, this.count)); }
