@@ -96,6 +96,14 @@ place the packaged array-builder worker beside the bundle and match its module
 format and extension. Use a `.js` ESM bundle with `stringSearchBuilderWorker.js`
 or a `.cjs` CommonJS bundle with `stringSearchBuilderWorker.cjs`.
 
+## Full-text search
+
+The optional `stringsearchonce/fulltext` entry adds exact ranked token, phrase,
+and ordered-proximity retrieval with generic source callbacks and streamed
+generation construction. Use `await FullTextReader.open(...)` to prepare bounded
+document lengths before searching. See [the full-text API](FULLTEXT.md) for
+storage, analyzer, lifecycle, and resource contracts.
+
 ## Index and storage
 
 A build creates an immutable manifest and five groups of compressed
@@ -136,9 +144,8 @@ The `PostingPageStore` interface is the only storage boundary. It returns
 binary bytes for the requested page numbers and generation. An adapter
 chooses how to store them and transport them. The build does not require a
 database, and the reader does not write to storage. An application can
-publish replacement generations or combine readers with its own live
-changes; the library does not provide a mutable index or background
-publication lifecycle.
+publish replacement generations, combine readers with its own live changes,
+or keep a [`PostingIndex`](#incremental-updates) current with each write.
 
 Source IDs are unique strings of 1 to 128 ASCII characters from `0x21`
 through `0x7E`. The caller supplies the ordered nonempty name kinds. Default
@@ -185,6 +192,108 @@ row across the cursor and cause skipped or repeated results. To restart on
 such edits, include a source revision in `scopeKey` and start a new traversal
 when the revision changes. `searchAfterRank` continues
 after a rank and source-ID boundary for applications combining ranked streams.
+
+## Incremental updates
+
+`PostingIndex` keeps one substring index current through inserts, updates and
+deletions without scanning source rows again.
+
+```ts
+const store: PostingIndexStore = { read, write, compareExchange };
+let { index } = await PostingIndex.create({
+  generation: 'g1', kinds: ['title', 'alias'],
+  initial: { documents: rowsInIdOrder(), scratchDirectory, runBytes: 16 << 20, mergeFanIn: 16 },
+}, store);
+
+const change = await index.update([
+  { id: 'item-1', names: [{ kind: 'title', text: 'Blue desk' }] }, // complete new names
+  { id: 'item-2', names: null },                                   // deleted
+], { generation: 'g2' });
+if (change.status === 'published') index = change.index;
+
+const page = await index.searchPage({ text, fetchSources, getId, getNames, scopeKey, signingKey, cursor });
+```
+
+The store holds immutable byte streams named by generation and stream, and one
+current reference. `write` appends to a new stream; `compareExchange` replaces
+the reference atomically. Make written streams durable before that exchange
+succeeds. Bytes passed to `write` are valid only until its promise settles, and
+bytes returned by `read` belong to the index: do not keep, cache or reuse that
+buffer. The fifth argument of `read`, if present, is a buffer of the requested length: an
+adapter can fill and return it, which saves an allocation per read. Never reuse a
+generation name. Each `PostingIndex` is a pinned
+snapshot; `PostingIndex.open(reference, store)` reads the current one after a
+restart and `index.reopen(reference)` keeps the segments both snapshots share.
+
+An update of up to about 2,000 rows and 1 MiB of packed names writes one segment
+and a small root. It reads nothing, unless it merges a backlog (see below), and
+joins only short row lists, which stay in memory and are scanned by searches. The
+rest happens in steps of `compact` while updates and searches continue:
+
+```ts
+if (index.compactionDue) {
+  const step = await index.compact({ generation: 'c1' });
+  if (step) {
+    const published = await current.publishCompaction(step, { generation: 'r1' });
+    if (published.status === 'published') current = published.index;
+  }
+}
+```
+
+`current` is the latest snapshot and keeps the updates published meanwhile.
+Run one step at a time, and take the next one from the published snapshot. A
+step does the first of these which is worthwhile:
+
+- Merge recent segments of similar size, at most `maxMergeDocuments` rows
+  (16,384 by default). This also turns row lists into posting pages, before older
+  ones can move into the base; a longer list is then converted alone. A row is
+  rewritten a logarithmic number of times.
+- Give the rows of the segments with posting pages ordinals in the base, once these
+  segments exceed 1 MiB and a sixteenth of it. The base keeps its IDs in slices of
+  about 65,536. This step writes only the slices that gain or lose IDs, and counts
+  how many postings each range of terms lacks.
+- Rewrite one slice of the base, which holds the lists of a range of terms, with
+  the new rows and without replaced ones. A slice is due when it lacks 1/64 of its
+  postings. Slices have about `sliceBytes` (4 MiB by default), which keeps
+  the step small. It is a target: a slice ends after a whole term, and an existing
+  one is always rewritten as a whole. A segment retires when no slice lacks its
+  postings.
+
+A slice that lacks nothing is neither read nor written, unless the slices rewritten
+before it are small: a step then takes the following ones in as well, until they
+have about half of `sliceBytes`. If rows were inserted or
+deleted since it was written, a small map translates its ordinals. Changes to all
+kinds of terms still rewrite every slice, each once its own share is reached. No
+step rewrites the whole index. Memory besides that of a slice grows with the rows
+that move into the base: each has a 32-bit ordinal until every slice includes it.
+Called when nothing is due, `compact` still continues until all rows are in the
+base, and then returns `undefined`. Steps read IDs and postings, never source rows.
+They work a few milliseconds at a time and pause while a short update is being
+written, so other requests keep running.
+
+If compaction does not run or falls behind, an update merges the backlog of row
+lists itself once about 8,000 rows are pending. If `maxMergeDocuments` is too low
+for that, it turns only the newest list and its own rows into pages. That update
+takes much longer, and a step it overtakes returns `superseded`. Await the running
+step before writing more when updates arrive faster than it finishes. A larger
+update builds its posting pages directly.
+
+A `conflict` result means another writer won: reopen its reference and retry. A
+step can be published again there. Each result lists `retired` streams, which can
+be deleted once searches and compactions on earlier snapshots finish, and the
+streams the call has `written`, which are unreferenced after a `conflict`. When a
+step is `superseded`, also because it was published before, `written` lists its
+streams that the snapshot of the call does not use. Once no other call can still
+publish that step, open the current reference and keep those in its `streams`.
+Delete the others like `retired` ones.
+If storage fails so that it is unknown whether a call published, open the current
+reference first. The `streams` of the snapshot before the call that the current one
+does not list are retired, also if other calls have published since.
+
+Search order and eligibility match a complete rebuild. Every segment nominates
+IDs, and current names from `fetchSources` decide the rank. Cursors contain the
+rank and ID rather than a generation, so paging continues after an update.
+Segments share one decoded cache (`cacheBytes`, 12 MiB by default).
 
 ## Multiple generations
 
@@ -240,6 +349,8 @@ npm run check
 npm run bench
 # After building, choose a generated corpus size:
 node bench/search.mjs 33000
+# Updates, searches, storage, memory and compaction of an incremental index:
+node --expose-gc bench/incremental.mjs 100000 file
 ```
 
 The tests cover binary pages, Unicode ranking, current-record verification,

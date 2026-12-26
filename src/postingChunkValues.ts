@@ -1,3 +1,4 @@
+import type { CacheBlocks } from './postingCache';
 import type { PostingChunk } from './postingFormat';
 
 /**
@@ -7,26 +8,37 @@ import type { PostingChunk } from './postingFormat';
  * The descriptor already supplies the count and first ordinal, so cached values need
  * no separate object or metadata allocation.
  */
-export type PostingChunkValues = Uint16Array | Uint32Array;
+export type PostingChunkValues = (Uint16Array | Uint32Array) & {
+  /** Which bounds of the descriptor no row of the chunk has any more: 1 for the first, 2 for the last. */
+  fences?: number;
+};
 
-export function compactPostingChunk(ids: Uint32Array, chunk: PostingChunk): PostingChunkValues {
-  const first = chunk[4], span = chunk[5] - first;
+/** `ids` starts with the ordinals of the chunk and can be reused afterwards. */
+export function compactPostingChunk(ids: Uint32Array, chunk: PostingChunk, memory?: CacheBlocks): PostingChunkValues {
+  const count = chunk[3], first = chunk[4], span = chunk[5] - first;
   const short = span <= 0xffff;
   const words = Math.floor(span / 32) + 1;
-  if (words * 4 < ids.length * (short ? 2 : 4)) {
-    const bits = new Uint32Array(words);
-    for (const id of ids) {
-      const offset = id - first, word = offset >>> 5;
+  if (words * 4 < count * (short ? 2 : 4)) {
+    const bits = numbers32(words, memory).fill(0);
+    for (let index = 0; index < count; index++) {
+      const offset = ids[index]! - first, word = offset >>> 5;
       bits[word] = bits[word]! | (1 << (offset & 31));
     }
     return bits;
   }
   if (short) {
-    const offsets = new Uint16Array(ids.length);
-    for (let index = 0; index < ids.length; index++) offsets[index] = ids[index]! - first;
+    const room = memory?.take(2 * count);
+    const offsets = room ? new Uint16Array(room.buffer, room.byteOffset, count) : new Uint16Array(count);
+    for (let index = 0; index < count; index++) offsets[index] = ids[index]! - first;
     return offsets;
   }
-  return ids;
+  const ordinals = numbers32(count, memory);
+  for (let index = 0; index < count; index++) ordinals[index] = ids[index]!;
+  return ordinals;
+}
+function numbers32(count: number, memory: CacheBlocks | undefined): Uint32Array {
+  const room = memory?.take(4 * count);
+  return room ? new Uint32Array(room.buffer, room.byteOffset, count) : new Uint32Array(count);
 }
 
 /** Return a monotone element index, or a bit offset for a bitmap. */
@@ -96,19 +108,22 @@ export function countPostingChunkRange(
   return count;
 }
 
-/** Copy an admitted range directly into the existing candidate buffer. */
+/**
+ * Copy an admitted range directly into the existing candidate buffer and return its end there.
+ * A bitmap holds an ordinal once, also if removed rows of a chunk moved onto it.
+ */
 export function copyPostingChunkRange(
   values: PostingChunkValues, chunk: PostingChunk, lower: number, upper: number,
   destination: Uint32Array, at: number
-): void {
+): number {
   const first = chunk[4], last = chunk[5];
-  if (lower > last || upper < first) return;
+  if (lower > last || upper < first) return at;
   if (values.length === chunk[3]) {
     const base = values instanceof Uint16Array ? first : 0;
     const from = lower <= first ? 0 : lowerBound(values, lower - base);
     const to = upper >= last ? values.length : lowerBound(values, upper + 1 - base);
     for (let index = from; index < to; index++) destination[at++] = base + values[index]!;
-    return;
+    return at;
   }
   const start = Math.max(0, lower - first), end = Math.min(last - first, upper - first);
   const startWord = Math.floor(start / 32), endWord = Math.floor(end / 32);
@@ -122,6 +137,7 @@ export function copyPostingChunkRange(
       bits ^= low;
     }
   }
+  return at;
 }
 
 /** Materialize just the candidate suffix, with no intermediate expanded chunk. */
