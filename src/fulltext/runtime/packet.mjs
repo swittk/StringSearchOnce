@@ -371,7 +371,10 @@ export class ShortLists {
         const gap = heads.get(context * 22 + previousWidth);
         doc += gap + 1; previousWidth = Math.min(20, 31 - Math.clz32(gap + 1));
         length = packetLength(reader, doc, stats);
-        if (length instanceof Promise) return length.then(value => this.list(df, row, doc, previousWidth, value));
+        if (length instanceof Promise) return length.then(value => {
+          checkPacket(this);
+          return this.list(df, row, doc, previousWidth, value);
+        });
       }
       const frequency = heads.get(440 + context * 16 + Math.min(15, 31 - Math.clz32(length))) + 1;
       const title = heads.get(760 + context * 16 + Math.min(15, 31 - Math.clz32(frequency)));

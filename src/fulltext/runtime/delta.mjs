@@ -267,7 +267,7 @@ class RunCursor extends BlockCursor {
     let unit = 0, weighted = 0;
     if (average !== undefined) for (let i = 0; i < term.df; i++) {
       let length = reader.documents.length(docs[i], this.stats);
-      if (length instanceof Promise) length = await length;
+      if (length instanceof Promise) { length = await length; this.signal?.throwIfAborted(); }
       const title = counts[2 * i], body = counts[2 * i + 1], scale = lengthNormalization(length, average);
       unit = Math.max(unit, (title + body) / scale); weighted = Math.max(weighted, (3 * title + body) / scale);
     }

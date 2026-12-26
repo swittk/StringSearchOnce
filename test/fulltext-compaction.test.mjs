@@ -153,6 +153,16 @@ test('compaction cancellation and failed output preserve inputs and remove owned
     delete metadata.document; delete metadata.id;
     assert.equal(metadata[name], lookup);
   }
+  // The same for the document lengths of a list, which a reader without a cache reads one after another.
+  const uncached = await FullTextReader.open(more.manifest, store, { pageCacheBytes: 0 });
+  const pending = new AbortController(), lookups = uncached.reader.metadata, { document } = lookups;
+  let owned = false, lengths = 0;
+  lookups.document = function (...args) { if (owned) { lengths++; pending.abort(reason); } return document.apply(this, args); };
+  await assert.rejects(FullTextReader.compact([uncached], {
+    ...options, generation: 'aborted-list', signal: pending.signal,
+    documentGenerations: async ids => { owned = true; return ids.map(() => 'more'); },
+  }, store), error => error === reason);
+  assert.equal(lengths, 1);
   const failure = new Error('sink failed'); store.failure = failure;
   await assert.rejects(FullTextReader.compact([source.reader], {
     ...options, generation: 'failed', documentGenerations: async ids => ids.map(() => 'source'),

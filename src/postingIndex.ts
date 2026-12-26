@@ -68,7 +68,7 @@ export type CompactPostingIndexOptions = PostingIndexWriteOptions & {
 export type PostingIndexStream = Readonly<{ generation: string; stream: string }>;
 export type PostingIndexWriteStats = {
   readCalls: number; readBytes: number; writeCalls: number; writeBytes: number;
-  /** Rows read from earlier segments, including replaced versions. */
+  /** Rows of earlier segments merged into a new one, including replaced versions. Steps which write the base count none. */
   mergedDocuments: number;
 };
 export type PostingIndexWriteResult = {

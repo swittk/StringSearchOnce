@@ -1067,6 +1067,29 @@ test('a cancelled search looks a term up in no further slices or runs', async t 
   }
 });
 
+test('a search cancelled while it reads the lengths of a list in a run looks no other up', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer(), reason = new Error('stop');
+  const created = await FullTextIndex.create(input([]), { ...options(parent), getId, getFields, analyzer }, bytes);
+  let index = await open(t, created.reference, bytes);
+  const added = Array.from({ length: 4096 }, (_, i) => ({ id: 'row-' + i, before: null, after: [i % 40 ? 'alpha' : 'rare', ''] }));
+  index = await index.reopen((await index.update(added, options(parent), bytes)).reference);
+  // The base has the documents, but its slices do not have the list yet.
+  while (!index.manifest.base.extents.length)
+    index = await index.reopen((await index.publishCompaction(await index.compact(options(parent), bytes), options(parent), bytes)).reference);
+  assert.equal(index.manifest.segments.length, 1);
+  const uncached = await FullTextIndex.open(index.reference, bytes, { pageCacheBytes: 0 }), { read } = bytes;
+  const controller = new AbortController();
+  let reads = 0;
+  bytes.read = function (generation, stream, ...range) {
+    if (stream === 'document-lengths.packed') { reads++; controller.abort(reason); }
+    return read.call(this, generation, stream, ...range);
+  };
+  await assert.rejects(uncached.search(request(new Map(), { text: 'rare', signal: controller.signal })), error => error === reason);
+  bytes.read = read;
+  // The first of 103 lookups reads the header, a slot and a page.
+  assert.equal(reads, 3);
+});
+
 test('a search without results reports cancellation during any of its reads', async t => {
   const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer(), reason = new Error('stop searching');
   const rows = Array.from({ length: 3000 }, (_, i) => ({ id: 'row-' + i, fields: ['common word' + i % 7, 'text' + i] }));
