@@ -85,7 +85,7 @@ export type PostingIndexWriteResult = {
    * not use. As they may have been published, delete those like `retired` ones.
    */
   written: readonly PostingIndexStream[];
-  /** Streams to delete once every reader of earlier snapshots has finished. */
+  /** Streams to delete once every search, update and compaction on earlier snapshots has finished. */
   retired: readonly PostingIndexStream[];
   stats: PostingIndexWriteStats;
 };

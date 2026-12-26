@@ -280,7 +280,8 @@ update builds its posting pages directly.
 
 A `conflict` result means another writer won: reopen its reference and retry. A
 step can be published again there. Each result lists `retired` streams, which can
-be deleted once searches and compactions on earlier snapshots finish, and the
+be deleted once every call on an earlier snapshot has finished: searches,
+compactions and updates, which can read segments to merge them. It also lists the
 streams the call has `written`, which are unreferenced after a `conflict`. If an index
 already exists, `create` throws `POSTING_INDEX_EXISTS`, and `written` of that error
 lists the streams to delete. When a

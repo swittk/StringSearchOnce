@@ -465,13 +465,18 @@ stream name for every catalog object, including the shared descriptor.
 
 Updates return actual segment/catalog/root write counters, catalog read
 counters and publication-reference bytes. `retiredCatalog` and
-`retiredStreams` are eligible for removal only after all earlier snapshots
-have been released; conflicts return no eligible old objects. Older snapshot
-manifests and failed generations remain caller-owned. Include retained old
-versions and root manifests in physical storage accounting.
+`retiredStreams` are eligible for removal only after every search, update and
+compaction on an earlier snapshot has finished; conflicts return no eligible old
+objects. Older snapshot manifests and failed generations remain caller-owned.
+Include retained old versions and root manifests in physical storage accounting.
 
-If storage fails so that it is unknown whether a call published, open the head
-first. If it is the reference of the call, delete under the same rule the
+A call writes only under its own `generation`, which the caller has reserved. If it
+is cancelled or fails before it publishes, no snapshot uses what the store has under
+that name, and it can be deleted. Record the name before the call, so that an attempt
+which a crash ended can also be found.
+
+If storage or the process fails so that it is unknown whether a call published, open
+the head first. If it is the reference of the call, delete under the same rule the
 `await index.streams()` of the snapshot before that the new one does not list.
 This covers catalog objects too, and reads only inner pages of the version tree.
 

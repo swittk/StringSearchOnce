@@ -175,8 +175,9 @@ export type FullTextIndexWriteResult = {
   manifest: FullTextIndexManifest;
   writtenCatalog: readonly CatalogRef[];
   /**
-   * Retire only after every reader of earlier snapshots has released them. When a
-   * compaction step is superseded, these are its streams that this snapshot does not use.
+   * Delete only after every search, update and compaction on earlier snapshots has
+   * finished. When a compaction step is superseded, these are its streams that this
+   * snapshot does not use.
    */
   retiredCatalog: readonly CatalogRef[];
   retiredStreams: readonly FullTextIndexStream[];
