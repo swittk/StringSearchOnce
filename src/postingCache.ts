@@ -132,6 +132,8 @@ export class CacheBlocks implements CacheSpace {
 
   /** Room for one value, which must be cached before the next call. Its old contents remain. */
   take(bytes: number): Uint8Array {
+    // A value above the limit is never cached, so it must neither evict others nor stay in a block.
+    if (bytes > this.limit) return new Uint8Array(bytes);
     let block = this.filling;
     if (!block || this.filled + bytes > block.memory.byteLength) block = this.nextBlock(bytes);
     const start = this.filled;

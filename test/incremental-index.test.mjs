@@ -680,6 +680,30 @@ test('paging continues by rank and ID after an update', async () => {
   await assert.rejects(state.index.searchPage({ ...options, text: 'alp', cursor: first.nextCursor }), /POSTING_CURSOR_INVALID/);
 });
 
+test('values larger than the cache are not kept in it', async () => {
+  const rows = new Map(Array.from({ length: 3000 }, (_, number) => [idOf(number), title('alpha ' + number)]));
+  for (const cacheBytes of [0, 4096]) {
+    const { index } = await PostingIndex.create({
+      generation: 'g0', kinds, initial: { documents: ordered(rows), ...buildLimits },
+    }, new MemoryPostingStore(), { cacheBytes });
+    for (const text of ['alpha', '17', 'alpha 29']) {
+      assert.equal((await index.search({ text, limit: 5, ...source(rows) })).results.length, 5);
+      assert.ok(index.cacheUsage().cache <= cacheBytes);
+    }
+  }
+});
+
+test('an update rejects a name which no page can hold, and accepts the longest others', async () => {
+  const { store, index, rows } = await indexed(1, undefined, 1);
+  for (const text of ['z'.repeat(262144), '\u0e01'.repeat(90000), '"'.repeat(131072)])
+    await assert.rejects(index.update([{ id: 'a', names: title(text) }], { generation: 'x' }), /POSTING_LEXICON_ENTRY_TOO_LARGE/);
+  rows.set('a', title('z'.repeat(262000))).set('b', title('\u0e01'.repeat(87000)));
+  const written = await index.update(['a', 'b'].map((id) => ({ id, names: rows.get(id) })), { generation: 'long' });
+  const settled = await compactAll(written.index, store);
+  for (const text of ['zz', '\u0e01\u0e01', 'alpha'])
+    assert.equal((await settled.search({ text, limit: 5, ...source(rows) })).results.length, 1);
+});
+
 test('invalid changes and an aborted update leave the snapshot current', async () => {
   const { store, index } = await indexed(1);
   for (const kinds of [[], ['title', 'title'], ['']])

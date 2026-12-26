@@ -311,7 +311,7 @@ async function openSeal(root, reads) {
 /** Replace some slices by ones without their obsolete rows, with their rows of the sealed runs. */
 async function sliceStep(context, root, store, options) {
   const { check, stats, signal } = context, { base, next } = root, { analyzer, slices } = base;
-  const reads = counted(store, stats), { sealed, dead } = await openSeal(root, reads), cache = new PageCache(CACHE_BYTES);
+  const reads = counted(store, stats, check), { sealed, dead } = await openSeal(root, reads), cache = new PageCache(CACHE_BYTES);
   const lengths = new LengthPages(base.extents, reads, context.owned, check), runs = [];
   try {
     for (const { manifest, revision } of sealed) {
@@ -340,7 +340,7 @@ async function sliceStep(context, root, store, options) {
  * incomplete group. Smaller extents join it, so that there are few. */
 async function documentStep(context, root, store) {
   const { check, stats, generation, output } = context, { base, next } = root, { extents } = base;
-  const reads = counted(store, stats), { sealed, dead } = await openSeal(root, reads);
+  const reads = counted(store, stats, check), { sealed, dead } = await openSeal(root, reads);
   const from = extentsEnd(extents), sources = [];
   for (const { manifest, revision } of sealed) {
     const source = new RunSource(manifest, revision, reads, stats);
@@ -376,9 +376,11 @@ async function documentStep(context, root, store) {
 /** Run the step which an index has scheduled. */
 export const compactRuntime = (root, store, options, output) => withScratch(options, output, context =>
   root.next.slice === undefined ? documentStep(context, root, store) : sliceStep(context, root, store, options));
-function counted(store, stats) {
-  return { read(generation, stream, offset, length, memory) {
+function counted(store, stats, check) {
+  return { async read(generation, stream, offset, length, memory) {
     stats.readCalls++; stats.readBytes += length;
-    return store.read(generation, stream, offset, length, memory);
+    const bytes = await store.read(generation, stream, offset, length, memory);
+    check();
+    return bytes;
   } };
 }

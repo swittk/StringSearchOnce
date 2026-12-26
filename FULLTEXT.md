@@ -557,7 +557,8 @@ if (current.compactionDue) {
   similar size and those of which a quarter is dead.
 
 A run retires when no part lacks its rows. Without a due step, `compact` continues
-with the part that lacks most, until the base has everything.
+with the part that lacks most, until no step has anything to move. New documents
+past the last full group of 2,048 stay in their runs until later ones complete it.
 
 The work therefore follows the changes: slices and extents without enough changes are
 neither read nor written, and no step numbers documents again. A slice or extent is

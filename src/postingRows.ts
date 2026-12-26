@@ -1,8 +1,12 @@
-import { foldPostingText, releasePostingPage, type PostingName } from './postingFormat';
+import { foldPostingText, postingNameKey, releasePostingPage, type PostingName } from './postingFormat';
 
 /** Short row lists are scanned in memory and rewritten whole, so they stay small. */
 export const maximumRows = 2048;
 const maximumRowBytes = 1048576;
+/** Shorter names always fit in a lexicon entry, however they are folded and escaped. */
+const certainNameLength = 8192;
+/** Bytes of a lexicon entry for a name's term, next to its largest numbers. */
+const maximumNameBytes = 262144 - 64;
 /** Whitespace other than single spaces. */
 const unevenSpace = /\s\s|[^\S ]/u;
 
@@ -75,6 +79,10 @@ export class PostingRows {
       if (names) for (const { kind: name, text } of names) {
         const kind = kinds.get(name);
         if (kind === undefined) throw new Error('POSTING_UNKNOWN_NAME_KIND');
+        // Compaction moves each row into pages, which must have room for its names.
+        if (text.length > certainNameLength
+          && Buffer.byteLength(JSON.stringify(postingNameKey(name, foldPostingText(text)))) > maximumNameBytes)
+          throw new Error('POSTING_LEXICON_ENTRY_TOO_LARGE');
         const wide = /[^\x00-\xff]/.test(text);
         put(kind * 2 + Number(wide));
         put(wide ? 2 * text.length : text.length);

@@ -419,6 +419,29 @@ test('a compaction step reports storage failures and cancellation, and leaves no
   await verify(t, parent, index, live, analyzer, bytes);
 });
 
+test('a compaction step cancelled during a read of a large run begins no other', async t => {
+  const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer(), read = bytes.read;
+  const rows = Array.from({ length: 5000 }, (_, i) => ({ id: 'row-' + createHash('sha512').update(String(i)).digest('base64'), fields: ['alpha', 'word' + i] }));
+  const created = await FullTextIndex.create(input(rows.slice(0, 100)), { ...options(parent), getId, getFields, analyzer }, bytes);
+  let index = await open(t, created.reference, bytes);
+  const added = rows.slice(100).map(({ id, fields }) => ({ id, before: null, after: fields }));
+  index = await index.reopen((await index.update(added, options(parent), bytes)).reference);
+  const kinds = new Set();
+  for (let step = 0; step < 2; step++) {
+    kinds.add(index.manifest.next.slice === undefined);
+    for (let last = 1; last <= 4; last++) {
+      const controller = new AbortController(), reason = new Error('cancelled');
+      let reads = 0;
+      bytes.read = function (...range) { if (++reads === last) controller.abort(reason); return read.apply(this, range); };
+      await assert.rejects(index.compact(options(parent, { signal: controller.signal }), bytes), error => error === reason);
+      assert.equal(reads, last);
+    }
+    bytes.read = read;
+    index = await index.reopen((await index.publishCompaction(await index.compact(options(parent), bytes), options(parent), bytes)).reference);
+  }
+  assert.equal(kinds.size, 2);
+});
+
 test('slices share probability tables, also for frequencies which these have not seen', async t => {
   const parent = await directory(t), bytes = store(), analyzer = createFullTextAnalyzer();
   const rows = Array.from({ length: 1200 }, (_, i) => ({ id: 'row-' + i, fields: ['alpha', 'beta word' + i % 7 + ' rare' + (i >> 2)] }));
