@@ -1009,9 +1009,13 @@ function nextProbe(state) {
   let total = numbers[SCORE_SLOT], at = state.cursor;
   while (at < maxScore.scoreEnd && maxScore.membership[at] !== POSSIBLE_PROBE) total += values[at++];
   state.cursor = at; numbers[SCORE_SLOT] = total;
-  for (; at < maxScore.scoreEnd; at++) total += values[at];
-  if (total < maxScore.threshold) {
-    stats.maxScorePartialRejections++; state.admitted = false; return;
+  // With very many terms, sum the rest again only after a part of the probes.
+  const rest = maxScore.scoreEnd - at;
+  if (rest < 128 || state.maxScoreIndex === maxScore.count || state.maxScoreIndex % (rest >>> 6) === 0) {
+    for (; at < maxScore.scoreEnd; at++) total += values[at];
+    if (total < maxScore.threshold) {
+      stats.maxScorePartialRejections++; state.admitted = false; return;
+    }
   }
   // Resolve larger nonessential contributions first, then fold exact
   // component scores in the original query order. Decrement before looking

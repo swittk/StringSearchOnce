@@ -293,7 +293,10 @@ A call writes only under its own `generation`. If it is cancelled or fails befor
 publishes, no snapshot uses what the store has under that name, and it can be deleted.
 If storage fails so that it is unknown whether a call published, open the current
 reference first. The `streams` of the snapshot before the call that the current one
-does not list are retired, also if other calls have published since.
+does not list are retired, also if other calls have published since. Those under the
+`generation` of the call that the current one does not list were either never used or
+are retired as well: once the call can no longer publish, delete them like `retired`
+ones. Do not delete the whole generation, as later snapshots can still use its streams.
 
 Search order and eligibility match a complete rebuild. Every segment nominates
 IDs, and current names from `fetchSources` decide the rank. Cursors contain the

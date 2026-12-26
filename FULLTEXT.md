@@ -479,6 +479,10 @@ If storage or the process fails so that it is unknown whether a call published, 
 the head first. If it is the reference of the call, delete under the same rule the
 `await index.streams()` of the snapshot before that the new one does not list.
 This covers catalog objects too, and reads only inner pages of the version tree.
+If the head is another one, the call never published or was followed by others, and
+later snapshots can still use its streams. Do not delete its whole generation then.
+Once the call can no longer publish, only those that `await index.streams()` of the
+head does not list can be deleted, under the same rule.
 
 `pageCacheBytes` on `FullTextIndex.open()` and `reopen()` bounds the one page
 cache which the base and all runs share. Run and catalog pages are keyed by their

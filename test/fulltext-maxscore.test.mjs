@@ -742,6 +742,24 @@ test('short and long token lists resolve repeated hits and misses only once', as
   } finally { reader.clear(); oracle.clear(); }
 });
 
+test('queries of many terms stop at the same documents with bounds that are summed less often', async () => {
+  for (const terms of [127, 128, 129, 700]) {
+    const word = i => 'w' + i.toString(36) + 'q', body = (at, i) => (i * 7 + at) % 13 ? word(i) : word(i) + ' ' + word(i);
+    // Half of the rows lack most of the words, so that their bounds fall below the score of the others.
+    const rows = Array.from({ length: 48 }, (_, at) => ({ id: 'row-' + String(at).padStart(3, '0'), title: 'common',
+      body: Array.from({ length: terms }, (_, i) => at % 2 && i % 5 ? 'padding' : body(at, i)).join(' ') }));
+    const data = await fixture(rows, 8), text = Array.from({ length: terms }, (_, i) => word(i)).join(' ');
+    for (const limit of [1, 5]) {
+      const active = readerFor(data), oracle = readerFor(data);
+      try {
+        const actual = await active.search({ ...basic, text, limit, algorithm: 'blockmax' });
+        exact(actual, await oracle.search({ ...basic, text, limit, algorithm: 'exhaustive' })); conserved(actual);
+        assert(actual.stats.maxScorePartialRejections > 0); assert(actual.stats.maxScoreNonEssentialProbes > terms);
+      } finally { active.clear(); oracle.clear(); }
+    }
+  }
+});
+
 test('MaxScore ranks equal maxima in query order on each side of the short sort boundary', async () => {
   const words = Array.from({ length: 21 }, (_, i) => 'term' + String.fromCharCode(97 + i));
   const rows = Array.from({ length: 71 }, (_, i) => {
