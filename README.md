@@ -259,7 +259,9 @@ step does the first of these which is worthwhile:
   one is always rewritten as a whole. A segment retires when no slice lacks its
   postings.
 
-A slice that lacks nothing is neither read nor written. If rows were inserted or
+A slice that lacks nothing is neither read nor written, unless the slices rewritten
+before it are small: a step then takes the following ones in as well, until they
+have about half of `sliceBytes`. If rows were inserted or
 deleted since it was written, a small map translates its ordinals. Changes to all
 kinds of terms still rewrite every slice, each once its own share is reached. No
 step rewrites the whole index. Memory besides that of a slice grows with the rows

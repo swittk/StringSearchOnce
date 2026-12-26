@@ -563,7 +563,8 @@ with the part that lacks most, until no step has anything to move. New documents
 past the last full group of 2,048 stay in their runs until later ones complete it.
 
 The work therefore follows the changes: slices and extents without enough changes are
-neither read nor written, and no step numbers documents again. A slice or extent is
+neither read nor written unless a step joins them to small ones next to them, and no
+step numbers documents again. A slice or extent is
 written as a whole, with its unchanged terms or documents. A small index can have a
 single extent, so that joining it reads the identities of all documents. Changes to
 all kinds of terms still rewrite each slice after a 48th of it. New documents are not
