@@ -202,10 +202,12 @@ export class PostingIndex {
     const base = stored && await openBase(entry!, stored, kinds, store, options, shared.cache, undefined, operation);
     const reference = await writeRoot(root, generation, operation);
     signal?.throwIfAborted();
-    if (!await store.compareExchange(null, reference)) throw new Error('POSTING_INDEX_EXISTS');
+    const written = [...snapshotStreams(entry, []), { generation, stream: 'root' }];
+    // No snapshot uses the streams of the call that came too late.
+    if (!await store.compareExchange(null, reference)) throw Object.assign(new Error('POSTING_INDEX_EXISTS'), { written });
     return {
       status: 'published', index: new PostingIndex(reference, root, base, [], store, options, shared),
-      written: [...snapshotStreams(entry, []), { generation, stream: 'root' }], retired: [], stats: operation.stats,
+      written, retired: [], stats: operation.stats,
     };
   }
 

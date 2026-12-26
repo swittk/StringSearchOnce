@@ -10,7 +10,7 @@ import {
 } from './postingFormat';
 import { completeReads, type PostingLexiconPage } from './postingCache';
 import {
-  Pace, IdQueue, PageInput, compareId, compareTerm, dropped, mergeTerms, postingCodes, postingText, type PostingMergeMemory,
+  IdQueue, InputQueue, Pace, PageInput, compareId, compareTerm, dropped, mergeTerms, postingCodes, postingText, type PostingMergeMemory,
   type PostingMergeStore,
 } from './postingMerge';
 import type { PostingReadMemory } from './postingFormat';
@@ -592,7 +592,9 @@ class SliceRows {
 
 /** The rows that segments after a revision have. */
 function replacedRows({ moved }: Numbers, after: number): OrdinalLookup {
-  return newestRows([...moved].filter(([revision]) => revision > after).map(([, ordinals]) => ordinals)).replaced;
+  const newest = new NewestRows([...moved].filter(([revision]) => revision > after).map(([, ordinals]) => ordinals));
+  newest.merge(Infinity);
+  return newest.replaced;
 }
 
 /** Rewrite the lists from slice `begin` on with the rows of the kept segments and without those they replaced. */
@@ -610,20 +612,25 @@ export async function rewritePostingSlice(
   }
   const until = slices[end]?.first, added = slices.length ? segments.filter(({ entry }) => entry.revision > known) : segments;
   const inputs: PageInput[] = [], sources = end - begin + added.length;
-  const taken = new Set(added.map(({ entry }) => entry.revision));
+  const taken = new Set(added.map(({ entry }) => entry.revision)), pace = new Pace(pause);
+  const newestRows = async (lists: readonly Uint32Array[]) => {
+    const newest = new NewestRows(lists);
+    while (newest.merge(4096)) if (pace.isOver(true)) await pace.rest();
+    return newest;
+  };
   for (let index = begin; index < end; index++) {
     // Segments that are not kept had no terms here, but replaced rows.
     const lists = [...numbers.moved].filter(([revision]) => revision > slices[index]!.revision || taken.has(revision));
-    const { replaced } = newestRows(lists.map(([, ordinals]) => ordinals)), { pages } = base.parts[index]!;
+    const { replaced } = await newestRows(lists.map(([, ordinals]) => ordinals)), { pages } = base.parts[index]!;
     inputs.push(new PageInput(pages, memory, sources, new SliceRows(numbers.maps.get(slices[index]!.numbering), () => replaced)));
   }
-  const { remaps } = newestRows(added.map(({ entry }) => numbers.moved.get(entry.revision)!));
+  const { remaps } = await newestRows(added.map(({ entry }) => numbers.moved.get(entry.revision)!));
   for (const [index, segment] of added.entries()) {
     const input = new PageInput(segment, memory, sources);
     input.remap = remaps[index]!;
     inputs.push(input);
   }
-  const count = Math.max(1, Math.round(bytes / sliceBytes)), pace = new Pace(pause);
+  const count = Math.max(1, Math.round(bytes / sliceBytes));
   const writer = new SliceWriter(generation, store, bytes / count, first, entry, count, memory);
   const builder = new PostingPageBuilder({ ...postingSegmentPageSizes, generation, kinds }, (kind, _page, bytes) => writer.add(kind, bytes));
   for (const input of inputs) await input.seekTerm(first);
@@ -642,30 +649,62 @@ export async function rewritePostingSlice(
   return isCurrent ? { ...rewritten, numbers: undefined } : rewritten;
 }
 
-/** Keep each ordinal in the newest of the lists only. `replaced` has them all. */
-function newestRows(lists: readonly Uint32Array[]): { remaps: Uint32Array[]; replaced: OrdinalLookup } {
-  const remaps: Uint32Array[] = lists.map((list) => list.slice()), next = new Uint32Array(lists.length);
-  const all = new Uint32Array(lists.reduce((sum, { length }) => sum + length, 0));
-  let count = 0;
-  for (;;) {
-    let least = dropped, newest = -1;
-    for (let index = 0; index < lists.length; index++) {
-      const list = lists[index]!;
-      while (list[next[index]!] === dropped) next[index]!++;
-      const ordinal = list[next[index]!] ?? dropped;
-      if (ordinal > least || ordinal === dropped) continue;
-      least = ordinal;
-      newest = index;
-    }
-    if (newest < 0) break;
-    all[count++] = least;
-    for (let index = 0; index <= newest; index++) {
-      if (lists[index]![next[index]!] !== least) continue;
-      if (index !== newest) remaps[index]![next[index]!] = dropped;
-      next[index]!++;
-    }
+/** The place in a list of ascending ordinals, which has `dropped` for rows without one. */
+type ListPlace = { readonly list: Uint32Array; at: number };
+/** Lists by their next ordinal, the newest one first. */
+class ListQueue extends InputQueue<ListPlace> {
+  protected isEnded(place: number): boolean {
+    const input = this.inputs[place]!;
+    while (input.list[input.at] === dropped) input.at++;
+    return input.at === input.list.length;
   }
-  return { remaps, replaced: new OrdinalLookup(all.slice(0, count)) };
+  protected isBefore(left: number, right: number): boolean {
+    const { list, at } = this.inputs[left]!, { list: other, at: place } = this.inputs[right]!, order = list[at]! - other[place]!;
+    return order < 0 || !order && left > right;
+  }
+}
+
+/** Keeps each ordinal in the newest of the lists only. */
+class NewestRows {
+  readonly remaps: Uint32Array[];
+  private readonly places: ListPlace[];
+  private readonly queue: ListQueue;
+  private readonly all: Uint32Array;
+  private count = 0;
+  constructor(lists: readonly Uint32Array[]) {
+    this.remaps = lists.map((list) => list.slice());
+    this.places = lists.map((list) => ({ list, at: 0 }));
+    this.queue = new ListQueue(this.places);
+    this.all = new Uint32Array(lists.reduce((sum, { length }) => sum + length, 0));
+  }
+  /** Go on for some entries of the lists. Returns whether more are left. */
+  merge(entries: number): boolean {
+    const { places, queue, all } = this;
+    let { count } = this, last = count ? all[count - 1]! : dropped;
+    while (entries > 0) {
+      const place = queue.least;
+      if (place === undefined) break;
+      queue.take();
+      const input = places[place]!, { list } = input, remap = this.remaps[place]!;
+      const other = queue.least === undefined ? undefined : places[queue.least]!, until = other ? other.list[other.at]! : dropped;
+      let { at } = input;
+      // Take what comes before the next ordinal of the other lists.
+      do {
+        const ordinal = list[at]!;
+        // The newest list with an ordinal came first.
+        if (ordinal === last) remap[at] = dropped;
+        else all[count++] = last = ordinal;
+        at++;
+        entries--;
+      } while (entries > 0 && at < list.length && list[at]! < until);
+      input.at = at;
+      queue.add(place);
+    }
+    this.count = count;
+    return queue.least !== undefined;
+  }
+  /** The ordinals of all lists. */
+  get replaced(): OrdinalLookup { return new OrdinalLookup(this.all.slice(0, this.count)); }
 }
 
 /**

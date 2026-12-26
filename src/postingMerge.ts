@@ -491,10 +491,10 @@ export class Pace {
 }
 
 /** The places of the inputs that have not ended, with the least one first. There can be hundreds. */
-abstract class InputQueue {
+export abstract class InputQueue<T> {
   /** No input sorts before the one at half its place. */
   private readonly heap: number[] = [];
-  constructor(protected readonly inputs: readonly MergeInput[]) {
+  constructor(protected readonly inputs: readonly T[]) {
     for (let place = 0; place < inputs.length; place++) this.add(place);
   }
   protected abstract isEnded(place: number): boolean;
@@ -527,7 +527,7 @@ abstract class InputQueue {
 }
 
 /** Inputs by term. Those with the same one keep their order, so the ordinals of a long row list arrive ascending. */
-class TermQueue extends InputQueue {
+class TermQueue extends InputQueue<MergeInput> {
   protected isEnded(place: number): boolean { return this.inputs[place]!.ended; }
   protected isBefore(left: number, right: number): boolean {
     const { codes, length } = this.inputs[right]!, order = compareTerm(this.inputs[left]!, codes, length);
@@ -536,7 +536,7 @@ class TermQueue extends InputQueue {
 }
 
 /** Inputs by ID. The newest one with an ID comes first, as it decides about the row. */
-export class IdQueue extends InputQueue {
+export class IdQueue extends InputQueue<MergeInput> {
   protected isEnded(place: number): boolean { return this.inputs[place]!.idsEnded; }
   protected isBefore(left: number, right: number): boolean {
     const order = compareId(this.inputs[left]!, this.inputs[right]!);

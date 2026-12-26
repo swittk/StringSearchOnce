@@ -152,6 +152,18 @@ test('a losing writer publishes nothing and retries on the winning snapshot', as
   await assertSameSearch(retried.index, rows, 'oracle');
 });
 
+test('creating an index that exists already reports the streams to delete', async () => {
+  const store = new MemoryPostingStore(), rows = new Map([[idOf(1), title('alpha')]]);
+  await PostingIndex.create({ generation: 'g0', kinds, initial: { documents: ordered(rows), ...buildLimits } }, store);
+  const { current } = store, before = [...store.streams.keys()];
+  const error = await PostingIndex.create({ generation: 'late', kinds, initial: { documents: ordered(rows), ...buildLimits } }, store).catch((error) => error);
+  assert.equal(error.message, 'POSTING_INDEX_EXISTS');
+  assert.equal(store.current, current);
+  assert.ok(store.streams.size > before.length);
+  store.remove(error.written);
+  assert.deepEqual([...store.streams.keys()], before);
+});
+
 test('a compaction keeps updates published while it ran', async () => {
   {
     const state = await indexed(9, {}, 700);
