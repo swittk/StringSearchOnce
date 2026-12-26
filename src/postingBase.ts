@@ -722,8 +722,8 @@ export class OrdinalLookup {
   private readonly buckets: Uint32Array;
   constructor(private readonly values: Uint32Array) {
     const last = values.at(-1) ?? 0;
-    // About four values share a bucket.
-    this.bits = Math.max(0, 32 - Math.clz32(last) - Math.min(16, Math.max(0, 30 - Math.clz32(values.length))));
+    // About four values share a bucket. A shift by 32 would do nothing.
+    this.bits = Math.min(31, Math.max(0, 32 - Math.clz32(last) - Math.min(16, Math.max(0, 30 - Math.clz32(values.length)))));
     this.buckets = new Uint32Array((last >>> this.bits) + 2);
     for (let index = 0, bucket = 0; bucket < this.buckets.length; bucket++) {
       while (index < values.length && values[index]! >>> this.bits < bucket) index++;
