@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { openSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildFullTextIndexRuntime, upload } from './build-index.mjs';
-import { fileByteStore, writeAll } from './paged-storage.mjs';
+import { fileByteStore, finishCleanup, writeAll } from './paged-storage.mjs';
 import { DocumentWriter, PagedIndexWriter } from './paged-build.mjs';
 import { ReorderingBudget, ReorderingInputs, ReorderingFiles } from './reordering-build-io.mjs';
 import { NativeReorderingSource } from './reordering-native-build-source.mjs';
@@ -70,7 +70,7 @@ class SliceWriter {
     const limits = { maximumInputRawBytes: this.raw, maximumInputGroupBytes: this.largest }, paths = {};
     for (const [name, file] of Object.entries(INPUT_FILES)) paths[name] = join(directory, file);
     const inputs = new ReorderingInputs(paths, Math.max(65536, limits.maximumInputGroupBytes)), final = join(directory, 'final');
-    let reader, files, packed, pins;
+    let reader, files, packed, pins, failed = false;
     try {
       const plan = new TermPlan(), { expected, proof } = await inspectSource(inputs, source, check, plan);
       expected.positions = this.positions;
@@ -78,7 +78,8 @@ class SliceWriter {
       files = new ReorderingFiles(final, Object.keys(SLICE_STREAMS), budget);
       packed = await writePackets({ reader, length, files, workspaceDirectory: directory, check, budget, plan, models: context.models });
       pins = files.pins(); files.finish();
-    } finally { files?.close(); reader?.close(); inputs.close(); }
+    } catch (error) { failed = true; throw error; }
+    finally { finishCleanup([() => files?.close(), () => reader?.close(), () => inputs.close()], failed); }
     await upload(final, Object.keys(SLICE_STREAMS), pins, generation, output, check, stream => sliceStream(id, SLICE_STREAMS[stream]));
     await rm(directory, { recursive: true });
     const { model } = packed;
@@ -275,7 +276,7 @@ export function createBaseRuntime(input, options, output) {
     const { owned, check, generation, stats } = context, directory = join(owned, 'whole');
     await mkdir(directory);
     const files = new Map();
-    let whole, lengths;
+    let whole, lengths, failed = false;
     try {
       whole = await buildFullTextIndexRuntime(input, { ...options, generation, scratchDirectory: owned, sortIds: true }, {
         async write(_, stream, offset, bytes) {
@@ -283,7 +284,8 @@ export function createBaseRuntime(input, options, output) {
           writeAll(files.get(stream), readBuffer(bytes), offset);
         },
       });
-    } finally { for (const fd of files.values()) closeSync(fd); }
+    } catch (error) { failed = true; throw error; }
+    finally { finishCleanup(Array.from(files.values(), fd => () => closeSync(fd)), failed); }
     const local = fileByteStore(directory, [...files.keys()]);
     try {
       const store = { read: (_, stream, offset, length) => local.read(stream, offset, length) };
@@ -301,7 +303,8 @@ export function createBaseRuntime(input, options, output) {
       const slices = await writeSlices({ ...context, documents, lengths, analyzer, totalTokens, models: [], revision: 0 },
         { parts: [{ first: '', revision: 0, source: { reader, stats: newStats() } }], runs: [], dead: new Set(), cut: weight / count, count });
       return { analyzer, documents, totalTokens, ordinals: alignOrdinal(documents), extents, slices, stats };
-    } finally { lengths?.close(); local.close(); }
+    } catch (error) { failed = true; throw error; }
+    finally { finishCleanup([() => lengths?.close(), () => local.close()], failed); }
   });
 }
 

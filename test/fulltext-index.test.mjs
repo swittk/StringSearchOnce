@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { encodeRoot, decodeRoot } from '../src/fulltext/runtime/raw-deflate.mjs';
 import {
   encodeVersions, decodeVersions, decodeBranch, catalogStream, versionKey,
@@ -8,7 +9,7 @@ import test from 'node:test';
 import promises, { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
@@ -1183,6 +1184,40 @@ test('a search without a page cache does not read the trailer of a run again', a
   bytes.reads = 0; await index.streams();
   const { reads } = bytes; assert(reads > 0);
   await index.streams(); assert.equal(bytes.reads, 2 * reads);
+});
+
+test('a base build closes every output and preserves a write error when closing fails', async t => {
+  const parent = await directory(t), { openSync, closeSync, writeSync } = fs;
+  const writeError = new Error('write failed'), closeError = new Error('close failed');
+  for (const failWrite of [false, true]) {
+    const outputs = new Set();
+    let failedClose = false;
+    try {
+      fs.openSync = (path, flags, ...args) => {
+        const fd = openSync(path, flags, ...args);
+        if (flags === 'w' && typeof path === 'string' && basename(dirname(path)) === 'whole') outputs.add(fd);
+        return fd;
+      };
+      fs.writeSync = (fd, ...args) => {
+        if (failWrite && outputs.size >= 2 && outputs.has(fd)) throw writeError;
+        return writeSync(fd, ...args);
+      };
+      fs.closeSync = fd => {
+        closeSync(fd);
+        if (outputs.delete(fd) && !failedClose) { failedClose = true; throw closeError; }
+      };
+      syncBuiltinESMExports();
+      const rows = input([{ id: 'root', fields: ['alpha', 'beta'] }]);
+      await assert.rejects(FullTextIndex.create(rows, { ...options(parent), getId, getFields }, store()),
+        error => error === (failWrite ? writeError : closeError));
+      assert.ok(failedClose);
+      assert.equal(outputs.size, 0);
+    } finally {
+      Object.assign(fs, { openSync, closeSync, writeSync });
+      syncBuiltinESMExports();
+      for (const fd of outputs) closeSync(fd);
+    }
+  }
 });
 
 test('an update reports its own failure when its scratch files cannot be removed either', async t => {
