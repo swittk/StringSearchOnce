@@ -355,23 +355,22 @@ type Nominations = { count: number };
 
 /** Newer rows replace whatever a segment says about their IDs, which it asks for in order. */
 class Replacements {
-  private members: ((id: string) => boolean | Promise<boolean>)[] | undefined;
+  private readonly members: ((id: string) => boolean | Promise<boolean>)[] = [];
+  /** All segments of a search share both lists, newest first. Only the first ones are newer than this segment. */
   constructor(
-    private readonly rows: readonly PostingRows[], private readonly pages: readonly PostingReader[],
+    private readonly rows: readonly PostingRows[], private readonly rowCount: number,
+    private readonly pages: readonly PostingReader[], private readonly pageCount: number,
     private readonly nominations: Nominations,
     /** Newer pages are not read before this many nominations. */
     private readonly unchecked: number
   ) {}
   has(id: string): boolean | Promise<boolean> {
-    if (this.rows.some((rows) => rows.has(id))) return true;
-    if (!this.pages.length || this.nominations.count < this.unchecked) return false;
-    this.members ??= this.pages.map((reader) => reader['idMembership']());
-    return this.hasFrom(0, id);
+    for (let index = 0; index < this.rowCount; index++) if (this.rows[index]!.has(id)) return true;
+    return this.nominations.count < this.unchecked ? false : this.hasFrom(0, id);
   }
   private hasFrom(index: number, id: string): boolean | Promise<boolean> {
-    const members = this.members!;
-    for (; index < members.length; index++) {
-      const found = members[index]!(id);
+    for (; index < this.pageCount; index++) {
+      const found = (this.members[index] ??= this.pages[index]!['idMembership']())(id);
       if (found instanceof Promise) return found.then((has) => has || this.hasFrom(index + 1, id));
       if (found) return true;
     }
@@ -555,8 +554,8 @@ export function openPostingSegmentSession(
   const pages: { reader: PostingReader; session: PostingSearchSession<number>; newer: () => Replacements }[] = [];
   for (let index = segments.length - 1; index >= 0; index--) {
     const { rows, reader, deletions } = segments[index]!;
-    const rowLists = newerRows.slice(), readers = newerPages.slice(0, index ? undefined : newerPages.length - numbered);
-    const newer = () => new Replacements(rowLists, readers, nominations, unchecked);
+    const rowCount = newerRows.length, pageCount = newerPages.length - (index ? 0 : numbered);
+    const newer = () => new Replacements(newerRows, rowCount, newerPages, pageCount, nominations, unchecked);
     if (rows) {
       if (query.caseSensitive) lists.push({ rows, newer, ranked: rankedRowFinder(rows, kinds, query) });
       else if (rows.finder(query.words)(0) >= 0) lists.push({ rows, newer });

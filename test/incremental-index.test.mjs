@@ -567,6 +567,34 @@ test('rows that lost their terms are not fetched from slices which have not take
   }
 });
 
+test('a search of the base does not look for its rows in segments which it has numbered', async () => {
+  const rows = new Map(), store = new MemoryPostingStore(), total = 12000;
+  for (let number = 0; number < total; number++) rows.set(idOf(number), title('alpha ' + (number >> 1)));
+  let { index } = await PostingIndex.create({ generation: 'g0', kinds, sliceBytes: 65536, initial: { documents: ordered(rows), ...buildLimits } }, store);
+  const changes = [];
+  for (let number = 0; number < total; number += 4) {
+    rows.set(idOf(number), title('beta ' + number));
+    changes.push({ id: idOf(number), names: title('beta ' + number) });
+  }
+  ({ index } = await index.update(changes, { generation: 'g1' }));
+  ({ index } = await index.publishCompaction(await index.compact({ generation: 'c1' }), { generation: 'r1' }));
+  assert.equal(index.segmentEntries.length, 1); assert.ok(index.compactionDue);
+  const read = store.read, found = [...rows.keys()].filter((_, number) => number % 4).slice(0, 40), reads = [];
+  // The first search has no reason to look for the replaced rows, and the second one has to do so at once.
+  for (const maxSourceCandidates of [10000, 40]) {
+    let segmentReads = 0;
+    store.read = function (generation, ...range) {
+      if (generation === 'g1') segmentReads++;
+      return read.call(this, generation, ...range);
+    };
+    const opened = await PostingIndex.open(store.current, store);
+    const { results } = await opened.search({ text: 'alpha', limit: 40, maxSourceCandidates, ...source(rows) });
+    assert.deepEqual(results.map(({ object }) => object.id), found);
+    reads.push(segmentReads);
+  }
+  assert.equal(reads[1], reads[0]);
+});
+
 test('a row stays in long lists when the deleted one before it ended a chunk', async () => {
   const rows = new Map(), store = new MemoryPostingStore(), total = 60000;
   for (let number = 0; number < total; number++) rows.set(idOf(number), title('alpha' + number % 3));
