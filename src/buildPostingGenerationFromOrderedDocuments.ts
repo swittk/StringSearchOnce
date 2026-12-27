@@ -329,17 +329,26 @@ export type BuildOrderedPostingOptions = BuildPostingOptions & {
  * returned manifest only after success and removes unpublished sink output on
  * failure. This function removes only its own temporary spill directory.
  */
-export async function buildPostingGenerationFromOrderedDocuments(
+export function buildPostingGenerationFromOrderedDocuments(
   input: AsyncIterable<PostingDocument>,
   options: BuildOrderedPostingOptions,
   sink: PostingPageSink
+): Promise<PostingManifest> {
+  return buildOrderedPostings(input, options, sink);
+}
+/** The same. `afterTerm` can end the pages of the terms so far. */
+export async function buildOrderedPostings(
+  input: AsyncIterable<PostingDocument>,
+  options: BuildOrderedPostingOptions,
+  sink: PostingPageSink,
+  afterTerm?: (builder: PostingPageBuilder, term: string, drain: () => Promise<void>) => void | Promise<void>
 ): Promise<PostingManifest> {
   const { generation, scratchDirectory, runBytes, mergeFanIn } = options;
   if (runBytes <= 0 || !Number.isSafeInteger(mergeFanIn) || mergeFanIn < 2)
     throw new Error('POSTING_BUILD_BUDGET');
   const pending: { kind: PostingPageKind; page: number; bytes: PostingBytes }[] = [];
   const builder = new PostingPageBuilder(options, (kind, page, bytes) => {
-    pending.push({ kind, page, bytes });
+    pending.push({ kind, page, bytes: Uint8Array.from(bytes) });
   });
   const drain = async () => {
     for (const { kind, page, bytes } of pending)
@@ -464,6 +473,7 @@ export async function buildPostingGenerationFromOrderedDocuments(
         }
         builder.endTerm();
         if (pending.length) await drain();
+        await afterTerm?.(builder, term, drain);
       }
       builder.finish();
       if (pending.length) await drain();
@@ -497,6 +507,7 @@ export async function buildPostingGenerationFromOrderedDocuments(
       if (block.length) builder.addChunk(block);
       builder.endTerm();
       if (pending.length) await drain();
+      await afterTerm?.(builder, term, drain);
     });
     builder.finish();
     if (pending.length) await drain();

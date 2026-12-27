@@ -19,7 +19,7 @@ export function buildPostingGeneration(
     ['directory', []], ['lexicon', []], ['descriptors', []], ['postings', []], ['ids', []],
   ]);
   const builder = new PostingPageBuilder(options, (kind, page, bytes) => {
-    pages.get(kind)![page] = bytes;
+    pages.get(kind)![page] = Uint8Array.from(bytes);
   });
   const rows = [...input].sort((a, b) => comparePostingIds(a.id, b.id));
   const indexedKinds = new Set(options.kinds);

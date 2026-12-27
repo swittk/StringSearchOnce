@@ -17,12 +17,23 @@
         "types": "./dist/index.d.cts",
         "default": "./dist/index.cjs"
       }
+    },
+    "./fulltext": {
+      "import": {
+        "types": "./dist/fulltext.d.ts",
+        "default": "./dist/fulltext.js"
+      },
+      "require": {
+        "types": "./dist/fulltext.d.cts",
+        "default": "./dist/fulltext.cjs"
+      }
     }
   },
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "FULLTEXT.md"
   ],
   "repository": {
     "type": "git",
